@@ -47,6 +47,29 @@ type triggerCall struct {
 	clientID string
 	request  map[string]any
 	response map[string]any
+	// callerMeta is the ClientMetadata of the API call that fired the
+	// trigger. It is never added to the event: AWS forwards ClientMetadata
+	// only to some triggers. The invoker can read it with CallerMetadata to
+	// place the run in the caller's trace.
+	callerMeta map[string]string
+}
+
+type callerMetaKey struct{}
+
+// CallerMetadata returns the ClientMetadata of the Cognito API call whose
+// trigger is running under ctx, whether or not the trigger's event carries
+// it. It is nil when the call had none.
+func CallerMetadata(ctx context.Context) map[string]string {
+	m, _ := ctx.Value(callerMetaKey{}).(map[string]string)
+	return m
+}
+
+// WithCallerMetadata returns ctx carrying meta for CallerMetadata.
+func WithCallerMetadata(ctx context.Context, meta map[string]string) context.Context {
+	if len(meta) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, callerMetaKey{}, meta)
 }
 
 // invoke runs the trigger and returns the response object the function sent
@@ -83,6 +106,7 @@ func (s *Service) invoke(call *triggerCall) (map[string]any, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), triggerTimeout)
 	defer cancel()
+	ctx = WithCallerMetadata(ctx, call.callerMeta)
 	out, err := s.invoker(ctx, call.arn, payload)
 	if err != nil {
 		return nil, newError("UserLambdaValidationException", "%s failed with error %s.", call.name, err.Error())
@@ -237,6 +261,7 @@ func (s *Service) runPreTokenGeneration(job *tokenJob) error {
 	resp, err := s.invoke(&triggerCall{
 		name: "PreTokenGeneration", arn: arn, version: version, source: "TokenGeneration_" + job.source,
 		poolID: job.poolID, username: job.username, clientID: job.clientID, request: request,
+		callerMeta: job.callerMeta,
 	})
 	if err != nil || resp == nil {
 		return err

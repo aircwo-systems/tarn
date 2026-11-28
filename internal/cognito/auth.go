@@ -93,7 +93,7 @@ func (s *Service) initiateAuth(p *pool, c *UserPoolClientType, in *InitiateAuthI
 	case "USER_SRP_AUTH":
 		return s.srpAuth(p, c, params, in.ClientMetadata)
 	case "REFRESH_TOKEN_AUTH", "REFRESH_TOKEN":
-		return s.refreshAuth(p, c, params)
+		return s.refreshAuth(p, c, params, in.ClientMetadata)
 	default:
 		return nil, invalidParameter("Custom auth lambda trigger is not configured for the user pool.")
 	}
@@ -216,6 +216,7 @@ func (s *Service) finishAuth(out *AuthOutput, job *tokenJob, err error, meta map
 	if job == nil {
 		return out, nil
 	}
+	job.callerMeta = meta
 	result, err := s.issueTokens(job)
 	if err != nil {
 		return nil, err
@@ -297,11 +298,11 @@ func (s *Service) srpAuth(p *pool, c *UserPoolClientType, params, meta map[strin
 	}), nil
 }
 
-func (s *Service) refreshAuth(p *pool, c *UserPoolClientType, params map[string]string) (*AuthOutput, error) {
+func (s *Service) refreshAuth(p *pool, c *UserPoolClientType, params, meta map[string]string) (*AuthOutput, error) {
 	s.mu.Lock()
 	job, err := s.refreshLocked(p, c, params)
 	s.mu.Unlock()
-	return s.finishAuth(&AuthOutput{ChallengeParameters: map[string]string{}}, job, err, nil)
+	return s.finishAuth(&AuthOutput{ChallengeParameters: map[string]string{}}, job, err, meta)
 }
 
 func (s *Service) refreshLocked(p *pool, c *UserPoolClientType, params map[string]string) (*tokenJob, error) {

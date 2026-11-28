@@ -12,18 +12,20 @@ import (
 // fakeLambdas records trigger events and answers them with per-function
 // handlers that may edit the event's response, as a real trigger does.
 type fakeLambdas struct {
-	mu       sync.Mutex
-	events   []map[string]any
-	handlers map[string]func(event map[string]any) error
+	mu         sync.Mutex
+	events     []map[string]any
+	callerMeta []map[string]string // CallerMetadata of each invocation's ctx
+	handlers   map[string]func(event map[string]any) error
 }
 
-func (f *fakeLambdas) invoke(_ context.Context, arn string, payload []byte) ([]byte, error) {
+func (f *fakeLambdas) invoke(ctx context.Context, arn string, payload []byte) ([]byte, error) {
 	var event map[string]any
 	if err := json.Unmarshal(payload, &event); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
 	f.events = append(f.events, event)
+	f.callerMeta = append(f.callerMeta, CallerMetadata(ctx))
 	h := f.handlers[arn]
 	f.mu.Unlock()
 	if h != nil {
@@ -292,5 +294,47 @@ func TestMFAAfterSRPAndRequiredByPool(t *testing.T) {
 	ch := must[*AuthOutput](t)(f.srpSignIn(t, "fay", testPassword))
 	if ch.ChallengeName != "SMS_MFA" {
 		t.Fatalf("pool MFA ON with a phone number should challenge, got %+v", ch)
+	}
+}
+
+// The API call's ClientMetadata reaches the invoker for tracing, but events
+// keep AWS's shape: pre token generation on InitiateAuth gets an empty
+// clientMetadata and a ResendCode sender event none.
+func TestCallerMetadataReachesInvokerOnly(t *testing.T) {
+	meta := map[string]string{"traceparent": "00-000000000000000000009a2d80cce82c-000010f025000ae2-01"}
+
+	f, fl := triggerFixture(t, `{"PreTokenGeneration":"`+arnPreToken+`"}`)
+	f.signUpConfirmed(t, "ann", "ann@example.com")
+	must[*AuthOutput](t)(f.svc.InitiateAuth(&InitiateAuthInput{
+		ClientId: f.client.ClientId, AuthFlow: "USER_PASSWORD_AUTH",
+		AuthParameters: map[string]string{"USERNAME": "ann", "PASSWORD": testPassword},
+		ClientMetadata: meta,
+	}))
+	fl.mu.Lock()
+	ev, got := fl.events[len(fl.events)-1], fl.callerMeta[len(fl.callerMeta)-1]
+	fl.mu.Unlock()
+	if ev["triggerSource"] != "TokenGeneration_Authentication" || len(ev["request"].(map[string]any)["clientMetadata"].(map[string]any)) != 0 {
+		t.Fatalf("pre token event %v", ev)
+	}
+	if got["traceparent"] != meta["traceparent"] {
+		t.Fatalf("caller metadata %v", got)
+	}
+
+	f, fl, _ = senderFixture(t, senderConfig)
+	must[*SignUpOutput](t)(f.svc.SignUp(&SignUpInput{
+		ClientId: f.client.ClientId, Username: "bo", Password: testPassword,
+		UserAttributes: []AttributeType{{Name: "email", Value: "bo@example.com"}},
+	}))
+	f.svc.WaitForSenders()
+	must[*CodeDeliveryOutput](t)(f.svc.ResendConfirmationCode(&ClientUserInput{ClientId: f.client.ClientId, Username: "bo", ClientMetadata: meta}))
+	ev, _ = lastSend(t, f, fl)
+	fl.mu.Lock()
+	got = fl.callerMeta[len(fl.callerMeta)-1]
+	fl.mu.Unlock()
+	if _, ok := ev["request"].(map[string]any)["clientMetadata"]; ok || ev["triggerSource"] != "CustomEmailSender_ResendCode" {
+		t.Fatalf("sender event %v", ev)
+	}
+	if got["traceparent"] != meta["traceparent"] {
+		t.Fatalf("sender caller metadata %v", got)
 	}
 }

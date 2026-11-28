@@ -242,6 +242,7 @@ type tokenJob struct {
 	id, access map[string]any
 	refresh    string
 	expiresIn  int
+	callerMeta map[string]string // the API call's ClientMetadata, for tracing only
 }
 
 // prepareTokens builds the claims for sess. refreshToken is returned in the

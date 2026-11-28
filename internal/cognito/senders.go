@@ -66,7 +66,7 @@ func (s *Service) sendCustom(p *pool, u *user, attribute, code string, ev codeEv
 	call := &triggerCall{
 		name: name, arn: sender.LambdaArn, version: "1", source: name + "_" + ev.source,
 		poolID: p.Config.Id, username: u.Username, clientID: ev.clientID,
-		request: request,
+		request: request, callerMeta: ev.metadata,
 	}
 	keyID, encryptionContext := lc.KMSKeyID, map[string]string{"userpool-id": p.Config.Id}
 
