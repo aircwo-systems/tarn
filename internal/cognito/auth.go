@@ -113,13 +113,9 @@ func userMissing(c *UserPoolClientType) error {
 func (s *Service) passwordAuth(p *pool, c *UserPoolClientType, login, password, hash string, meta map[string]string) (*AuthOutput, error) {
 	s.mu.RLock()
 	u := p.findUser(login)
-	var pwHash string
-	var enabled bool
 	var username, sub string
-	var preAuth *triggerCall
 	if u != nil {
-		pwHash, enabled, username, sub = u.PasswordHash, u.Enabled, u.Username, u.Sub
-		preAuth = preAuthenticationCall(p, u, c.ClientId, meta)
+		username, sub = u.Username, u.Sub
 	}
 	s.mu.RUnlock()
 
@@ -127,8 +123,21 @@ func (s *Service) passwordAuth(p *pool, c *UserPoolClientType, login, password, 
 		return nil, err
 	}
 	if u == nil {
-		return nil, userMissing(c)
+		// An unknown user may be migrated in by the UserMigration trigger.
+		migrated, err := s.migrateUser(p, c, login, password, migrateOnSignIn, meta)
+		if err != nil {
+			return nil, err
+		}
+		if migrated == nil {
+			return nil, userMissing(c)
+		}
+		u = migrated
 	}
+
+	s.mu.RLock()
+	pwHash, enabled, username := u.PasswordHash, u.Enabled, u.Username
+	preAuth := preAuthenticationCall(p, u, c.ClientId, meta)
+	s.mu.RUnlock()
 	if !enabled {
 		return nil, errUserDisabled
 	}

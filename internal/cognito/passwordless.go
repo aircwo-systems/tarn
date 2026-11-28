@@ -146,7 +146,12 @@ func (s *Service) userAuth(p *pool, c *UserPoolClientType, in *InitiateAuthInput
 		return nil, err
 	}
 	if u == nil && c.PreventUserExistenceErrors != "ENABLED" {
+		// A password sign-in can still migrate the user in.
+		password := params["PREFERRED_CHALLENGE"] == "PASSWORD" && params["PASSWORD"] != "" && slices.Contains(p.choiceFactors(nil), "PASSWORD")
 		s.mu.Unlock()
+		if password {
+			return s.passwordAuth(p, c, params["USERNAME"], params["PASSWORD"], params["SECRET_HASH"], in.ClientMetadata)
+		}
 		return nil, errUserNotFound
 	}
 	if u != nil && !u.Enabled {
@@ -245,7 +250,10 @@ func (s *Service) respondChoice(p *pool, c *UserPoolClientType, in *RespondToAut
 		switch factor {
 		case "PASSWORD":
 			if resp["PASSWORD"] != "" {
-				if state.simulated {
+				// A simulated session never signs in a user created after it
+				// started. For a user still unknown, passwordAuth runs the
+				// UserMigration trigger or fails with the masked error.
+				if state.simulated && p.findUser(login) != nil {
 					s.mu.Unlock()
 					return nil, errIncorrectPassword
 				}

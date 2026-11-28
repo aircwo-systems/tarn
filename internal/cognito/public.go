@@ -310,6 +310,22 @@ func (s *Service) ResendConfirmationCode(in *ClientUserInput) (*CodeDeliveryOutp
 }
 
 func (s *Service) ForgotPassword(in *ClientUserInput) (*CodeDeliveryOutput, error) {
+	// An unknown user may be migrated in by the UserMigration trigger, which
+	// runs outside the lock.
+	s.mu.RLock()
+	p, c, err := s.lookupClient(in.ClientId)
+	missing := err == nil && p.findUser(in.Username) == nil
+	c = snapshot(c)
+	s.mu.RUnlock()
+	if missing {
+		if err := checkSecretHash(c, in.SecretHash, in.Username); err != nil {
+			return nil, err
+		}
+		if _, err := s.migrateUser(p, c, in.Username, "", migrateOnForgotPassword, in.ClientMetadata); err != nil {
+			return nil, err
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, _, u, err := s.clientUser(in.ClientId, in.Username, in.SecretHash)

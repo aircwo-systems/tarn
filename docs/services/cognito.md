@@ -109,6 +109,7 @@ Triggers in the pool's `LambdaConfig` run through Tarn's Lambda service:
 | `PostConfirmation` | Sign-up confirmation, admin confirmation and forgot password |
 | `PreAuthentication` | Before a sign-in succeeds |
 | `PostAuthentication` | After a sign-in succeeds |
+| `UserMigration` | A password sign-in (`USER_PASSWORD_AUTH`, `ADMIN_USER_PASSWORD_AUTH`, or `USER_AUTH` with `PASSWORD`) or `ForgotPassword` for a user the pool does not have. The returned `userAttributes` create the user with a new `sub`. Sign-in keeps the given password and uses `finalUserStatus` (default `CONFIRMED`). Forgot password creates the user as `RESET_REQUIRED` and sends a reset code. SRP sign-in cannot migrate, because Cognito never sees the password |
 | `PreTokenGeneration` | Before tokens are issued. Version 1 events change the ID token only. `V2_0` events can also change the access token and its scopes |
 | `CustomEmailSender`, `CustomSMSSender` | Whenever Cognito would send a code or temporary password. See [Custom sender triggers](#custom-sender-triggers) |
 
