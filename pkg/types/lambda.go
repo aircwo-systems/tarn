@@ -171,6 +171,9 @@ type InvokeInput struct {
 	Payload        []byte `json:"Payload,omitempty"`
 	InvocationType string `json:"InvocationType,omitempty"` // RequestResponse, Event, DryRun
 	LogType        string `json:"LogType,omitempty"`        // None, Tail
+	// ClientContext is the base64 JSON client context (the X-Amz-Client-Context
+	// header) the function sees as context.clientContext.
+	ClientContext string `json:"-"`
 }
 
 // InvokeOutput represents a Lambda invocation response.

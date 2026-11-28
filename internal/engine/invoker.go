@@ -114,6 +114,10 @@ func (inv *Invoker) Invoke(ctx context.Context, hostPort string, input *types.In
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if input.ClientContext != "" {
+		// The RIE hands this to the runtime as Lambda-Runtime-Client-Context.
+		req.Header.Set("X-Amz-Client-Context", input.ClientContext)
+	}
 
 	log.Printf("[invoker] invoking %s via RIE on port %s (%d bytes payload)", input.FunctionName, hostPort, len(payload))
 

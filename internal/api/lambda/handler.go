@@ -337,6 +337,7 @@ func (h *Handler) Invoke(w http.ResponseWriter, r *http.Request) {
 		Payload:        payload,
 		InvocationType: r.Header.Get("X-Amz-Invocation-Type"),
 		LogType:        r.Header.Get("X-Amz-Log-Type"),
+		ClientContext:  r.Header.Get("X-Amz-Client-Context"),
 	}
 
 	if input.InvocationType == "" {

@@ -293,3 +293,26 @@ func TestInvokerEmptyPayload(t *testing.T) {
 		t.Fatalf("expected payload %q, got %q", expected, string(output.Payload))
 	}
 }
+
+// The RIE turns X-Amz-Client-Context into the function's context.clientContext.
+func TestInvokerSendsClientContext(t *testing.T) {
+	for _, cc := range []string{"", "eyJjdXN0b20iOnt9fQ=="} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, set := r.Header["X-Amz-Client-Context"]
+			_, _ = fmt.Fprintf(w, `{"set":%t,"value":%q}`, set, r.Header.Get("X-Amz-Client-Context"))
+		}))
+		_, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := NewInvoker().Invoke(context.Background(), port, &types.InvokeInput{FunctionName: "fn", ClientContext: cc})
+		server.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf(`{"set":%t,"value":%q}`, cc != "", cc)
+		if string(out.Payload) != want {
+			t.Fatalf("client context %q: got %s", cc, out.Payload)
+		}
+	}
+}
