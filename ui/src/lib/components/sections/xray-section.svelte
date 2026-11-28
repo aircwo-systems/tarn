@@ -882,10 +882,10 @@
               <span
                 class="font-mono text-[13px] tx-primary truncate flex-1 min-w-0"
               >
-                {selectedTrace.path ??
+                {selectedTrace.path ||
                   (selectedTrace.gatewayName
                     ? `via ${selectedTrace.gatewayName}`
-                    : "Event trigger")}
+                    : traceTitle(selectedTrace))}
               </span>
               {#if traceRaceSession(selectedTrace)}
                 <span class="pill pill-blue shrink-0">race {traceRaceSession(selectedTrace)}</span>

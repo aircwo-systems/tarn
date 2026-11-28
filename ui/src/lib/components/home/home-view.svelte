@@ -162,9 +162,13 @@
 
   // ── Recent activity ──────────────────────────────────────────
   function traceLabel(t: RequestTrace): string {
+    if (t.path) return `${t.method ?? ""} ${t.path}`.trim();
     const eb = t.spans.find((s) => s.kind === "eventbridge");
     if (eb) return `EVENT ${eb.name}`;
-    return `${t.method ?? ""} ${t.path ?? ""}`.trim() || `trace ${t.id.slice(0, 8)}`;
+    const cognito = t.spans.find((s) => s.kind === "cognito");
+    if (cognito) return `COGNITO ${cognito.meta?.triggerSource ?? cognito.name}`;
+    const root = t.spans.find((s) => !s.parentId) ?? t.spans[0];
+    return root?.name || `trace ${t.id.slice(0, 8)}`;
   }
 
   function fmtMs(ms: number): string {
@@ -178,6 +182,7 @@
     dlq: "var(--accent-red)",
     topic: "var(--stack-topic)",
     eventbridge: "var(--stack-eventbridge)",
+    cognito: "var(--color-blue)",
   };
 
   const moving = $derived(

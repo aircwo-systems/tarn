@@ -33,6 +33,8 @@ export function spanColor(kind: string): string {
       return "var(--color-red)";
     case "s3":
       return "var(--color-amber)";
+    case "cognito":
+      return "var(--color-blue)";
     case "secret":
     case "secrets":
       return "var(--chart-2)";
@@ -73,6 +75,8 @@ export function spanKindLabel(kind: string): string {
       return "DLQ";
     case "s3":
       return "S3";
+    case "cognito":
+      return "Cognito";
     case "secret":
     case "secrets":
       return "Secrets";
@@ -292,10 +296,19 @@ export function buildServiceFlow(spans: TraceSpan[]): FlowGraph {
 
 export function traceTitle(trace: RequestTrace): string {
   if (trace.method && trace.path) return `${trace.method} ${trace.path}`;
+  // A distributed trace is named for its root span's resource: the request
+  // that started it, not a service it reached on the way.
+  if (trace.path) return trace.path;
   const eb = trace.spans.find((s) => s.kind === "eventbridge");
   if (eb) return `EventBridge → ${eb.name}`;
   const s3 = trace.spans.find((s) => s.kind === "s3");
   if (s3) return `S3 → ${s3.name}`;
+  const cognito = trace.spans.find((s) => s.kind === "cognito");
+  if (cognito) {
+    const fn = trace.spans.find((s) => s.kind === "lambda");
+    const source = cognito.meta?.triggerSource ?? cognito.meta?.trigger ?? cognito.name;
+    return fn ? `Cognito ${source} → ${fn.name}` : `Cognito ${source}`;
+  }
   const topic = trace.spans.find((s) => s.kind === "topic");
   if (topic) return `SNS → ${topic.name}`;
   const q = trace.spans.find((s) => s.kind === "queue" || s.kind === "dlq");
@@ -306,5 +319,6 @@ export function traceTitle(trace: RequestTrace): string {
   if (fn) return `Invoke: ${fn.name}`;
   const task = trace.spans.find((s) => s.kind === "ecs");
   if (task) return `RunTask: ${task.name}`;
-  return `trace:${trace.id.slice(0, 8)}`;
+  const root = trace.spans.find((s) => !s.parentId) ?? trace.spans[0];
+  return root?.name || `trace:${trace.id.slice(0, 8)}`;
 }

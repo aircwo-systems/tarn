@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { buildServiceFlow, buildWaterfall, formatSpanDuration, orderSpans } from "./trace-utils";
+import { buildServiceFlow, buildWaterfall, formatSpanDuration, orderSpans, spanKindLabel, traceTitle } from "./trace-utils";
 
 test("distributed spans use their own timing and retain overlapping children", () => {
   const start = "2026-10-06T00:00:00.000Z";
@@ -110,4 +110,56 @@ test("sub-millisecond spans show microseconds", () => {
   expect(formatSpanDuration({ kind: "service", name: "fe", durationMs: 0, durationNs: 123_400, status: "ok" })).toBe("123µs");
   expect(formatSpanDuration({ kind: "service", name: "fe", durationMs: 4, durationNs: 4_200_000, status: "ok" })).toBe("4ms");
   expect(formatSpanDuration({ kind: "lambda", name: "fn", durationMs: 0, status: "ok" })).toBe("0ms");
+});
+
+test("cognito trigger traces name the trigger source and function", () => {
+  const trace = {
+    id: "abcd1234",
+    startedAt: "2026-11-28T00:00:00.000Z",
+    durationMs: 12,
+    status: 200,
+    spans: [
+      { kind: "cognito", name: "eu-west-2_abc", durationMs: 12, status: "ok", meta: { triggerSource: "UserMigration_Authentication" } },
+      { kind: "lambda", name: "migrate", durationMs: 12, status: "ok" },
+    ],
+  };
+  expect(traceTitle(trace)).toBe("Cognito UserMigration_Authentication → migrate");
+  expect(spanKindLabel("cognito")).toBe("Cognito");
+});
+
+test("a distributed trace is named for its root span, not a cognito span inside it", () => {
+  const joined = {
+    id: "dd:000000000000:000000000000000000005ec00916a8a7",
+    startedAt: "2026-11-28T00:00:00.000Z",
+    durationMs: 1777,
+    status: 303,
+    path: "frontend.submit_sign_in",
+    spans: [
+      { id: "1", kind: "service", name: "frontend.submit_sign_in", durationMs: 1777, status: "ok" },
+      { id: "2", parentId: "1", kind: "cognito", name: "eu-west-2_abc", durationMs: 700, status: "ok", meta: { triggerSource: "UserMigration_Authentication" } },
+      { id: "3", parentId: "2", kind: "lambda", name: "migrate", durationMs: 700, status: "ok" },
+    ],
+  };
+  expect(traceTitle(joined)).toBe("frontend.submit_sign_in");
+
+  // A trigger run that started its own trace keeps the cognito title even
+  // after the function's spans join it.
+  const own = {
+    id: "dd:000000000000:00000000000000000012345678901234",
+    startedAt: "2026-11-28T00:00:00.000Z",
+    durationMs: 20,
+    status: 200,
+    path: "",
+    spans: [
+      { id: "c", kind: "cognito", name: "eu-west-2_abc", durationMs: 20, status: "ok", meta: { triggerSource: "TokenGeneration_Authentication" } },
+      { id: "l", parentId: "c", kind: "lambda", name: "pre-token", durationMs: 20, status: "ok" },
+      { id: "9", parentId: "l", kind: "service", name: "cognito.pre_token_generation", durationMs: 15, status: "ok" },
+    ],
+  };
+  expect(traceTitle(own)).toBe("Cognito TokenGeneration_Authentication → pre-token");
+
+  // Spans a service reported, with no path, fall back to the root span name.
+  const bare = { id: "dd:000000000000:0000", startedAt: "2026-11-28T00:00:00.000Z", durationMs: 1, status: 200,
+    spans: [{ id: "x", kind: "service", name: "worker.tick", durationMs: 1, status: "ok" }] };
+  expect(traceTitle(bare)).toBe("worker.tick");
 });
