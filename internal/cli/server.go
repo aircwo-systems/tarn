@@ -225,7 +225,7 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 	if err := cognitoSvc.Init(); err != nil {
 		return nil, fmt.Errorf("cognito store: %w", err)
 	}
-	cognitoSvc.SetTriggerInvoker(cognitoTriggerInvoker(lambdaSvc))
+	cognitoSvc.SetTriggerInvoker(cognitoTriggerInvoker(lambdaSvc, shared.traceStore, shared.collector, acctCfg.AccountID))
 
 	// KMS
 	kmsSvc := kms.NewService(acctCfg)
@@ -441,31 +441,6 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 	}
 
 	return api.NewAccountBundle(hs, stop), nil
-}
-
-// cognitoTriggerInvoker runs Cognito Lambda triggers on this account's Lambda
-// service. Pools reference triggers by ARN; Invoke takes the function name.
-func cognitoTriggerInvoker(lambdaSvc *lambda.Service) cognito.TriggerInvoker {
-	return func(ctx context.Context, functionArn string, payload []byte) ([]byte, error) {
-		out, err := lambdaSvc.Invoke(ctx, &types.InvokeInput{
-			FunctionName:   functionArn,
-			Payload:        payload,
-			InvocationType: "RequestResponse",
-		})
-		if err != nil {
-			return nil, err
-		}
-		if out.FunctionError != "" {
-			var fnErr struct {
-				ErrorMessage string `json:"errorMessage"`
-			}
-			if json.Unmarshal(out.Payload, &fnErr) == nil && fnErr.ErrorMessage != "" {
-				return nil, errors.New(fnErr.ErrorMessage)
-			}
-			return nil, errors.New(out.FunctionError)
-		}
-		return out.Payload, nil
-	}
 }
 
 func startServer(cfg *config.Config) error {
