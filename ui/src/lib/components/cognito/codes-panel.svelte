@@ -3,7 +3,8 @@
   import RcPanel from "#lib/components/rack/rc-panel.svelte";
   import type { CognitoPendingCode, CognitoUser } from "#lib/types";
   import { timeAgo } from "#lib/utils";
-  import { createCopier, displayName, expiresIn, purposeLabel } from "./cognito-ui.svelte";
+  import { createCopier } from "#lib/clipboard.svelte";
+  import { displayName, expiresIn, purposeLabel } from "./cognito-ui.svelte";
 
   let {
     codes,

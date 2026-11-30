@@ -5,7 +5,7 @@
   import RcButton from "#lib/components/rack/rc-button.svelte";
   import { fetchCognitoClientSecret } from "#lib/api";
   import type { CognitoClient } from "#lib/types";
-  import { createCopier } from "./cognito-ui.svelte";
+  import { createCopier } from "#lib/clipboard.svelte";
 
   let { poolId, clients, index = 0 }: { poolId: string; clients: CognitoClient[]; index?: number } = $props();
 

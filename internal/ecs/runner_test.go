@@ -811,13 +811,16 @@ func TestRecoverOrphanTaskVolumesRemovesOnlyStoppedOrUnknownTasks(t *testing.T) 
 
 // --- override layering ---------------------------------------------------------
 
-func TestMergeContainerEnvReplacesAndAdds(t *testing.T) {
+func TestResolveContainerEnvironmentReplacesAndAdds(t *testing.T) {
 	base := []types.KeyValuePair{{Name: "A", Value: "1"}, {Name: "B", Value: "2"}}
 	override := &types.ContainerOverride{
 		Environment: []types.KeyValuePair{{Name: "B", Value: "20"}, {Name: "C", Value: "3"}},
 	}
 
-	got := mergeContainerEnv(base, override)
+	got, err := (&Runner{}).resolveContainerEnvironment(types.ContainerDefinition{Environment: base}, override)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	want := map[string]string{"A": "1", "B": "20", "C": "3"}
 	if len(got) != len(want) {
@@ -830,9 +833,12 @@ func TestMergeContainerEnvReplacesAndAdds(t *testing.T) {
 	}
 }
 
-func TestMergeContainerEnvNilOverrideKeepsBase(t *testing.T) {
+func TestResolveContainerEnvironmentNilOverrideKeepsBase(t *testing.T) {
 	base := []types.KeyValuePair{{Name: "A", Value: "1"}}
-	got := mergeContainerEnv(base, nil)
+	got, err := (&Runner{}).resolveContainerEnvironment(types.ContainerDefinition{Environment: base}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got["A"] != "1" || len(got) != 1 {
 		t.Fatalf("got %v", got)
 	}

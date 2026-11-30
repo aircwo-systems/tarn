@@ -146,8 +146,8 @@ func (s *Store) PeekSecretString(nameOrArn string) (string, bool) {
 	return secret.SecretString, true
 }
 
-// DescribeSecret retrieves secret metadata by name or ARN (no value).
-func (s *Store) DescribeSecret(nameOrArn string) (*types.Secret, error) {
+// PeekSecretValue returns a snapshot without recording a secret access.
+func (s *Store) PeekSecretValue(nameOrArn string) (*types.Secret, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 

@@ -2395,6 +2395,108 @@ func (h *Handler) ECSTaskDefinition(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+// ecsEnvTarget resolves the task definition (and, for a task, the overrides
+// it was launched with) an environment request names: ?task=<arn or id> for a
+// task's own launch environment, or ?taskDefinition=<family:rev or ARN> for a
+// definition (a service's deployment). A bare family names its latest ACTIVE
+// revision.
+func (h *Handler) ecsEnvTarget(r *http.Request) (*types.TaskDefinition, *types.TaskOverride, int, string) {
+	q := r.URL.Query()
+	var overrides *types.TaskOverride
+	defRef := strings.TrimSpace(q.Get("taskDefinition"))
+	if taskRef := strings.TrimSpace(q.Get("task")); taskRef != "" {
+		task, err := h.ecs.GetTask(taskRef)
+		if err != nil || task == nil {
+			return nil, nil, http.StatusNotFound, "task not found: " + taskRef
+		}
+		overrides = task.Overrides
+		defRef = task.TaskDefinitionArn
+	}
+	if defRef == "" {
+		return nil, nil, http.StatusBadRequest, "task or taskDefinition is required"
+	}
+	described, err := h.ecs.DescribeTaskDefinition(defRef, nil)
+	if err != nil || described == nil || described.TaskDefinition == nil {
+		msg := "task definition not found: " + defRef
+		if err != nil {
+			msg = err.Error()
+		}
+		return nil, nil, http.StatusNotFound, msg
+	}
+	return described.TaskDefinition, overrides, 0, ""
+}
+
+// ECSEnvironment lists each container's environment variables and secret
+// references, with where each comes from and whether each secret resolves.
+// Secret values are never included; see ECSRevealEnvironment.
+func (h *Handler) ECSEnvironment(w http.ResponseWriter, r *http.Request) {
+	if h.ecs == nil {
+		writeError(w, http.StatusServiceUnavailable, "ecs service unavailable")
+		return
+	}
+	td, overrides, status, msg := h.ecsEnvTarget(r)
+	if td == nil {
+		writeError(w, status, msg)
+		return
+	}
+	var peek func(string) (*types.Secret, error)
+	if h.secrets != nil {
+		peek = h.secrets.PeekSecretValue
+	}
+	resp := struct {
+		TaskDefinitionArn string                    `json:"taskDefinitionArn"`
+		Family            string                    `json:"family"`
+		Revision          int                       `json:"revision"`
+		HasOverrides      bool                      `json:"hasOverrides"`
+		Containers        []ecssvc.ContainerEnvView `json:"containers"`
+	}{
+		TaskDefinitionArn: td.TaskDefinitionArn,
+		Family:            td.Family,
+		Revision:          td.Revision,
+		HasOverrides:      overrides != nil && len(overrides.ContainerOverrides) > 0,
+		Containers:        []ecssvc.ContainerEnvView{},
+	}
+	for _, cd := range td.ContainerDefinitions {
+		resp.Containers = append(resp.Containers, ecssvc.BuildContainerEnvView(cd, ecssvc.ContainerOverrideFor(overrides, cd.Name), peek))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// ECSRevealEnvironment resolves one container's secret references to their
+// current values, on explicit request from the console. Same query as
+// ECSEnvironment plus ?container=<name>.
+func (h *Handler) ECSRevealEnvironment(w http.ResponseWriter, r *http.Request) {
+	if h.ecs == nil {
+		writeError(w, http.StatusServiceUnavailable, "ecs service unavailable")
+		return
+	}
+	td, _, status, msg := h.ecsEnvTarget(r)
+	if td == nil {
+		writeError(w, status, msg)
+		return
+	}
+	name := strings.TrimSpace(r.URL.Query().Get("container"))
+	for _, cd := range td.ContainerDefinitions {
+		if cd.Name != name {
+			continue
+		}
+		var lookup func(string) (*types.Secret, error)
+		if h.secrets != nil {
+			lookup = h.secrets.GetSecretValue
+		}
+		values, errs := ecssvc.RevealContainerSecrets(cd, lookup)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"container": name, "values": values, "errors": errs})
+		return
+	}
+	writeError(w, http.StatusNotFound, "container not found: "+name)
+}
+
 // LogGroups returns all log group summaries.
 func (h *Handler) LogGroups(w http.ResponseWriter, r *http.Request) {
 	groups := h.logs.ListGroups()

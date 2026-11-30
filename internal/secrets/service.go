@@ -72,9 +72,14 @@ func (s *Service) PeekSecretString(nameOrArn string) (string, bool) {
 	return s.store.PeekSecretString(nameOrArn)
 }
 
+// PeekSecretValue returns a snapshot without recording a secret access.
+func (s *Service) PeekSecretValue(nameOrArn string) (*types.Secret, error) {
+	return s.store.PeekSecretValue(nameOrArn)
+}
+
 // DescribeSecret retrieves secret metadata.
 func (s *Service) DescribeSecret(nameOrArn string) (*types.Secret, error) {
-	return s.store.DescribeSecret(nameOrArn)
+	return s.store.PeekSecretValue(nameOrArn)
 }
 
 // UpdateSecret updates a secret's value.

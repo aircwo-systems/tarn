@@ -68,22 +68,3 @@ export function functionName(arn: string): string {
   const i = arn.indexOf(":function:");
   return i < 0 ? arn : arn.slice(i + 10).split(":")[0];
 }
-
-/** A copy-to-clipboard helper that remembers which field was copied last. */
-export function createCopier() {
-  let copied = $state<string | null>(null);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return {
-    get copied() {
-      return copied;
-    },
-    async copy(text: string, field: string) {
-      try {
-        await navigator.clipboard.writeText(text);
-        copied = field;
-        clearTimeout(timer);
-        timer = setTimeout(() => (copied = null), 1600);
-      } catch {}
-    },
-  };
-}

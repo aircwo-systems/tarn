@@ -11,7 +11,7 @@
   import ClientsPanel from "./clients-panel.svelte";
   import TokensPanel from "./tokens-panel.svelte";
   import SettingsPanel from "./settings-panel.svelte";
-  import { createCopier } from "./cognito-ui.svelte";
+  import { createCopier } from "#lib/clipboard.svelte";
 
   let { summary, refreshKey }: { summary: CognitoPoolSummary; refreshKey: string | undefined } = $props();
 

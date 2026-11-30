@@ -2,6 +2,8 @@ import type {
   UserService,
   DisruptorRule,
   ECSTaskDefinitionDetail,
+  ECSEnvironmentView,
+  ECSSecretReveal,
   ECSRunTaskResult,
   EventBridgeFireResult,
   EventBridgeRaceResult,
@@ -972,6 +974,39 @@ export async function describeECSTaskDefinition(
     throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
   }
   return (await response.json()) as ECSTaskDefinitionDetail;
+}
+
+/** What an ECS environment request is about: a task's launch, or a task definition revision. */
+export type ECSEnvTarget = { task: string } | { taskDefinition: string };
+
+function ecsEnvQuery(target: ECSEnvTarget, extra: Record<string, string> = {}): string {
+  return new URLSearchParams({ ...target, ...extra }).toString();
+}
+
+export async function fetchECSEnvironment(target: ECSEnvTarget, signal?: AbortSignal): Promise<ECSEnvironmentView> {
+  const response = await fetch(endpoint(`/_tarn/admin/ecs/environment?${ecsEnvQuery(target)}`), {
+    method: "GET",
+    headers: { Accept: "application/json", ...accountHeaders() },
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
+  }
+  return (await response.json()) as ECSEnvironmentView;
+}
+
+/** Resolves one container's secret references to their current values. */
+export async function revealECSSecrets(target: ECSEnvTarget, container: string, signal?: AbortSignal): Promise<ECSSecretReveal> {
+  const response = await fetch(endpoint(`/_tarn/admin/ecs/environment/reveal?${ecsEnvQuery(target, { container })}`), {
+    method: "POST",
+    headers: { Accept: "application/json", ...accountHeaders() },
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
+  }
+  const payload = (await response.json()) as ECSSecretReveal;
+  return { container: payload.container ?? container, values: payload.values ?? {}, errors: payload.errors ?? {} };
 }
 
 export async function stopECSTask(input: { cluster?: string; task: string; reason?: string }): Promise<void> {

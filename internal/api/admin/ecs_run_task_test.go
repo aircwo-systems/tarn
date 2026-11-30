@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -263,5 +264,122 @@ func TestECSTaskDefinitionEndpoint(t *testing.T) {
 	}
 	if len(payload.Containers) != 2 || payload.Containers[0].Name != "app" || !payload.Containers[0].Essential {
 		t.Fatalf("unexpected containers: %+v", payload.Containers)
+	}
+}
+
+func TestECSEnvironmentEndpointNeverReturnsSecretValues(t *testing.T) {
+	h := newTestHandler(t)
+	h.SetECSService(newTestECSService(t))
+	created, err := h.secrets.CreateSecret("db-creds", "", `{"password":"s3cret-value"}`, nil, nil)
+	if err != nil {
+		t.Fatalf("create secret: %v", err)
+	}
+	if _, err := h.ecs.RegisterTaskDefinition(&types.RegisterTaskDefinitionInput{
+		Family: "web",
+		ContainerDefinitions: []types.ContainerDefinition{{
+			Name:        "app",
+			Image:       "example/app:latest",
+			Environment: []types.KeyValuePair{{Name: "MODE", Value: "local"}},
+			Secrets:     []types.ContainerSecret{{Name: "DB_PASSWORD", ValueFrom: "db-creds"}},
+		}},
+	}); err != nil {
+		t.Fatalf("register task definition: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/_tarn/admin/ecs/environment?taskDefinition=web:1", nil)
+	rec := httptest.NewRecorder()
+	h.ECSEnvironment(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("environment status = %d, body: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "s3cret-value") {
+		t.Fatalf("environment view leaked a secret value: %s", body)
+	}
+	if !strings.Contains(body, `"valueFrom":"db-creds"`) || !strings.Contains(body, `"value":"local"`) || !strings.Contains(body, `"resolved":true`) {
+		t.Fatalf("environment view missing entries: %s", body)
+	}
+
+	if meta, err := h.secrets.DescribeSecret("db-creds"); err != nil || !meta.LastAccessedDate.Equal(created.LastAccessedDate) {
+		t.Fatalf("viewing the environment must not record a secret access: %+v, %v", meta, err)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/_tarn/admin/ecs/environment/reveal?taskDefinition=web:1&container=app", nil)
+	rec = httptest.NewRecorder()
+	h.ECSRevealEnvironment(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "s3cret-value") {
+		t.Fatalf("reveal status = %d, body: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/_tarn/admin/ecs/environment?task=ghost", nil)
+	rec = httptest.NewRecorder()
+	h.ECSEnvironment(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown task status = %d, want 404", rec.Code)
+	}
+}
+
+func TestECSEnvironmentForTaskAppliesItsOverrides(t *testing.T) {
+	h := newTestHandler(t)
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	store := ecssvc.NewStore(cfg)
+	if err := store.Init(); err != nil {
+		t.Fatalf("init ecs store: %v", err)
+	}
+	h.SetECSService(ecssvc.NewService(cfg, store))
+
+	reg, err := h.ecs.RegisterTaskDefinition(&types.RegisterTaskDefinitionInput{
+		Family: "worker",
+		ContainerDefinitions: []types.ContainerDefinition{{
+			Name:        "app",
+			Image:       "example/app:latest",
+			Environment: []types.KeyValuePair{{Name: "LOG_LEVEL", Value: "info"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("register task definition: %v", err)
+	}
+	defArn := reg.TaskDefinition.TaskDefinitionArn
+	// A stopped task keeps pointing at its revision after it is deregistered.
+	if _, err := h.ecs.DeregisterTaskDefinition("worker:1"); err != nil {
+		t.Fatalf("deregister: %v", err)
+	}
+	taskArn := "arn:aws:ecs:us-east-1:000000000000:task/default/abc123"
+	if err := store.SaveTask(&types.Task{
+		TaskArn:           taskArn,
+		ClusterArn:        "arn:aws:ecs:us-east-1:000000000000:cluster/default",
+		TaskDefinitionArn: defArn,
+		LastStatus:        "STOPPED",
+		Overrides: &types.TaskOverride{ContainerOverrides: []types.ContainerOverride{{
+			Name: "app", Environment: []types.KeyValuePair{{Name: "LOG_LEVEL", Value: "debug"}},
+		}}},
+	}); err != nil {
+		t.Fatalf("save task: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/_tarn/admin/ecs/environment?task="+url.QueryEscape(taskArn), nil)
+	rec := httptest.NewRecorder()
+	h.ECSEnvironment(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("environment status = %d, body: %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		HasOverrides bool `json:"hasOverrides"`
+		Containers   []struct {
+			Entries []ecssvc.EnvEntry `json:"entries"`
+		} `json:"containers"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !payload.HasOverrides || len(payload.Containers) != 1 {
+		t.Fatalf("unexpected payload: %+v", payload)
+	}
+	entries := payload.Containers[0].Entries
+	if len(entries) != 2 ||
+		entries[0].Source != ecssvc.EnvSourceEnvironment || entries[0].ShadowedBy != ecssvc.EnvSourceOverride ||
+		entries[1].Source != ecssvc.EnvSourceOverride || entries[1].Value != "debug" || entries[1].ShadowedBy != "" {
+		t.Fatalf("override should shadow the definition entry: %+v", entries)
 	}
 }

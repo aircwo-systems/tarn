@@ -7,7 +7,8 @@
   import { formatJSONForViewer } from "#lib/json-format";
   import type { CognitoClient, CognitoDecodedToken, CognitoTokens, CognitoUser } from "#lib/types";
   import { formatDate } from "#lib/utils";
-  import { createCopier, displayName, expiresIn } from "./cognito-ui.svelte";
+  import { createCopier } from "#lib/clipboard.svelte";
+  import { displayName, expiresIn } from "./cognito-ui.svelte";
 
   let {
     poolId,

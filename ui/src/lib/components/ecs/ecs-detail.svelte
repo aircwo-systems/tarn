@@ -1,6 +1,7 @@
 <script lang="ts">
   import { CheckIcon, CopyIcon, ListBulletsIcon, StopIcon } from "phosphor-svelte";
   import RcButton from "#lib/components/rack/rc-button.svelte";
+  import { createCopier } from "#lib/clipboard.svelte";
   import { stopECSTask } from "#lib/api";
   import RcPanel from "#lib/components/rack/rc-panel.svelte";
   import RcStat from "#lib/components/rack/rc-stat.svelte";
@@ -8,6 +9,7 @@
   import RcListRow from "#lib/components/rack/rc-list-row.svelte";
   import RcTonePill, { type Tone } from "#lib/components/rack/rc-tone-pill.svelte";
   import FunctionLogs from "#lib/components/functions/function-logs.svelte";
+  import EcsEnvironment from "#lib/components/ecs/ecs-environment.svelte";
   import {
     clusterLabel,
     findTaskDefinition,
@@ -121,14 +123,7 @@
     { label: "ARN", value: defArn || "--", mono: true, dim: true },
   ]);
 
-  let copied = $state(false);
-  let copyTimer: ReturnType<typeof setTimeout> | undefined;
-  async function copyArn() {
-    await navigator.clipboard.writeText(sel.resource.arn);
-    copied = true;
-    clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => (copied = false), 1600);
-  }
+  const copier = createCopier();
 
   function healthTone(health: string): Tone {
     const h = health.toUpperCase();
@@ -160,8 +155,8 @@
         <button type="button" class="btn danger" onclick={() => (confirmStop = true)}><StopIcon size={12} weight="fill" />Stop</button>
       {/if}
       {#if logsHref}<a class="btn" href={logsHref}><ListBulletsIcon size={12} />Logs</a>{/if}
-      <button type="button" class="btn" onclick={copyArn}>
-        {#if copied}<CheckIcon size={12} class="ok" />Copied{:else}<CopyIcon size={12} />ARN{/if}
+      <button type="button" class="btn" onclick={() => copier.copy(sel.resource.arn, "arn")}>
+        {#if copier.copied === "arn"}<CheckIcon size={12} class="ok" />Copied{:else}<CopyIcon size={12} />ARN{/if}
       </button>
     </div>
   </header>
@@ -327,8 +322,14 @@
     </RcPanel>
   {/if}
 
+  {#if sel.kind === "task"}
+    <EcsEnvironment kind="task" target={{ task: sel.resource.arn }} index={2} />
+  {:else if sel.kind === "service" && defArn}
+    <EcsEnvironment kind="service" target={{ taskDefinition: defArn }} index={2} />
+  {/if}
+
   {#if logGroup}
-    <RcPanel title="Latest logs" index={2}>
+    <RcPanel title="Latest logs" index={3}>
       {#snippet actions()}
         <a class="btn ghost" href={logsHref}>Open in Logs</a>
       {/snippet}

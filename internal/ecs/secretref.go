@@ -28,31 +28,42 @@ type SecretsResolver interface {
 // (rather than a nil-pointer panic) if it was never wired up.
 func (r *Runner) SetSecretsResolver(resolver SecretsResolver) { r.secretsResolver = resolver }
 
-// resolveContainerSecrets resolves every entry in cd.Secrets into an
-// environment variable value, keyed by its Name. On any failure it returns a
+// resolveContainerEnvironment resolves the environment used at launch,
+// checking every configured secret reference. On failure it returns a
 // AWS-shaped ResourceInitializationError referencing the valueFrom that
 // failed — never the secret's value, which must not appear in a
 // StoppedReason, log line, trace, or Docker label.
-func (r *Runner) resolveContainerSecrets(cd types.ContainerDefinition) (map[string]string, error) {
-	if len(cd.Secrets) == 0 {
-		return nil, nil
-	}
-	if r.secretsResolver == nil {
+func (r *Runner) resolveContainerEnvironment(cd types.ContainerDefinition, override *types.ContainerOverride) (map[string]string, error) {
+	if len(cd.Secrets) > 0 && r.secretsResolver == nil {
 		return nil, fmt.Errorf("ResourceInitializationError: unable to pull secrets or registry auth: no secrets resolver configured for this account")
 	}
 
-	out := make(map[string]string, len(cd.Secrets))
-	for _, secret := range cd.Secrets {
-		value, err := r.resolveOneSecret(secret.ValueFrom)
-		if err != nil {
-			return nil, fmt.Errorf("ResourceInitializationError: unable to pull secrets or registry auth: unable to retrieve secret from valueFrom %q: %w", secret.ValueFrom, err)
+	entries := containerEnvironment(cd, override)
+	out := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		value := entry.Value
+		if entry.Source == EnvSourceSecret {
+			secret, err := resolveSecretRef(r.secretsResolver.GetSecretValue, entry.ValueFrom)
+			if err != nil {
+				return nil, fmt.Errorf("ResourceInitializationError: unable to pull secrets or registry auth: unable to retrieve secret from valueFrom %q: %w", entry.ValueFrom, err)
+			}
+			value = secret.value
 		}
-		out[secret.Name] = value
+		if entry.ShadowedBy == "" {
+			out[entry.Name] = value
+		}
 	}
 	return out, nil
 }
 
-// resolveOneSecret resolves a single valueFrom reference. Supported forms:
+type resolvedSecretRef struct {
+	id      string
+	jsonKey string
+	name    string
+	value   string
+}
+
+// resolveSecretRef resolves a single valueFrom reference. Supported forms:
 //   - a bare Secrets Manager secret name
 //   - a Secrets Manager ARN: arn:aws:secretsmanager:region:account:secret:NAME-xxxxxx
 //   - the same ARN with an appended :jsonKey:versionStage:versionId suffix,
@@ -63,25 +74,31 @@ func (r *Runner) resolveContainerSecrets(cd types.ContainerDefinition) (map[stri
 //
 // An SSM parameter ARN or name is explicitly rejected: Tarn has no SSM
 // service.
-func (r *Runner) resolveOneSecret(valueFrom string) (string, error) {
+func resolveSecretRef(lookup func(string) (*types.Secret, error), valueFrom string) (resolvedSecretRef, error) {
 	ref := strings.TrimSpace(valueFrom)
+	id, jsonKey := splitSecretValueFrom(ref)
+	result := resolvedSecretRef{id: id, jsonKey: jsonKey}
+	if lookup == nil {
+		return result, fmt.Errorf("no secrets resolver configured for this account")
+	}
 	if ref == "" {
-		return "", fmt.Errorf("empty valueFrom")
+		return result, fmt.Errorf("empty valueFrom")
 	}
 	if strings.HasPrefix(ref, "arn:aws:ssm:") || strings.Contains(ref, ":parameter/") {
-		return "", fmt.Errorf("SSM parameters are not supported")
+		return result, fmt.Errorf("SSM parameters are not supported")
 	}
 
-	secretID, jsonKey := splitSecretValueFrom(ref)
-
-	secret, err := r.secretsResolver.GetSecretValue(secretID)
+	secret, err := lookup(id)
 	if err != nil {
-		return "", fmt.Errorf("secret not found: %w", err)
+		return result, fmt.Errorf("secret not found: %w", err)
 	}
+	result.name = secret.Name
 	if jsonKey == "" {
-		return secret.SecretString, nil
+		result.value = secret.SecretString
+		return result, nil
 	}
-	return extractSecretJSONKey(secret.SecretString, jsonKey)
+	result.value, err = extractSecretJSONKey(secret.SecretString, jsonKey)
+	return result, err
 }
 
 // splitSecretValueFrom separates a Secrets Manager valueFrom into the plain

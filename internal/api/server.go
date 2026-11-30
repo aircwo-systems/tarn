@@ -501,6 +501,12 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /_tarn/admin/ecs/task-definitions/{family}", func(w http.ResponseWriter, r *http.Request) {
 		s.hs(r).Admin.ECSTaskDefinition(w, r)
 	})
+	mux.HandleFunc("GET /_tarn/admin/ecs/environment", func(w http.ResponseWriter, r *http.Request) {
+		s.hs(r).Admin.ECSEnvironment(w, r)
+	})
+	mux.HandleFunc("POST /_tarn/admin/ecs/environment/reveal", func(w http.ResponseWriter, r *http.Request) {
+		s.hs(r).Admin.ECSRevealEnvironment(w, r)
+	})
 	mux.HandleFunc("GET /_tarn/admin/logs/groups", func(w http.ResponseWriter, r *http.Request) {
 		s.hs(r).Admin.LogGroups(w, r)
 	})

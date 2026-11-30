@@ -145,7 +145,7 @@ func applyResourceOverrides(td *types.TaskDefinition, overrides *types.TaskOverr
 	out.ContainerDefinitions = make([]types.ContainerDefinition, len(td.ContainerDefinitions))
 	copy(out.ContainerDefinitions, td.ContainerDefinitions)
 	for i, cd := range out.ContainerDefinitions {
-		co := containerOverrideFor(overrides, cd.Name)
+		co := ContainerOverrideFor(overrides, cd.Name)
 		if co == nil {
 			continue
 		}

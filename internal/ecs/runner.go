@@ -840,7 +840,8 @@ func (r *Runner) startContainer(ctx context.Context, cluster *types.Cluster, tas
 		return clientError("task %s was stopped before container %s could start", task.TaskArn, cd.Name)
 	}
 
-	secretEnv, err := r.resolveContainerSecrets(cd)
+	override := ContainerOverrideFor(overrides, cd.Name)
+	env, err := r.resolveContainerEnvironment(cd, override)
 	if err != nil {
 		return err
 	}
@@ -849,13 +850,6 @@ func (r *Runner) startContainer(ctx context.Context, cluster *types.Cluster, tas
 		return fmt.Errorf("image %s: %w", cd.Image, err)
 	}
 
-	override := containerOverrideFor(overrides, cd.Name)
-	env := mergeContainerEnv(cd.Environment, override)
-	// Secrets win over a same-named Environment entry — see the comment on
-	// types.ContainerDefinition.Secrets for why.
-	for name, value := range secretEnv {
-		env[name] = value
-	}
 	cmd := resolveCommand(cd, override)
 
 	ports := make([]int, 0, len(cd.PortMappings))
@@ -2368,9 +2362,9 @@ func validateOverrides(td *types.TaskDefinition, overrides *types.TaskOverride) 
 	return nil
 }
 
-// containerOverrideFor returns the override entry for containerName, or nil
+// ContainerOverrideFor returns the override entry for containerName, or nil
 // if none was supplied.
-func containerOverrideFor(overrides *types.TaskOverride, containerName string) *types.ContainerOverride {
+func ContainerOverrideFor(overrides *types.TaskOverride, containerName string) *types.ContainerOverride {
 	if overrides == nil {
 		return nil
 	}
@@ -2380,22 +2374,6 @@ func containerOverrideFor(overrides *types.TaskOverride, containerName string) *
 		}
 	}
 	return nil
-}
-
-// mergeContainerEnv layers override environment entries on top of the task
-// definition's base environment without mutating either: override entries
-// replace matching names and add new ones.
-func mergeContainerEnv(base []types.KeyValuePair, override *types.ContainerOverride) map[string]string {
-	env := make(map[string]string, len(base))
-	for _, kv := range base {
-		env[kv.Name] = kv.Value
-	}
-	if override != nil {
-		for _, kv := range override.Environment {
-			env[kv.Name] = kv.Value
-		}
-	}
-	return env
 }
 
 // resolveCommand returns the override's command when it supplies one,

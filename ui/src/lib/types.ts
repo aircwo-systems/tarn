@@ -604,6 +604,50 @@ export interface ECSTaskDefinitionDetail {
   containers: ECSTaskDefinitionContainer[];
 }
 
+/** Where an ECS container environment variable comes from, lowest precedence first. */
+export type ECSEnvSource = "environment" | "override" | "secret";
+
+/** One configured variable. Secret entries carry their reference, never their value. */
+export interface ECSEnvEntry {
+  name: string;
+  source: ECSEnvSource | string;
+  value?: string;
+  valueFrom?: string;
+  secretId?: string;
+  jsonKey?: string;
+  /** The referenced secret's own name, when it exists. */
+  secretName?: string;
+  resolved?: boolean;
+  resolveError?: string;
+  /** Source of the entry that replaces this one at launch; empty when this one wins. */
+  shadowedBy?: ECSEnvSource | string;
+}
+
+export interface ECSEnvironmentFile {
+  Value?: string;
+  Type?: string;
+}
+
+export interface ECSContainerEnvView {
+  name: string;
+  entries: ECSEnvEntry[];
+  environmentFiles?: ECSEnvironmentFile[];
+}
+
+export interface ECSEnvironmentView {
+  taskDefinitionArn: string;
+  family: string;
+  revision: number;
+  hasOverrides: boolean;
+  containers: ECSContainerEnvView[];
+}
+
+export interface ECSSecretReveal {
+  container: string;
+  values: Record<string, string>;
+  errors: Record<string, string>;
+}
+
 export interface ECSLaunchedTask {
   taskArn: string;
   clusterArn: string;
