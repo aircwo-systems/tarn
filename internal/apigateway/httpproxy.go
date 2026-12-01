@@ -289,20 +289,53 @@ func (s *Service) forwardHTTPProxy(ctx context.Context, integration *types.APIGa
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	return s.roundTripProxy(ctx, method, upstream, headers, input.Body, timeout)
+}
+
+// ProxyCall is one upstream call made for an HTTP_PROXY integration.
+type ProxyCall struct {
+	Method  string
+	URL     *url.URL
+	Headers http.Header
+	Body    []byte
+	Timeout time.Duration
+}
+
+// ProxyResult is what a ProxyCall did. Out is API Gateway's response; Cause
+// says why the call failed, when it did.
+type ProxyResult struct {
+	Out            *InvokeOutput
+	UpstreamStatus int
+	Cause          string
+	Local          bool
+}
+
+// ForwardProxyCall sends one HTTP_PROXY call. REST APIs use it too, so both
+// API types share the transport, in-process dispatch to Tarn's own URLs,
+// timeouts and error responses.
+func (s *Service) ForwardProxyCall(ctx context.Context, call ProxyCall) ProxyResult {
+	res := s.roundTripProxy(ctx, call.Method, call.URL, call.Headers, call.Body, call.Timeout)
+	return ProxyResult{Out: res.out, UpstreamStatus: res.upstreamStatus, Cause: res.cause, Local: res.local}
+}
+
+func (s *Service) roundTripProxy(ctx context.Context, method string, upstream *url.URL, headers http.Header, body []byte, timeout time.Duration) httpProxyResult {
+	if len(body) > maxHTTPProxyPayload {
+		return httpProxyResult{out: gatewayError(http.StatusRequestEntityTooLarge, msgRequestTooLarge), cause: "request body over 10 MB"}
+	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var body io.Reader = http.NoBody
-	if len(input.Body) > 0 {
-		body = bytes.NewReader(input.Body)
+	var reqBody io.Reader = http.NoBody
+	if len(body) > 0 {
+		reqBody = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(callCtx, method, upstream.String(), body)
+	req, err := http.NewRequestWithContext(callCtx, method, upstream.String(), reqBody)
 	if err != nil {
 		return httpProxyResult{out: gatewayError(http.StatusInternalServerError, "Internal Server Error"), upstream: upstream, cause: err.Error()}
 	}
 	req.Header = headers
 	req.Host = upstream.Host
-	req.ContentLength = int64(len(input.Body))
+	req.ContentLength = int64(len(body))
 
 	res := httpProxyResult{upstream: upstream}
 	var rt http.RoundTripper = s.httpTransport
@@ -340,7 +373,14 @@ func (s *Service) forwardHTTPProxy(ctx context.Context, integration *types.APIGa
 
 // forwardRequestHeaders copies the inbound headers the upstream should see.
 func forwardRequestHeaders(input *InvokeInput, correlationID string, inboundHasCorrelation bool) http.Header {
-	headers := input.Headers.Clone()
+	return ForwardRequestHeaders(input.Headers, input.RemoteAddr, correlationID, inboundHasCorrelation)
+}
+
+// ForwardRequestHeaders copies the inbound headers an HTTP_PROXY upstream
+// should see: hop-by-hop headers dropped, X-Forwarded-For and -Proto set, and
+// X-Correlation-Id added when the caller sent none.
+func ForwardRequestHeaders(inbound http.Header, remoteAddr, correlationID string, inboundHasCorrelation bool) http.Header {
+	headers := inbound.Clone()
 	if headers == nil {
 		headers = http.Header{}
 	}
@@ -348,7 +388,7 @@ func forwardRequestHeaders(input *InvokeInput, correlationID string, inboundHasC
 	headers.Del("Host")
 	headers.Del("Content-Length")
 
-	if ip, _, err := net.SplitHostPort(input.RemoteAddr); err == nil {
+	if ip, _, err := net.SplitHostPort(remoteAddr); err == nil {
 		if prior := headers.Values("X-Forwarded-For"); len(prior) > 0 {
 			ip = strings.Join(prior, ", ") + ", " + ip
 		}
@@ -414,3 +454,33 @@ func gatewayError(status int, message string) *InvokeOutput {
 		Body:       []byte(`{"message":"` + message + `"}`),
 	}
 }
+
+// FillPathVariables replaces each {name} or {name+} in uri's path with
+// params[name], escaping each segment. REST API HTTP_PROXY integrations use it
+// with their mapped path parameters.
+func FillPathVariables(uri string, params map[string]string) string {
+	return fillPathVariables(uri, params)
+}
+
+// PathVariables lists the {name} or {name+} variables in uri's path.
+func PathVariables(uri string) []string {
+	var names []string
+	replacePathVariables(uri, func(name string) string {
+		names = append(names, name)
+		return ""
+	})
+	return names
+}
+
+// ValidateHTTPProxyURI checks that uri is an absolute http or https URL once
+// its path variables are filled.
+func ValidateHTTPProxyURI(uri string) error { return validateHTTPProxyURI(uri) }
+
+// NormalizeConnectionType validates an integration's ConnectionType.
+func NormalizeConnectionType(connectionType string) (string, error) {
+	return normalizeConnectionType(connectionType)
+}
+
+// ECSServiceFromPath returns the service name in a
+// /_ecs/{account}/{cluster}/{service}/... path.
+func ECSServiceFromPath(path string) (string, bool) { return ecsServiceFromPath(path) }

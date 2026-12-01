@@ -282,6 +282,7 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 	}
 	gatewayV1Svc.SetTraceStore(shared.traceStore)
 	gatewayV1Svc.SetCollector(shared.collector)
+	gatewayV1Svc.SetHTTPProxy(gatewaySvc.ForwardProxyCall)
 
 	// Event Source Mapping
 	esmStore := eventsource.NewStore(acctCfg)

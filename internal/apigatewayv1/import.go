@@ -227,6 +227,19 @@ func (s *Service) APIKeyAllowed(value, api, stage string) bool {
 	return false
 }
 
+// SetPolicy stores an API's resource policy. Tarn does not enforce it.
+func (s *Service) SetPolicy(id, policy string) (*types.RestAPI, error) {
+	api, err := s.GetAPI(id)
+	if err != nil {
+		return nil, err
+	}
+	api.Policy = policy
+	if err := s.store.SaveAPI(api); err != nil {
+		return nil, err
+	}
+	return s.GetAPI(id)
+}
+
 func (s *Service) PatchRestAPI(id string, ops []PatchOp) (*types.RestAPI, error) {
 	api, err := s.GetAPI(id)
 	if err != nil {
@@ -241,6 +254,8 @@ func (s *Service) PatchRestAPI(id string, ops []PatchOp) (*types.RestAPI, error)
 			api.Name = op.Value
 		case "/description":
 			api.Description = op.Value
+		case "/policy":
+			api.Policy = op.Value
 		case "/endpointConfiguration/types", "/endpointConfiguration/types/0":
 			if op.Value != "REGIONAL" && op.Value != "EDGE" && op.Value != "PRIVATE" {
 				return nil, fmt.Errorf("invalid endpoint type")

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,6 +51,7 @@ type Service struct {
 	store      *Store
 	traceStore *tracesvc.Store
 	collector  *tracesvc.Collector
+	httpProxy  ProxyForwarder
 }
 
 // InvokeInput captures request data for v1 invocations.
@@ -217,7 +219,12 @@ func (s *Service) DeleteResource(apiID, resourceID string) error {
 }
 
 // PutMethod creates or replaces a method on a resource.
-func (s *Service) PutMethod(apiID, resourceID, httpMethod, authorizationType string, requestParameters map[string]bool) (*types.RestMethod, error) {
+// MethodSettings holds optional PutMethod fields.
+type MethodSettings struct {
+	APIKeyRequired bool
+}
+
+func (s *Service) PutMethod(apiID, resourceID, httpMethod, authorizationType string, requestParameters map[string]bool, settings ...MethodSettings) (*types.RestMethod, error) {
 	if httpMethod == "" {
 		return nil, errors.New("httpMethod is required")
 	}
@@ -230,6 +237,9 @@ func (s *Service) PutMethod(apiID, resourceID, httpMethod, authorizationType str
 		RestAPIID:         apiID,
 		AuthorizationType: authorizationType,
 		RequestParameters: requestParameters,
+	}
+	for _, st := range settings {
+		m.APIKeyRequired = st.APIKeyRequired
 	}
 	if err := s.store.PutMethod(apiID, m); err != nil {
 		return nil, err
@@ -270,6 +280,8 @@ func (s *Service) PatchMethod(apiID, resourceID, httpMethod string, ops []PatchO
 			}
 		case path == "/authorizationType" && (op.Op == "replace" || op.Op == "add"):
 			method.AuthorizationType = op.Value
+		case path == "/apiKeyRequired" && (op.Op == "replace" || op.Op == "add"):
+			method.APIKeyRequired = op.Value == "true"
 		}
 	}
 	if err := s.store.PutMethod(apiID, method); err != nil {
@@ -279,7 +291,13 @@ func (s *Service) PatchMethod(apiID, resourceID, httpMethod string, ops []PatchO
 }
 
 // PutIntegration creates or replaces an integration on a method.
-func (s *Service) PutIntegration(apiID, resourceID, httpMethod string, intType, intHTTPMethod, uri string, requestParameters map[string]string, requestTemplates map[string]string) (*types.RestIntegration, error) {
+// IntegrationSettings holds PutIntegration fields that only some integration types use.
+type IntegrationSettings struct {
+	ConnectionType  string
+	TimeoutInMillis int
+}
+
+func (s *Service) PutIntegration(apiID, resourceID, httpMethod string, intType, intHTTPMethod, uri string, requestParameters map[string]string, requestTemplates map[string]string, settings ...IntegrationSettings) (*types.RestIntegration, error) {
 	if intType == "" {
 		return nil, errors.New("type is required")
 	}
@@ -298,8 +316,16 @@ func (s *Service) PutIntegration(apiID, resourceID, httpMethod string, intType, 
 		RequestParameters: requestParameters,
 		RequestTemplates:  requestTemplates,
 	}
+	for _, st := range settings {
+		integ.ConnectionType = st.ConnectionType
+		integ.TimeoutInMillis = st.TimeoutInMillis
+	}
 
 	switch intType {
+	case integrationTypeHTTPProxy:
+		if err := normalizeHTTPProxyIntegration(integ); err != nil {
+			return nil, err
+		}
 	case integrationTypeAWSProxy:
 		if uri != "" {
 			_, fnName, err := parseLambdaIntegrationURI(uri)
@@ -359,6 +385,14 @@ func (s *Service) PatchIntegration(apiID, resourceID, httpMethod string, ops []P
 			integ.Type = op.Value
 		case path == "/httpMethod":
 			integ.HTTPMethod = op.Value
+		case path == "/connectionType":
+			integ.ConnectionType = op.Value
+		case path == "/timeoutInMillis":
+			ms, err := strconv.Atoi(op.Value)
+			if err != nil {
+				return nil, fmt.Errorf("invalid timeoutInMillis %q", op.Value)
+			}
+			integ.TimeoutInMillis = ms
 		case strings.HasPrefix(path, "/requestParameters/"):
 			key := jsonPointerDecode(strings.TrimPrefix(path, "/requestParameters/"))
 			if integ.RequestParameters == nil {
@@ -562,17 +596,21 @@ func (s *Service) Invoke(ctx context.Context, input *InvokeInput) (*InvokeOutput
 		return &InvokeOutput{StatusCode: http.StatusNotFound, Body: []byte(`{"message":"Resource not found"}`)}, nil
 	}
 
-	// Get method
-	method, err := s.store.GetMethod(api.ID, resource.ID, strings.ToUpper(input.Method))
+	// Get method; an ANY method serves any verb without its own method.
+	methodName := strings.ToUpper(input.Method)
+	method, err := s.store.GetMethod(api.ID, resource.ID, methodName)
 	if err != nil {
-		return &InvokeOutput{StatusCode: http.StatusMethodNotAllowed, Body: []byte(`{"message":"Method not allowed"}`)}, nil
+		methodName = "ANY"
+		if method, err = s.store.GetMethod(api.ID, resource.ID, methodName); err != nil {
+			return &InvokeOutput{StatusCode: http.StatusMethodNotAllowed, Body: []byte(`{"message":"Method not allowed"}`)}, nil
+		}
 	}
 	if method.APIKeyRequired && !s.APIKeyAllowed(input.Headers.Get("x-api-key"), api.ID, input.Stage) {
 		return &InvokeOutput{StatusCode: 403, Body: []byte(`{"message":"Forbidden"}`)}, nil
 	}
 
 	// Get integration
-	integration, err := s.store.GetIntegration(api.ID, resource.ID, strings.ToUpper(input.Method))
+	integration, err := s.store.GetIntegration(api.ID, resource.ID, methodName)
 	if err != nil {
 		return &InvokeOutput{StatusCode: http.StatusInternalServerError, Body: []byte(`{"message":"Integration not configured"}`)}, nil
 	}
@@ -586,6 +624,8 @@ func (s *Service) Invoke(ctx context.Context, input *InvokeInput) (*InvokeOutput
 		return out, svcErr
 	case integrationTypeMock:
 		return s.invokeMockIntegration(api, input, integration, pathParams, traceStart)
+	case integrationTypeHTTPProxy:
+		return s.invokeHTTPProxyIntegration(ctx, api, input, integration, resource, pathParams, traceStart), nil
 	default:
 		return &InvokeOutput{StatusCode: http.StatusNotImplemented, Body: []byte(`{"message":"Integration type not supported"}`)}, nil
 	}
@@ -809,13 +849,25 @@ func matchResource(resources []*types.RestResource, path string) (*types.RestRes
 	for _, res := range resources {
 		resPath := normalizePath(res.Path)
 		resSegs := pathSegments(resPath)
-		if len(resSegs) != len(pathSegs) {
+		greedy := len(resSegs) > 0 && isGreedyPathParam(resSegs[len(resSegs)-1])
+		if greedy {
+			// {name+} is last and matches one or more remaining segments.
+			if len(pathSegs) < len(resSegs) {
+				continue
+			}
+		} else if len(resSegs) != len(pathSegs) {
 			continue
 		}
 		params := map[string]string{}
 		matched := true
 		specificity := 0
 		for i, seg := range resSegs {
+			if greedy && i == len(resSegs)-1 {
+				params[seg[1:len(seg)-2]] = strings.Join(pathSegs[i:], "/")
+				// A greedy match never beats an exact or single-segment one.
+				specificity--
+				continue
+			}
 			if isPathParam(seg) {
 				name := seg[1 : len(seg)-1]
 				params[name] = pathSegs[i]
@@ -836,6 +888,10 @@ func matchResource(resources []*types.RestResource, path string) (*types.RestRes
 		bestParams = nil
 	}
 	return best, bestParams
+}
+
+func isGreedyPathParam(seg string) bool {
+	return strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "+}")
 }
 
 func isPathParam(seg string) bool {

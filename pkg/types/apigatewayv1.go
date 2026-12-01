@@ -55,7 +55,9 @@ type RestAPI struct {
 	RootResourceID        string                     `json:"rootResourceId"`
 	APIArn                string                     `json:"apiArn,omitempty"`
 	Tags                  map[string]string          `json:"tags,omitempty"`
-	CreatedDate           UnixTime                   `json:"createdDate"`
+	// Policy is the API's resource policy. Tarn stores it but does not enforce it.
+	Policy      string   `json:"policy,omitempty"`
+	CreatedDate UnixTime `json:"createdDate"`
 }
 
 // RestResource represents a resource (path segment) in the REST API resource tree.
@@ -89,6 +91,8 @@ type RestIntegration struct {
 	MethodHTTPMethod  string            `json:"methodHttpMethod,omitempty"`
 	RequestParameters map[string]string `json:"requestParameters,omitempty"`
 	RequestTemplates  map[string]string `json:"requestTemplates,omitempty"`
+	ConnectionType    string            `json:"connectionType,omitempty"`
+	TimeoutInMillis   int               `json:"timeoutInMillis,omitempty"`
 	// Resolved backend fields (not serialized to API response)
 	LambdaFunctionName string `json:"lambdaFunctionName,omitempty"`
 	SQSQueueName       string `json:"sqsQueueName,omitempty"`

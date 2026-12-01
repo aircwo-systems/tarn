@@ -30,6 +30,7 @@ func (h *Handler) CreateRestAPI(w http.ResponseWriter, r *http.Request) {
 		Name                  string                           `json:"name"`
 		Description           string                           `json:"description"`
 		Tags                  map[string]string                `json:"tags"`
+		Policy                string                           `json:"policy"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
@@ -39,6 +40,12 @@ func (h *Handler) CreateRestAPI(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 		return
+	}
+	if req.Policy != "" {
+		if api, err = h.svc.SetPolicy(api.ID, req.Policy); err != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
+			return
+		}
 	}
 	writeJSON(w, http.StatusCreated, api)
 }
@@ -136,12 +143,14 @@ func (h *Handler) PutMethod(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AuthorizationType string          `json:"authorizationType"`
 		RequestParameters map[string]bool `json:"requestParameters"`
+		APIKeyRequired    bool            `json:"apiKeyRequired"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 		return
 	}
-	method, err := h.svc.PutMethod(apiID, resourceID, httpMethod, req.AuthorizationType, req.RequestParameters)
+	method, err := h.svc.PutMethod(apiID, resourceID, httpMethod, req.AuthorizationType, req.RequestParameters,
+		svc.MethodSettings{APIKeyRequired: req.APIKeyRequired})
 	if err != nil {
 		status, code := errorStatus(err)
 		writeError(w, status, code, err.Error())
@@ -211,12 +220,15 @@ func (h *Handler) PutIntegration(w http.ResponseWriter, r *http.Request) {
 		URI               string            `json:"uri"`
 		RequestParameters map[string]string `json:"requestParameters"`
 		RequestTemplates  map[string]string `json:"requestTemplates"`
+		ConnectionType    string            `json:"connectionType"`
+		TimeoutInMillis   int               `json:"timeoutInMillis"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 		return
 	}
-	integ, err := h.svc.PutIntegration(apiID, resourceID, httpMethod, req.Type, req.HTTPMethod, req.URI, req.RequestParameters, req.RequestTemplates)
+	integ, err := h.svc.PutIntegration(apiID, resourceID, httpMethod, req.Type, req.HTTPMethod, req.URI, req.RequestParameters, req.RequestTemplates,
+		svc.IntegrationSettings{ConnectionType: req.ConnectionType, TimeoutInMillis: req.TimeoutInMillis})
 	if err != nil {
 		status, code := errorStatus(err)
 		writeError(w, status, code, err.Error())
