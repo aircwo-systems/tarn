@@ -15,8 +15,31 @@ type contextKey struct{}
 
 // Fields holds ordered key/value pairs for one request's log line.
 type Fields struct {
-	mu    sync.Mutex
-	pairs [][2]string
+	mu      sync.Mutex
+	pairs   [][2]string
+	account string
+}
+
+// SetAccount records the account a request was served by when routing chose
+// one other than the caller's (an API Gateway invoke reaching the API's
+// owner, say), so its log line is written there. It is a no-op when ctx
+// carries no Fields.
+func SetAccount(ctx context.Context, accountID string) {
+	if f := FromContext(ctx); f != nil {
+		f.mu.Lock()
+		f.account = accountID
+		f.mu.Unlock()
+	}
+}
+
+// Account returns the account set with SetAccount, or "".
+func (f *Fields) Account() string {
+	if f == nil {
+		return ""
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.account
 }
 
 // WithFields returns a context carrying a new, empty Fields value.

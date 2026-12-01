@@ -370,6 +370,34 @@ func (s *Server) dynamoHS(r *http.Request) *HandlerSet {
 	return hs
 }
 
+// gatewayHS resolves the account for an API Gateway invoke URL. API IDs are
+// unique across accounts, as in AWS, so a call with no 12-digit access key (a
+// browser, or a service without AWS credentials) reaches the account that owns
+// the API when the request's own account does not hold it.
+func (s *Server) gatewayHS(r *http.Request, has func(*HandlerSet, string) bool) *HandlerSet {
+	hs := s.hs(r)
+	id := r.PathValue("apiId")
+	if id == "" || account.FromRequest(r, "") != "" || (hs != nil && has(hs, id)) {
+		return hs
+	}
+	owners := s.registry.owners(func(h *HandlerSet) bool { return has(h, id) })
+	if len(owners) == 1 {
+		if owner := s.registry.get(owners[0]); owner != nil {
+			reqlog.SetAccount(r.Context(), owners[0])
+			return owner
+		}
+	}
+	return hs
+}
+
+func hasRestAPI(h *HandlerSet, id string) bool {
+	return h.APIGatewayV1 != nil && h.APIGatewayV1.HasAPI(id)
+}
+
+func hasHTTPAPI(h *HandlerSet, id string) bool {
+	return h.APIGateway != nil && h.APIGateway.HasAPI(id)
+}
+
 // hs resolves the per-account HandlerSet for the incoming request.
 func (s *Server) hs(r *http.Request) *HandlerSet {
 	accountID := account.FromRequest(r, s.cfg.AccountID)
@@ -732,8 +760,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		http.MethodPatch, http.MethodDelete, http.MethodOptions, http.MethodHead,
 	} {
 		m := method
-		mux.HandleFunc(m+" /_aws/execute-api/{apiId}/{stage}/{proxy...}", func(w http.ResponseWriter, r *http.Request) { s.hs(r).APIGatewayV1.Invoke(w, r) })
-		mux.HandleFunc(m+" /_aws/execute-api/{apiId}/{stage}", func(w http.ResponseWriter, r *http.Request) { s.hs(r).APIGatewayV1.Invoke(w, r) })
+		mux.HandleFunc(m+" /_aws/execute-api/{apiId}/{stage}/{proxy...}", func(w http.ResponseWriter, r *http.Request) { s.gatewayHS(r, hasRestAPI).APIGatewayV1.Invoke(w, r) })
+		mux.HandleFunc(m+" /_aws/execute-api/{apiId}/{stage}", func(w http.ResponseWriter, r *http.Request) { s.gatewayHS(r, hasRestAPI).APIGatewayV1.Invoke(w, r) })
 	}
 
 	// API Gateway v2 API — AWS-compatible endpoints
@@ -770,8 +798,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		http.MethodPatch, http.MethodDelete, http.MethodOptions, http.MethodHead,
 	} {
 		m := method
-		mux.HandleFunc(m+" /_apigateway/{apiId}/{stage}/{proxy...}", func(w http.ResponseWriter, r *http.Request) { s.hs(r).APIGateway.Invoke(w, r) })
-		mux.HandleFunc(m+" /_apigateway/{apiId}/{stage}", func(w http.ResponseWriter, r *http.Request) { s.hs(r).APIGateway.Invoke(w, r) })
+		mux.HandleFunc(m+" /_apigateway/{apiId}/{stage}/{proxy...}", func(w http.ResponseWriter, r *http.Request) { s.gatewayHS(r, hasHTTPAPI).APIGateway.Invoke(w, r) })
+		mux.HandleFunc(m+" /_apigateway/{apiId}/{stage}", func(w http.ResponseWriter, r *http.Request) { s.gatewayHS(r, hasHTTPAPI).APIGateway.Invoke(w, r) })
 	}
 
 	// Event Source Mapping API
@@ -1025,7 +1053,11 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 			// logs stay account-specific; fall back to the server-level logs
 			// service if the account has none.
 			logsSvc := s.logsSvc
-			if hs := s.hs(r); hs != nil && hs.Logs != nil {
+			hs := s.hs(r)
+			if served := fields.Account(); served != "" {
+				hs = s.registry.get(served)
+			}
+			if hs != nil && hs.Logs != nil {
 				logsSvc = hs.Logs
 			}
 			if logsSvc != nil {
@@ -1141,7 +1173,7 @@ func (s *Server) dispatchProtocolRequest(w http.ResponseWriter, r *http.Request)
 			if len(parts) == 4 {
 				r.SetPathValue("proxy", parts[3])
 			}
-			hs.APIGatewayV1.Invoke(w, r)
+			s.gatewayHS(r, hasRestAPI).APIGatewayV1.Invoke(w, r)
 			return true
 		}
 	}

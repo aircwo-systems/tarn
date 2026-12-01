@@ -18,6 +18,12 @@ type Handler struct {
 	svc *apisvc.Service
 }
 
+// HasAPI reports whether this account holds the HTTP API with id.
+func (h *Handler) HasAPI(id string) bool {
+	_, err := h.svc.GetAPI(id)
+	return err == nil
+}
+
 // NewHandler creates a new API Gateway handler.
 func NewHandler(svc *apisvc.Service) *Handler {
 	return &Handler{svc: svc}
