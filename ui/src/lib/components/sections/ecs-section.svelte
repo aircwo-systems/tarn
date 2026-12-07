@@ -7,7 +7,7 @@
   import EcsDetail from "#lib/components/ecs/ecs-detail.svelte";
   import EcsRunTaskDialog from "#lib/components/ecs/ecs-run-task-dialog.svelte";
   import { getDashboard, getDashboardFilters, refresh } from "#lib/state.svelte";
-  import { ecsKey, type EcsSelection } from "#lib/ecs";
+  import { countRunningECSTasks, ecsKey, type EcsSelection } from "#lib/ecs";
 
   let {
     sidebarCollapsed = false,
@@ -38,7 +38,7 @@
     return clusters[0] ? { kind: "cluster", resource: clusters[0] } : null;
   });
 
-  const runningTasks = $derived(tasks.filter((t) => t.lastStatus?.toUpperCase() === "RUNNING").length);
+  const runningTasks = $derived(countRunningECSTasks(ecs));
 
   function select(sel: EcsSelection) {
     selectedKey = ecsKey(sel.kind, sel.resource.arn);

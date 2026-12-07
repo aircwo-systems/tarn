@@ -1,7 +1,31 @@
 import { describe, expect, test } from "bun:test";
-import { countECSResources, isActiveTask } from "./ecs";
+import { countECSResources, countRunningECSTasks, isActiveTask } from "./ecs";
 
-describe("ECS sidebar count helpers", () => {
+describe("ECS count helpers", () => {
+  test("counts six running service replicas and standalone tasks without counting pending or stopped tasks", () => {
+    const tasks = [
+      ["RUNNING", "service:api"],
+      ["RUNNING", "service:api"],
+      ["RUNNING", "service:frontend"],
+      ["RUNNING", "service:worker"],
+      ["RUNNING", "service:gateway"],
+      ["RUNNING", "family:job"],
+      ["PENDING", "service:worker"],
+      ["STOPPED", "family:job"],
+    ].map(([lastStatus, group], index) => ({
+      arn: `arn:task/${index}`,
+      clusterArn: "arn:cluster/app",
+      taskDefinitionArn: "arn:td/app:1",
+      lastStatus,
+      desiredStatus: lastStatus === "STOPPED" ? "STOPPED" : "RUNNING",
+      group,
+    }));
+
+    expect(countRunningECSTasks({ tasks })).toBe(6);
+    expect(countRunningECSTasks({})).toBe(0);
+    expect(countRunningECSTasks(undefined)).toBe(0);
+  });
+
   test("treats non-stopped tasks as active", () => {
     expect(
       isActiveTask({

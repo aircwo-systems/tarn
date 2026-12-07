@@ -45,7 +45,7 @@
     matchesResourceType,
     matchesInfrastructureFilter,
   } from "#lib/filter-utils";
-  import { countECSResources } from "#lib/ecs";
+  import { countECSResources, countRunningECSTasks } from "#lib/ecs";
   import { isRedisProbeKind } from "#lib/redis";
   import {
     TabNavigationHistory,
@@ -232,7 +232,9 @@
   const countGateways    = $derived((dashboard.data?.gateways ?? []).filter(g => matchesResourceFilter("gateway", filters.tagFilter, g.tags)).length);
   const visibleFunctions = $derived((dashboard.data?.functions ?? []).filter(f => matchesResourceFilter("function", filters.tagFilter, f.tags)));
   const countFunctions   = $derived(visibleFunctions.length);
-  const countECS         = $derived(!matchesResourceType("ecs", filters.tagFilter) ? 0 : countECSResources(dashboard.data?.ecs));
+  const visibleECS = $derived(matchesResourceType("ecs", filters.tagFilter) ? dashboard.data?.ecs : undefined);
+  const countECS = $derived(countECSResources(visibleECS));
+  const runningECSTasks = $derived(countRunningECSTasks(visibleECS));
   const visibleQueues = $derived((dashboard.data?.queues ?? []).filter(q => matchesResourceFilter("queue", filters.tagFilter, q.tags)));
   const countQueues      = $derived(visibleQueues.length);
   const countTopics      = $derived((dashboard.data?.topics ?? []).filter(t => matchesResourceFilter("topic", filters.tagFilter, t.tags)).length);
@@ -314,7 +316,7 @@
             note: dashboard.error ? "Refresh failed · showing last known data" : undefined,
           },
         },
-        { id: "ecs",          label: "ECS",            icon: CubeIcon,                 count: countECS           },
+        { id: "ecs",          label: "ECS",            icon: CubeIcon,                 count: runningECSTasks    },
         {
           id: "queues", label: "Queues", icon: ChatCircleIcon, count: countQueues,
           widget: {

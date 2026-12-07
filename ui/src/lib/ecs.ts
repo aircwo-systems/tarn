@@ -82,6 +82,10 @@ export function isActiveTask(task: ECSTaskSummary): boolean {
   return task.lastStatus?.trim().toUpperCase() !== "STOPPED";
 }
 
+export function countRunningECSTasks(ecs: ECSOverview | undefined): number {
+  return ecs?.tasks?.filter((task) => task.lastStatus?.trim().toUpperCase() === "RUNNING").length ?? 0;
+}
+
 /**
  * The implicit "default" cluster always exists (the backend creates it on
  * ListClusters, as AWS does), so it's only worth counting once something
