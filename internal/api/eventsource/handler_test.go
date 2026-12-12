@@ -3,6 +3,7 @@ package eventsource
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -76,6 +77,70 @@ func TestCreateAndGetMapping(t *testing.T) {
 
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("get status = %d, want %d", rec2.Code, http.StatusOK)
+	}
+}
+
+func TestSQSMappingBatchLimits(t *testing.T) {
+	for _, tc := range []struct {
+		queue      string
+		batch      int
+		window     int
+		wantStatus int
+	}{
+		{"standard", 10_000, 1, http.StatusCreated},
+		{"standard", 10_001, 1, http.StatusBadRequest},
+		{"standard", 1000, 0, http.StatusBadRequest},
+		{"standard", 1000, 301, http.StatusBadRequest},
+		{"orders.fifo", 10, 0, http.StatusCreated},
+		{"orders.fifo", 11, 1, http.StatusBadRequest},
+	} {
+		t.Run(fmt.Sprintf("%s-%d-%d", tc.queue, tc.batch, tc.window), func(t *testing.T) {
+			h := newTestHandler(t)
+			body := fmt.Appendf(nil, `{"EventSourceArn":"arn:aws:sqs:us-east-1:000000000000:%s","FunctionName":"fn","BatchSize":%d,"MaximumBatchingWindowInSeconds":%d,"Enabled":false}`, tc.queue, tc.batch, tc.window)
+			req := httptest.NewRequest(http.MethodPost, eventSourceMappingsPath, bytes.NewReader(body))
+			rec := httptest.NewRecorder()
+			h.Create(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status=%d, want %d, body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if rec.Code == http.StatusCreated {
+				var mapping mappingResponse
+				if err := json.NewDecoder(rec.Body).Decode(&mapping); err != nil || mapping.BatchSize != tc.batch {
+					t.Fatalf("batch size=%d, error=%v, want batch size %d", mapping.BatchSize, err, tc.batch)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateValidatesCombinedSQSBatchingConfiguration(t *testing.T) {
+	h := newTestHandler(t)
+	body := `{"EventSourceArn":"arn:aws:sqs:us-east-1:000000000000:standard","FunctionName":"fn","BatchSize":10,"Enabled":false}`
+	rec := httptest.NewRecorder()
+	h.Create(rec, httptest.NewRequest(http.MethodPost, eventSourceMappingsPath, bytes.NewBufferString(body)))
+	var mapping mappingResponse
+	if err := json.NewDecoder(rec.Body).Decode(&mapping); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("create status=%d, error=%v", rec.Code, err)
+	}
+	for _, tc := range []struct {
+		body       string
+		wantStatus int
+	}{
+		{`{"BatchSize":1000}`, http.StatusBadRequest},
+		{`{"BatchSize":1000,"MaximumBatchingWindowInSeconds":1}`, http.StatusOK},
+		{`{"MaximumBatchingWindowInSeconds":0}`, http.StatusBadRequest},
+	} {
+		req := httptest.NewRequest(http.MethodPut, eventSourceMappingUUID+mapping.UUID, bytes.NewBufferString(tc.body))
+		req.SetPathValue("uuid", mapping.UUID)
+		rec := httptest.NewRecorder()
+		h.Update(rec, req)
+		if rec.Code != tc.wantStatus {
+			t.Fatalf("update %s: status=%d, want %d, body=%s", tc.body, rec.Code, tc.wantStatus, rec.Body.String())
+		}
+	}
+	saved, err := h.svc.GetMapping(mapping.UUID)
+	if err != nil || saved.BatchSize != 1000 || saved.MaximumBatchingWindowInSeconds != 1 {
+		t.Fatalf("saved mapping=%+v, error=%v, want 1000 records with a 1s window", saved, err)
 	}
 }
 

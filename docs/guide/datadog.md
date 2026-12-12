@@ -26,14 +26,16 @@ before calling `dd-trace.init()`.
 
 ## Supported intake
 
-- `GET /info` advertises the supported agent trace protocol.
+- `GET /info` advertises the supported Agent trace endpoints.
 - `PUT /v0.4/traces` and `POST /v0.4/traces` accept Datadog v0.4 MessagePack or JSON trace batches. Python's `ddtrace` uses POST.
+- `PUT /v0.7/traces` and `POST /v0.7/traces` accept Datadog v0.7 MessagePack `TracerPayload` batches. Use v0.7 if your tracer can send that format.
 - `POST /api/v2/logs` and `POST /v1/input` accept JSON arrays of log records.
 
 All intake bodies may use gzip. Both compressed and decompressed bodies are
-limited to 8 MiB. A trace or log batch can contain at most 10,000 records.
+limited to 8 MiB. A trace batch can contain at most 10,000 spans. A v0.7 batch
+can contain at most 10,000 chunks. A log batch can contain at most 10,000 records.
 Other Datadog protocols, metrics, profiling and agent telemetry are not
-implemented. Configure tracers to use v0.4.
+implemented. The Node.js and Python examples use v0.4.
 
 For Python, install `ddtrace` and set `DD_TRACE_API_VERSION=v0.4` together with
 `DD_TRACE_AGENT_URL`, `DD_SERVICE`, and `DD_TAGS` above. Instrument supported
@@ -41,9 +43,10 @@ libraries with `import ddtrace.auto` at startup or `ddtrace.patch()`, and use
 `tracer.trace()` for worker or CLI entrypoints that have no web framework span.
 
 The `tarn.account_id` span tag or `ddtags` log tag selects a twelve-digit Tarn
-account. A signed numeric access key or `X-Tarn-Account-Id` header can also
-select it. Conflicting selections, invalid IDs and archived accounts are
-rejected. Untagged data uses Tarn's configured default account.
+account. A v0.7 tracer can also set `tarn.account_id` on the payload or chunk.
+A signed numeric access key or `X-Tarn-Account-Id` header can also select the
+account. Tarn rejects conflicting selections, invalid IDs, and archived
+accounts. Untagged data uses Tarn's configured default account.
 
 Imported traces appear only in their selected account. IDs, parent IDs,
 nanosecond timestamps and durations are retained. Chunks from different
@@ -107,7 +110,7 @@ Tarn reads the SDK's `_datadog` message attribute and joins its own messaging
 spans to that request. This works for external Node services, including ECS
 applications, as well as server-side frontends. Other tracers can use the same
 Datadog or W3C text-map carrier, but their SDK instrumentation must propagate
-it and their trace exporter must use the supported v0.4 intake.
+it and their trace exporter must use v0.4 or v0.7 intake.
 
 SNS binary attributes and SQS string or binary attributes are supported.
 Tarn preserves the carrier through raw SNS delivery, SNS notification

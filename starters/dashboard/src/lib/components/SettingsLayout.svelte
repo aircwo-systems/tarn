@@ -174,10 +174,7 @@
   }
   .settings-panel {
     scroll-margin-top: 12px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-panel);
-    padding: 16px 18px;
-    background: var(--surface);
+    padding: 6px 2px 22px;
   }
   @media (max-width: 1000px) {
     .settings-grid {
@@ -213,7 +210,6 @@
     }
     .settings-panel {
       scroll-margin-top: 72px;
-      padding: 16px;
     }
   }
 </style>

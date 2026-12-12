@@ -11,15 +11,18 @@ Reusable components live in `src/lib/components/`. Worker-specific examples live
 | `SettingsLayout`     | `sections`, `section` snippet                                             | Sticky submenu, section jumps and scroll tracking              |
 | `ResourceLayout`     | `label`, `items`, `selectedId`, `onselect`, `children`, bound `collapsed` | Vertical resource submenu that collapses into horizontal pills |
 | `SectionSkeleton`    | No inputs                                                                 | Static generic layout recommendation                           |
-| `PageHeader`         | Title, description, optional actions/data label                           | Compact heading and sidebar toggle                             |
+| `PageHeader`         | Title, description, optional `toolbar` and actions/data label             | Compact heading, flexible filter slot and sidebar toggle       |
 | `TopologyCanvas`     | Nodes, edges, selection, bound expanded state                             | Dotted connection canvas with draggable nodes                  |
 | `Button`             | Native button attributes, `variant`, `children`                           | Consistent action treatment                                    |
 | `StatusBadge`        | `label`, `tone`                                                           | A named state with color and a dot                             |
 | `MetricStrip`        | `metrics`                                                                 | A divided set of operational measurements                      |
 | `Sparkline`          | `values`, `label`                                                         | A small historical line with a text alternative                |
-| `Panel`              | `title`, optional description/actions, `children`                         | Section heading and composable content                         |
+| `Panel`              | `title`, optional description/actions, `children`                         | Borderless section heading and composable content              |
 | `ResourceTable<Row>` | Rows, columns, cell snippet, optional selection                           | Semantic inventory table                                       |
 | `StateView`          | A loading, empty, or error state                                          | A bounded message with a retry action when needed              |
+| `TokenFilter`        | `tokens` (bindable), optional `label`, `placeholder`                      | Token filter for header toolbars                               |
+| `ActivityCube`       | `href`, `label`, `values`, optional `severity`, `tone`, `rows`, `onclick` | A 28px bar grid that links to the section it summarizes        |
+| `HoldToDelete`       | `id`, `name`, `description`, `onconfirm`, `oncancel`, optional `busy`     | A two-second hold-to-confirm destructive action                |
 
 All components use Svelte 5 runes, callback props, and snippets. Use the native button attribute types rather than introducing a separate event API.
 
@@ -47,7 +50,7 @@ All components use Svelte 5 runes, callback props, and snippets. Use the native 
 </Panel>
 ```
 
-`Panel` defaults to Tarn's rack section: a quiet border, 12px radius, and 16px by 18px padding. Use `flat` for an overview section that should share the surrounding workspace.
+`Panel` has no border, background, or radius. Its title and the space above it separate it from the next group. Controls inside a panel keep their own borders. There is no `flat` prop.
 
 ## Render domain data in a table
 
@@ -160,6 +163,53 @@ Import `MetricStrip` in the consuming component. Describe a real measurement win
 Counts come from the consuming product. The shell has no knowledge of workers. Phosphor icons use the same component interface, so another icon can replace the example's CPU or scroll glyph.
 
 Set `PageHeader.dataLabel` and the header description to describe the actual data connection. Use a live label only when backed by a current source and a stale-data policy.
+
+## Header toolbar and activity cubes
+
+`PageHeader` has a `toolbar` snippet between the heading and the actions. It takes the flexible middle of the header and wraps on narrow screens. Put a filter there, and keep page actions and activity in the `actions` snippet. When `actions` is supplied, it replaces the data label.
+
+```svelte
+<PageHeader title="Workers" description="{workers.length} workers">
+  {#snippet toolbar()}
+    <TokenFilter
+      bind:tokens={filterTokens}
+      label="Filter workers by name, pool or status"
+      placeholder="Filter by name, pool or status"
+    />
+  {/snippet}
+  {#snippet actions()}
+    <ActivityCube
+      href="/activity"
+      label="Events · last hour"
+      values={eventCounts}
+      severity={eventLevels}
+      rows={4}
+    />
+  {/snippet}
+</PageHeader>
+```
+
+`TokenFilter` binds a `string[]`. Enter or a comma turns the draft into tokens. Whitespace also separates tokens. Tokens are stored lowercased and deduplicated, so compare them against lowercased values. Blur commits the draft. Backspace with an empty draft removes the last token, and Escape clears the draft and all tokens. Each token is a button with an accessible remove label. The component does not decide what a token matches.
+
+`ActivityCube` is a 28px grid of bars that links to the section it summarizes. `values` fill the grid row by row, newest last, and bar height is relative to the largest value. The default grid is four columns by three rows, so pass 12 values. Set `rows={4}` for four rows and pass 16 values; fewer values leave the final cells empty. `severity` takes one `0`, `1` or `2` per value (ok, warning, error) and colors that cell. `tone` can be `accent` (the default), `neutral` or `danger`. Give each cube a label that names the measurement and time window, since the bars alone carry no text.
+
+## Hold to delete
+
+`HoldToDelete` is an inline confirmation, not a modal. Render it beside the item it affects, and mount it only while the user has chosen to delete. Holding the button for two seconds calls `onconfirm`. Releasing early, moving the pointer off the button, or losing focus cancels the hold. With a keyboard, hold Enter or Space. Escape calls `oncancel` from anywhere on the page. The component focuses its button on mount, so only one should be open at a time.
+
+```svelte
+{#if confirmDelete === workspace.id}
+  <HoldToDelete
+    id={workspace.id}
+    name={workspace.name}
+    description="Permanently removes its workers, queues and stored data."
+    onconfirm={() => removeWorkspace(workspace.id)}
+    oncancel={() => (confirmDelete = "")}
+  />
+{/if}
+```
+
+The `id` builds DOM ids, so it must be unique on the page. Set `busy` while the delete request is in flight; the button then reads as deleting and cannot be held. The component renders its own warning copy, so keep `description` specific about what is removed. The settings page is the working example.
 
 ## When to add a component
 

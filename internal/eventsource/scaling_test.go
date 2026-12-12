@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -125,6 +126,69 @@ func TestPollerDrainsBacklogConcurrently(t *testing.T) {
 	}
 	if peak > 4 {
 		t.Fatalf("peak concurrent invokes = %d, exceeds ScalingConfig.MaximumConcurrency 4", peak)
+	}
+}
+
+func TestStandardQueueDeliversLargeMappingBatch(t *testing.T) {
+	sqs := startSQS(t)
+	queue, err := sqs.CreateQueue("large-batch", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const batchSize = 1000
+	for i := 0; i < batchSize; i++ {
+		if _, err := sqs.SendMessage(queue.QueueName, fmt.Sprintf(`{"i":%d}`, i), 0, nil, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lambda := &slowLambda{inFlight: map[string]bool{}}
+	cfg := sqsTestConfig(t)
+	store := NewStore(cfg)
+	svc := NewService(cfg, store, lambda, sqs, nil)
+	mapping, err := svc.CreateMapping(queue.QueueArn, "fn", "fn", batchSize, 1, false, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newPoller(mapping, sqs, nil, lambda, store, nil, nil)
+	p.poll()
+	_, records, _ := lambda.snapshot()
+	if records != batchSize {
+		t.Fatalf("one invoke received %d records, want %d", records, batchSize)
+	}
+}
+
+func TestSQSPayloadLimitLeavesOverflowAvailable(t *testing.T) {
+	sqs := startSQS(t)
+	queue, err := sqs.CreateQueue("payload-limit", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each body grows to 1.5 MiB after JSON escaping. Four records with
+	// metadata no longer fit in Lambda's 6 MiB event.
+	body := strings.Repeat("<", 256*1024)
+	for i := 0; i < 5; i++ {
+		if _, err := sqs.SendMessage(queue.QueueName, body, 0, nil, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lambda := &slowLambda{inFlight: map[string]bool{}}
+	mapping := &types.EventSourceMapping{UUID: "payload-limit", QueueName: queue.QueueName, EventSourceArn: queue.QueueArn,
+		FunctionName: "fn", BatchSize: 1000, MaximumBatchingWindowInSeconds: 1}
+	p := newPoller(mapping, sqs, nil, lambda, NewStore(sqsTestConfig(t)), nil, nil)
+	if !p.poll() {
+		t.Fatal("a batch at the payload limit should keep draining")
+	}
+	if _, records, _ := lambda.snapshot(); records != 3 {
+		t.Fatalf("received %d records, want 3", records)
+	}
+	overflow, err := sqs.ReceiveMessage(queue.QueueName, 10, -1, 0)
+	if err != nil || len(overflow) != 2 {
+		t.Fatalf("received %d overflow messages, error=%v, want 2 messages", len(overflow), err)
+	}
+	for _, msg := range overflow {
+		if msg.ApproximateReceiveCount != 1 {
+			t.Errorf("overflow received %d times, want 1", msg.ApproximateReceiveCount)
+		}
 	}
 }
 

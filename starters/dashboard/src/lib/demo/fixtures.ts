@@ -1,4 +1,4 @@
-import type { Activity, Worker } from "./models";
+import type { Activity, Worker, Workspace } from "./models";
 
 export const workers: readonly Worker[] = [
   {
@@ -116,4 +116,38 @@ export const activity: readonly Activity[] = [
 
 export const throughput = [
   84, 92, 88, 108, 102, 118, 112, 132, 124, 142, 136, 148,
+];
+
+export const latencyTrend = [
+  210, 188, 204, 176, 192, 168, 181, 160, 172, 154, 149, 142,
+];
+
+export const errorTrend = [0, 1, 0, 0, 2, 1, 0, 3, 1, 0, 2, 1];
+
+/** Event counts per interval with the worst level seen: 0 ok, 1 warning, 2 error. */
+export const eventPulse: readonly { count: number; severity: 0 | 1 | 2 }[] = [
+  { count: 3, severity: 0 },
+  { count: 5, severity: 0 },
+  { count: 2, severity: 1 },
+  { count: 6, severity: 0 },
+  { count: 4, severity: 0 },
+  { count: 0, severity: 0 },
+  { count: 7, severity: 2 },
+  { count: 5, severity: 0 },
+  { count: 3, severity: 1 },
+  { count: 8, severity: 0 },
+  { count: 6, severity: 0 },
+  { count: 4, severity: 0 },
+];
+
+export const workspaces: readonly Workspace[] = [
+  { id: "default", name: "Default", resources: 24, archivedAt: null },
+  { id: "staging", name: "Staging", resources: 11, archivedAt: null },
+  { id: "load-test", name: "Load test", resources: 6, archivedAt: null },
+  {
+    id: "migration-q3",
+    name: "Migration Q3",
+    resources: 9,
+    archivedAt: "2026-09-12T09:00:00Z",
+  },
 ];

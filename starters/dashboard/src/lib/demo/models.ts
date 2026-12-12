@@ -32,3 +32,10 @@ export const activityTone = {
   warning: "warning",
   error: "danger",
 } satisfies Record<Activity["level"], Tone>;
+
+export interface Workspace {
+  id: string;
+  name: string;
+  resources: number;
+  archivedAt: string | null;
+}

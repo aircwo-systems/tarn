@@ -5,17 +5,15 @@
     description,
     actions,
     children,
-    flat = false,
   }: {
     title: string;
     description?: string;
     actions?: Snippet;
     children: Snippet;
-    flat?: boolean;
   } = $props();
 </script>
 
-<section class="panel" class:flat aria-label={title}>
+<section class="panel" aria-label={title}>
   <header>
     <div>
       <h2>{title}</h2>
@@ -27,18 +25,10 @@
 </section>
 
 <style>
+  /* Groups have no card chrome: space and the title separate them. */
   .panel {
     min-width: 0;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-panel);
-    padding: 16px 18px;
-    background: var(--surface);
-  }
-  .panel.flat {
-    border: 0;
-    border-radius: 0;
-    padding: 0;
-    background: transparent;
+    padding: 6px 2px 22px;
   }
   header {
     display: flex;

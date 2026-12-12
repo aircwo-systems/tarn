@@ -240,7 +240,13 @@ func TestBuildSQSEventPayload(t *testing.T) {
 		},
 	}
 
-	payload := buildSQSEventPayload(msgs, "arn:aws:sqs:us-east-1:000000000000:orders", "orders")
+	mapping := &types.EventSourceMapping{EventSourceArn: "arn:aws:sqs:us-east-1:000000000000:orders", QueueName: "orders", BatchSize: 1}
+	p := newPoller(mapping, &mockSQS{messages: msgs}, nil, nil, nil, nil, nil)
+	batch, err := p.receiveSQSEvent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := batch.payload
 
 	var result map[string][]sqsEventRecord
 	if err := json.Unmarshal(payload, &result); err != nil {

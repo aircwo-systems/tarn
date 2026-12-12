@@ -19,9 +19,17 @@ import (
 	logssvc "github.com/aircwo-systems/tarn/internal/logs"
 	tracesvc "github.com/aircwo-systems/tarn/internal/trace"
 	"github.com/vmihailenco/msgpack/v5"
+	"github.com/vmihailenco/msgpack/v5/msgpcode"
 )
 
-const maxDatadogBody = 8 << 20
+const (
+	maxDatadogBody  = 8 << 20
+	maxDatadogSpans = 10000
+	datadogV04Path  = "/v0.4/traces"
+	datadogV07Path  = "/v0.7/traces"
+)
+
+var errDatadogTraceBatchSize = errors.New("too many trace chunks or spans")
 
 // newDatadogMux serves the Datadog agent endpoints that tracers and log
 // forwarders call. It is the single list of those routes: requests it matches
@@ -29,8 +37,10 @@ const maxDatadogBody = 8 << 20
 func (s *Server) newDatadogMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /info", s.datadogInfo)
-	mux.HandleFunc("PUT /v0.4/traces", s.datadogTraces)
-	mux.HandleFunc("POST /v0.4/traces", s.datadogTraces)
+	for _, path := range []string{datadogV04Path, datadogV07Path} {
+		mux.HandleFunc("PUT "+path, s.datadogTraces)
+		mux.HandleFunc("POST "+path, s.datadogTraces)
+	}
 	mux.HandleFunc("POST /api/v2/logs", s.datadogLogs)
 	mux.HandleFunc("POST /v1/input", s.datadogLogs)
 	// Tracers poll remote configuration; 404 is the agent's "not enabled" reply.
@@ -38,7 +48,7 @@ func (s *Server) newDatadogMux() *http.ServeMux {
 	return mux
 }
 
-// Datadog v0.4 carries unsigned 64-bit IDs, not floating-point JSON numbers.
+// Both trace protocols carry unsigned 64-bit span IDs and trace ID low bits.
 type datadogSpan struct {
 	TraceID  uint64             `json:"trace_id" msgpack:"trace_id"`
 	SpanID   uint64             `json:"span_id" msgpack:"span_id"`
@@ -54,9 +64,43 @@ type datadogSpan struct {
 	Metrics  map[string]float64 `json:"metrics" msgpack:"metrics"`
 }
 
+// v0.7 wraps span lists in the Datadog Agent's MessagePack TracerPayload.
+type datadogTracerPayload struct {
+	Chunks datadogTraceList[datadogTraceChunk] `msgpack:"chunks"`
+	Tags   map[string]string                   `msgpack:"tags"`
+}
+
+type datadogTraceChunk struct {
+	Spans datadogTraceList[datadogSpan] `msgpack:"spans"`
+	Tags  map[string]string             `msgpack:"tags"`
+}
+
+// Decode v0.7 lists incrementally so an array header cannot drive a large allocation.
+type datadogTraceList[T any] []T
+
+func (list *datadogTraceList[T]) DecodeMsgpack(decoder *msgpack.Decoder) error {
+	length, err := decoder.DecodeArrayLen()
+	if err != nil || length < 0 {
+		return err
+	}
+	if length > maxDatadogSpans {
+		return errDatadogTraceBatchSize
+	}
+	items := make([]T, 0, min(length, 64))
+	for range length {
+		var item T
+		if err := decoder.Decode(&item); err != nil {
+			return err
+		}
+		items = append(items, item)
+	}
+	*list = items
+	return nil
+}
+
 func (s *Server) datadogInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version": "tarn", "endpoints": []string{"/v0.4/traces"},
+		"version": "tarn", "endpoints": []string{datadogV04Path, datadogV07Path},
 		"client_drop_p0s": false,
 	})
 }
@@ -131,33 +175,41 @@ func (s *Server) datadogTraces(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var chunks [][]datadogSpan
-	var err error
-	switch strings.Split(r.Header.Get("Content-Type"), ";")[0] {
-	case "application/json":
-		err = json.Unmarshal(body, &chunks)
-	case "application/msgpack", "application/x-msgpack":
-		err = msgpack.Unmarshal(body, &chunks)
-	default:
-		http.Error(w, "expected application/msgpack or application/json", http.StatusUnsupportedMediaType)
+	contentType, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
+	isMsgpack := contentType == "application/msgpack" || contentType == "application/x-msgpack"
+	v07 := r.URL.Path == datadogV07Path
+	if !isMsgpack {
+		if v07 {
+			http.Error(w, "expected application/msgpack", http.StatusUnsupportedMediaType)
+			return
+		}
+		if contentType != "application/json" {
+			http.Error(w, "expected application/msgpack or application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+	}
+
+	payload, err := decodeDatadogTraces(body, v07, isMsgpack)
+	if errors.Is(err, errDatadogTraceBatchSize) {
+		http.Error(w, errDatadogTraceBatchSize.Error(), http.StatusRequestEntityTooLarge)
 		return
 	}
-	if err != nil || chunks == nil {
-		http.Error(w, "invalid Datadog v0.4 traces", http.StatusBadRequest)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	accounts := make(map[string]struct{})
-	imports := make([]*tracesvc.Trace, 0, len(chunks))
+	imports := make([]*tracesvc.Trace, 0, len(payload.Chunks))
 	count := 0
-	for _, chunk := range chunks {
-		if len(chunk) == 0 {
+	for _, chunk := range payload.Chunks {
+		if len(chunk.Spans) == 0 {
 			continue
 		}
-		if count += len(chunk); count > 10000 {
+		if count += len(chunk.Spans); count > maxDatadogSpans {
 			http.Error(w, "too many spans", http.StatusRequestEntityTooLarge)
 			return
 		}
-		trace, err := s.datadogChunk(r, chunk)
+		trace, err := s.datadogChunk(r, chunk, payload.Tags)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -176,30 +228,76 @@ func (s *Server) datadogTraces(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"rate_by_service": map[string]float64{}})
 }
 
+func decodeDatadogTraces(body []byte, v07, isMsgpack bool) (datadogTracerPayload, error) {
+	var payload datadogTracerPayload
+	if v07 {
+		invalid := errors.New("invalid Datadog v0.7 traces")
+		if len(body) == 0 || !msgpcode.IsFixedMap(body[0]) && body[0] != msgpcode.Map16 && body[0] != msgpcode.Map32 {
+			return payload, invalid
+		}
+		reader := bytes.NewReader(body)
+		err := msgpack.NewDecoder(reader).Decode(&payload)
+		if errors.Is(err, errDatadogTraceBatchSize) {
+			return payload, err
+		}
+		if err != nil || payload.Chunks == nil || reader.Len() != 0 {
+			return payload, invalid
+		}
+		return payload, nil
+	}
+
+	var chunks [][]datadogSpan
+	var err error
+	if isMsgpack {
+		err = msgpack.Unmarshal(body, &chunks)
+	} else {
+		err = json.Unmarshal(body, &chunks)
+	}
+	if err != nil || chunks == nil {
+		return payload, errors.New("invalid Datadog v0.4 traces")
+	}
+	payload.Chunks = make([]datadogTraceChunk, len(chunks))
+	for i, spans := range chunks {
+		payload.Chunks[i].Spans = spans
+	}
+	return payload, nil
+}
+
 // datadogChunk converts one tracer chunk: spans of a single trace from one
-// process. Tags such as the account and the 128-bit high bits may appear only
-// on the chunk's local root span.
-func (s *Server) datadogChunk(r *http.Request, chunk []datadogSpan) (*tracesvc.Trace, error) {
-	traceID := chunk[0].TraceID
+// process. Routing and trace ID tags can also appear outside the span in v0.7.
+func (s *Server) datadogChunk(r *http.Request, chunk datadogTraceChunk, payloadTags map[string]string) (*tracesvc.Trace, error) {
+	traceID := chunk.Spans[0].TraceID
 	var tagged, high string
-	seen := make(map[uint64]bool, len(chunk))
-	spans := make([]tracesvc.Span, 0, len(chunk))
-	for _, sp := range chunk {
+	readTags := func(tags map[string]string) error {
+		if id := tags["tarn.account_id"]; id != "" {
+			if tagged != "" && tagged != id {
+				return errors.New("trace chunk contains multiple accounts")
+			}
+			tagged = id
+		}
+		if value := strings.ToLower(tags["_dd.p.tid"]); value != "" {
+			if _, err := strconv.ParseUint(value, 16, 64); len(value) != 16 || err != nil || high != "" && high != value {
+				return errors.New("invalid 128-bit trace ID")
+			}
+			high = value
+		}
+		return nil
+	}
+	if err := readTags(payloadTags); err != nil {
+		return nil, err
+	}
+	if err := readTags(chunk.Tags); err != nil {
+		return nil, err
+	}
+	seen := make(map[uint64]bool, len(chunk.Spans))
+	spans := make([]tracesvc.Span, 0, len(chunk.Spans))
+	for _, sp := range chunk.Spans {
 		if sp.TraceID == 0 || sp.TraceID != traceID || sp.SpanID == 0 || seen[sp.SpanID] || sp.Start <= 0 || sp.Duration < 0 || sp.Duration > math.MaxInt64-sp.Start {
 			return nil, fmt.Errorf("invalid Datadog span IDs or timing")
 		}
 		seen[sp.SpanID] = true
-		if id := sp.Meta["tarn.account_id"]; id != "" {
-			if tagged != "" && tagged != id {
-				return nil, fmt.Errorf("trace chunk contains multiple accounts")
-			}
-			tagged = id
-		}
-		if value := strings.ToLower(sp.Meta["_dd.p.tid"]); value != "" {
-			if _, err := strconv.ParseUint(value, 16, 64); len(value) != 16 || err != nil || high != "" && high != value {
-				return nil, fmt.Errorf("invalid 128-bit trace ID")
-			}
-			high = value
+		if err := readTags(sp.Meta); err != nil {
+			return nil, err
 		}
 		spans = append(spans, convertDatadogSpan(sp))
 	}

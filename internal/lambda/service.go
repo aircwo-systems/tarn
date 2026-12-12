@@ -913,34 +913,34 @@ func (s *Service) invokeWithRetry(ctx context.Context, info *engine.ContainerInf
 	return nil, fmt.Errorf("invoke retry loop exhausted for %s", input.FunctionName)
 }
 
-// invokeWithRecovery discards failed environments and only uses a replacement
-// when the first attempt failed to connect to a warm environment.
+// invokeWithRecovery discards timed-out and unreachable environments. A warm
+// dial failure can be retried once because the event never reached the runtime.
 func (s *Service) invokeWithRecovery(ctx context.Context, info **engine.ContainerInfo, input *types.InvokeInput, coldStart bool,
 	discard func(*engine.ContainerInfo), replace func() (*engine.ContainerInfo, error),
 ) (*types.InvokeOutput, error) {
 	for attempt := 0; ; attempt++ {
 		output, err := s.invokeWithRetry(ctx, *info, input, coldStart && attempt == 0)
+		interrupted := err == context.DeadlineExceeded || err == context.Canceled
 		var connectionErr *engine.RIEConnectionError
-		if !errors.As(err, &connectionErr) {
+		if !interrupted && !errors.As(err, &connectionErr) {
 			return output, err
 		}
 
 		dead := *info
 		discard(dead)
 		*info = nil
-		message := fmt.Sprintf("Removed unreachable container %s for %s: %v", shortID(dead.ID), dead.FunctionName, err)
+		message := fmt.Sprintf("Discarded container %s for %s: %v", shortID(dead.ID), dead.FunctionName, err)
 		log.Printf("[lambda] %s", message)
 		if s.logsSvc != nil {
 			s.logsSvc.LogSystemEvent(logssvc.LevelWARN, message)
 		}
+		if interrupted {
+			return runtimeFailure("TimeoutError", fmt.Sprintf("Task timed out after %s", err)), nil
+		}
 		if !connectionErr.DialFailed {
 			// The runtime may already have run the handler. Report the lost
 			// response as a function error and leave the event alone.
-			payload, _ := json.Marshal(map[string]string{
-				"errorType":    "Runtime.ExitError",
-				"errorMessage": err.Error(),
-			})
-			return &types.InvokeOutput{StatusCode: 200, FunctionError: "Unhandled", Payload: payload}, nil
+			return runtimeFailure("Runtime.ExitError", err.Error()), nil
 		}
 		if coldStart || attempt > 0 || ctx.Err() != nil {
 			return nil, err
@@ -952,6 +952,14 @@ func (s *Service) invokeWithRecovery(ctx context.Context, info **engine.Containe
 		}
 		*info = next
 	}
+}
+
+func runtimeFailure(errorType, message string) *types.InvokeOutput {
+	payload, _ := json.Marshal(map[string]string{
+		"errorType":    errorType,
+		"errorMessage": message,
+	})
+	return &types.InvokeOutput{StatusCode: 200, FunctionError: "Unhandled", Payload: payload}
 }
 
 func shortID(id string) string {

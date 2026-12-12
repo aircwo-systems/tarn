@@ -69,7 +69,6 @@
 </div>
 <div class="foundation-sections">
   <Panel
-    flat
     title="Surfaces"
     description="Neutral in dark mode. Clear and restrained in light mode."
   >
@@ -81,7 +80,6 @@
     </div>
   </Panel>
   <Panel
-    flat
     title="Type and rhythm"
     description="Geist for the interface. Geist Mono for identifiers, metrics, and time."
   >
@@ -108,7 +106,6 @@
     </p>
   </Panel>
   <Panel
-    flat
     title="Controls"
     description="One primary action per workflow. Every control has keyboard focus and pressed feedback."
   >
@@ -132,7 +129,6 @@
     </div>
   </Panel>
   <Panel
-    flat
     title="Status"
     description="A word and a dot, so color never carries the meaning alone."
   >
@@ -151,7 +147,6 @@
     </p>
   </Panel>
   <Panel
-    flat
     title="Data states"
     description="Loading, empty, and error belong in the workflow from the beginning."
   >
@@ -174,7 +169,6 @@
     <StateView state={previewState} />
   </Panel>
   <Panel
-    flat
     title="Make it yours"
     description="Keep the foundation small and change the product-specific parts."
   >

@@ -5,4 +5,5 @@ export const product = {
   environment: "Development",
   themeStorageKey: "console:theme",
   sidebarStorageKey: "console:sidebar-width",
+  eventFormatStorageKey: "console:event-format",
 };

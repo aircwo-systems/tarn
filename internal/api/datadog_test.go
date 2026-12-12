@@ -109,21 +109,44 @@ func datadogFixture(accountID string) []datadogSpan {
 }
 
 func TestDatadogTraceCodecsAndRetry(t *testing.T) {
-	for _, codec := range []string{"json", "msgpack", "gzip"} {
-		t.Run(codec, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, contentType string
+		compressed              bool
+	}{
+		{"v0.4/json", "/v0.4/traces", "application/json", false},
+		{"v0.4/msgpack", "/v0.4/traces", "application/msgpack", false},
+		{"v0.4/gzip", "/v0.4/traces", "application/msgpack", true},
+		{"v0.7/msgpack", "/v0.7/traces", "application/msgpack", false},
+		{"v0.7/gzip", "/v0.7/traces", "application/msgpack", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			s, store := datadogHarness(t)
-			fixture := [][]datadogSpan{datadogFixture(otherAccount)}
-			body, err := json.Marshal(fixture)
-			contentType := "application/json"
-			headers := map[string]string{}
-			if codec != "json" {
-				body, err = msgpack.Marshal(fixture)
-				contentType = "application/msgpack"
+			spans := datadogFixture(otherAccount)
+			var body []byte
+			var err error
+			switch {
+			case tc.path == "/v0.7/traces":
+				delete(spans[0].Meta, "tarn.account_id")
+				delete(spans[0].Meta, "_dd.p.tid")
+				body, err = msgpack.Marshal(map[string]any{
+					"language_name": "go",
+					"tags":          map[string]string{"tarn.account_id": otherAccount},
+					"chunks": []map[string]any{{
+						"priority": 1,
+						"tags":     map[string]string{"_dd.p.tid": "abcdef1234567890"},
+						"spans":    spans,
+					}},
+				})
+			case tc.contentType == "application/json":
+				body, err = json.Marshal([][]datadogSpan{spans})
+			default:
+				body, err = msgpack.Marshal([][]datadogSpan{spans})
 			}
+			headers := map[string]string{}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if codec == "gzip" {
+			if tc.compressed {
 				var compressed bytes.Buffer
 				writer := gzip.NewWriter(&compressed)
 				writer.Write(body)
@@ -133,7 +156,7 @@ func TestDatadogTraceCodecsAndRetry(t *testing.T) {
 			}
 			for _, method := range []string{"PUT", "POST"} {
 				for range 2 {
-					res := datadogRequest(t, s, method, "/v0.4/traces", contentType, body, headers)
+					res := datadogRequest(t, s, method, tc.path, tc.contentType, body, headers)
 					if res.Code != 200 || !strings.Contains(res.Body.String(), "rate_by_service") {
 						t.Fatalf("%s response = %d %s", method, res.Code, res.Body.String())
 					}
@@ -154,6 +177,39 @@ func TestDatadogTraceCodecsAndRetry(t *testing.T) {
 			_, total, _ := defaultLogs.GetLogEvents("/tarn/api", nil)
 			if total != 0 {
 				t.Fatalf("Datadog ingestion wrote %d AWS API logs", total)
+			}
+		})
+	}
+}
+
+func TestDatadogV07RejectsInvalidTracePayloads(t *testing.T) {
+	s, store := datadogHarness(t)
+	spans := datadogFixture(otherAccount)
+	conflicting, err := msgpack.Marshal(map[string]any{
+		"chunks": []map[string]any{{"spans": spans}, {"spans": spans, "tags": map[string]string{"tarn.account_id": s.cfg.AccountID}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, contentType string
+		body              []byte
+		status            int
+	}{
+		{"json", "application/json", []byte(`{"chunks":[]}`), 415},
+		{"v0.4 array", "application/msgpack", []byte{0x90}, 400},
+		{"missing chunks", "application/msgpack", []byte{0x80}, 400},
+		{"trailing bytes", "application/msgpack", []byte("\x81\xa6chunks\x90\xc0"), 400},
+		{"chunk limit", "application/msgpack", []byte("\x81\xa6chunks\xdc\x27\x11"), 413},
+		{"account conflict", "application/msgpack", conflicting, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := datadogRequest(t, s, "POST", "/v0.7/traces", tc.contentType, tc.body, nil)
+			if res.Code != tc.status {
+				t.Fatalf("response = %d %s, want %d", res.Code, res.Body.String(), tc.status)
+			}
+			if traces := store.Recent(10); len(traces) != 0 {
+				t.Fatalf("rejected batch stored %d traces", len(traces))
 			}
 		})
 	}
@@ -271,7 +327,7 @@ func TestDatadogPayloadLimitAndAgentInfo(t *testing.T) {
 		}
 	}
 	res := datadogRequest(t, s, "GET", "/info", "", nil, nil)
-	if res.Code != 200 || !strings.Contains(res.Body.String(), "/v0.4/traces") {
+	if res.Code != 200 || !strings.Contains(res.Body.String(), "/v0.4/traces") || !strings.Contains(res.Body.String(), "/v0.7/traces") {
 		t.Fatalf("info = %d %s", res.Code, res.Body.String())
 	}
 	// The wire ID must never be converted through float64.

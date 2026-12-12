@@ -9,15 +9,32 @@
   import { goto } from "$app/navigation";
   import { product } from "$lib/config";
   import { getDemo } from "$lib/demo/store.svelte";
-  import { throughput } from "$lib/demo/fixtures";
+  import {
+    throughput,
+    latencyTrend,
+    errorTrend,
+    eventPulse,
+  } from "$lib/demo/fixtures";
   import MetricStrip, { type Metric } from "$lib/components/MetricStrip.svelte";
   import Panel from "$lib/components/Panel.svelte";
   import WorkerTable from "$lib/demo/components/WorkerTable.svelte";
   import ActivityFeed from "$lib/demo/components/ActivityFeed.svelte";
   import { formatCompact } from "$lib/format";
+  import TokenFilter from "$lib/components/TokenFilter.svelte";
+  import ActivityCube from "$lib/components/ActivityCube.svelte";
 
   const demo = getDemo();
   let canvasExpanded = $state(false);
+  let filterTokens = $state<string[]>([]);
+  const workers = $derived(
+    demo.data.workers.filter((worker) =>
+      filterTokens.every((token) =>
+        [worker.name, worker.pool, worker.status].some((field) =>
+          field.toLowerCase().includes(token),
+        ),
+      ),
+    ),
+  );
   const layout: Record<string, { x: number; y: number }> = {
     wrk_01: { x: 55, y: 125 },
     wrk_02: { x: 365, y: 125 },
@@ -27,7 +44,7 @@
     wrk_04: { x: 675, y: 285 },
   };
   const flow = $derived<FlowNode[]>(
-    demo.data.workers.map((worker) => ({
+    workers.map((worker) => ({
       id: worker.id,
       label: worker.name,
       detail: worker.status,
@@ -42,18 +59,21 @@
     { from: "wrk_05", to: "wrk_04" },
   ];
   const running = $derived(
-    demo.data.workers.filter((worker) => worker.status === "running"),
+    workers.filter((worker) => worker.status === "running"),
   );
   const errors = $derived(
-    demo.data.workers.filter((worker) => worker.status === "error"),
+    workers.filter((worker) => worker.status === "error"),
   );
   const completed = $derived(
-    demo.data.workers.reduce((sum, worker) => sum + worker.completed, 0),
+    workers.reduce((sum, worker) => sum + worker.completed, 0),
+  );
+  const eventLabel = $derived(
+    `Activity · ${eventPulse.reduce((sum, item) => sum + item.count, 0)} events in the last hour`,
   );
   const metrics = $derived<Metric[]>([
     {
       label: "Active workers",
-      value: `${running.length}/${demo.data.workers.length}`,
+      value: `${running.length}/${workers.length}`,
       description: "Running across all pools",
     },
     {
@@ -87,8 +107,48 @@
 <svelte:head><title>Overview | {product.name}</title></svelte:head>
 <PageHeader
   title="Overview"
-  description={`${demo.data.workers.length} workers · ${demo.data.activity.length} recent events`}
-/>
+  description={`${workers.length} workers · ${demo.data.activity.length} recent events`}
+>
+  {#snippet toolbar()}
+    <TokenFilter
+      bind:tokens={filterTokens}
+      label="Filter workers by name, pool or status"
+      placeholder="Filter by name, pool or status"
+    />
+  {/snippet}
+  {#snippet actions()}
+    <div class="cubes" role="group" aria-label="Overview activity">
+      {#if canvasExpanded}
+        <ActivityCube
+          href={resolve("/workers")}
+          label="Throughput · last hour"
+          values={throughput}
+        />
+        <ActivityCube
+          href={resolve("/workers")}
+          label="Average latency · last hour"
+          values={latencyTrend}
+          tone="neutral"
+        />
+        <ActivityCube
+          href={resolve("/activity")}
+          label="Errors · last hour"
+          values={errorTrend}
+          tone="danger"
+        />
+      {/if}
+      <ActivityCube
+        href={resolve("/activity")}
+        label={eventLabel}
+        values={eventPulse.map((item) => item.count)}
+        severity={eventPulse.map((item) => item.severity)}
+        rows={4}
+      />
+    </div>
+    <span class="sample-label"><span aria-hidden="true"></span>Sample data</span
+    >
+  {/snippet}
+</PageHeader>
 {#if !canvasExpanded}<MetricStrip {metrics} />{/if}
 <div class="overview-grid" class:canvas-expanded={canvasExpanded}>
   <div>
@@ -102,12 +162,11 @@
     {#if !canvasExpanded}
       <div class="divider"></div>
       <Panel
-        flat
         title="Worker inventory"
         description="Select a worker to inspect its current state"
       >
         <WorkerTable
-          workers={demo.data.workers}
+          {workers}
           onselect={(worker) =>
             goto(
               `${resolve("/workers")}?worker=${encodeURIComponent(worker.id)}`,
@@ -117,11 +176,7 @@
     {/if}
   </div>
   {#if !canvasExpanded}<div class="activity-pane">
-      <Panel
-        flat
-        title="Recent activity"
-        description="Sample events · times in UTC"
-      >
+      <Panel title="Recent activity" description="Sample events · times in UTC">
         {#snippet actions()}<a class="text-link" href={resolve("/activity")}
             >View all</a
           >{/snippet}
@@ -135,6 +190,24 @@
 </div>
 
 <style>
+  .cubes {
+    display: flex;
+    gap: 4px;
+  }
+  .sample-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 4px;
+    font: 10px var(--font-data);
+    color: var(--ink-tertiary);
+  }
+  .sample-label span {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
   .overview-grid.canvas-expanded {
     grid-template-columns: minmax(0, 1fr);
     margin-top: 16px;

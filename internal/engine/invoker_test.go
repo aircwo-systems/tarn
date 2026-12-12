@@ -181,11 +181,8 @@ func TestInvokerTimeout(t *testing.T) {
 	defer cancel()
 
 	output, err := inv.Invoke(ctx, port, input)
-	if err != nil {
-		t.Fatalf("expected timeout to be handled gracefully, got error: %v", err)
-	}
-	if output.FunctionError != "Unhandled" {
-		t.Fatalf("expected FunctionError 'Unhandled' for timeout, got %q", output.FunctionError)
+	if err != context.DeadlineExceeded || output != nil {
+		t.Fatalf("output=%+v, error=%v, want deadline exceeded", output, err)
 	}
 }
 

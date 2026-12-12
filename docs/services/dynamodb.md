@@ -42,6 +42,14 @@ Managed NoSQL tables with DynamoDB Streams support.
 
 ## Features
 
+### Numbers
+
+Numeric updates use exact decimal arithmetic with up to 38 significant digits.
+`SET` addition and subtraction and numeric `ADD` preserve integer place value:
+`9000009 + 1` returns `9000010`, and `0.3 - 0.1` returns `0.2`.
+Redundant fractional zeroes are removed. Results exceeding 38 significant digits
+return `ValidationException` without changing the item.
+
 ### Secondary Indexes
 Local and global secondary indexes declared at table creation are queryable immediately.
 

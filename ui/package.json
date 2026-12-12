@@ -7,6 +7,7 @@
     "prepare": "svelte-kit sync",
     "dev": "vite dev --host 0.0.0.0 --port 4173",
     "logs:poc": "vite dev --host 0.0.0.0 --port 4173 --open '/?logs-poc=1&variant=A#logs'",
+    "aws:poc": "vite dev --host 127.0.0.1 --port 4173 --open '/?aws-poc=1&variant=A#dynamodb'",
     "build": "svelte-kit sync && vite build",
     "preview": "vite preview --host 0.0.0.0 --port 4173",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",

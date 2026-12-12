@@ -8,22 +8,26 @@ This starter was extracted from Tarn's Svelte dashboard in September 2026. Tarn 
 
 These links point into the parent Tarn repository. They serve as provenance when the starter is copied elsewhere.
 
-| Tarn source                                                                                  | Pattern carried forward                                                    |
-| -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| [app.css](../../../ui/src/app.css)                                                           | Black/graphite surfaces, green accent, light theme, UI/data typography     |
-| [app-sidebar.svelte](../../../ui/src/lib/components/layout/app-sidebar.svelte)               | Resize/collapse gestures, moving pills, grouped navigation, footer dock    |
-| [rc-button.svelte](../../../ui/src/lib/components/rack/rc-button.svelte)                     | Restrained button variants and keyboard focus                              |
-| [rc-tone-pill.svelte](../../../ui/src/lib/components/rack/rc-tone-pill.svelte)               | Named operational status with semantic colors                              |
-| [rc-stat.svelte](../../../ui/src/lib/components/rack/rc-stat.svelte)                         | Small labels, monospace values, tabular numbers                            |
-| [rc-list-row.svelte](../../../ui/src/lib/components/rack/rc-list-row.svelte)                 | Compact resource rows and selection emphasis                               |
-| [theme-toggle.svelte](../../../ui/src/lib/components/layout/theme-toggle.svelte)             | Explicit light/dark switching                                              |
-| [section-header.svelte](../../../ui/src/lib/components/sections/section-header.svelte)       | Compact heading with sidebar toggle                                        |
-| [rc-panel.svelte](../../../ui/src/lib/components/rack/rc-panel.svelte)                       | Rounded inset detail sections and flat variants                            |
-| [settings-section.svelte](../../../ui/src/lib/components/sections/settings-section.svelte)   | Sticky scrolling submenu, moving section marker and rounded setting panels |
-| [functions-section.svelte](../../../ui/src/lib/components/sections/functions-section.svelte) | Vertical resource list, collapse toggle and horizontal status pills        |
-| [Overview layout](../../../ui/src/routes/+page.svelte)                                       | Metrics above a dotted canvas and adjacent activity                        |
+| Tarn source                                                                                                      | Pattern carried forward                                                    |
+| ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| [app.css](../../../ui/src/app.css)                                                                               | Black/graphite surfaces, green accent, light theme, UI/data typography     |
+| [app-sidebar.svelte](../../../ui/src/lib/components/layout/app-sidebar.svelte)                                   | Resize/collapse gestures, moving pills, grouped navigation, footer dock    |
+| [rc-button.svelte](../../../ui/src/lib/components/rack/rc-button.svelte)                                         | Restrained button variants and keyboard focus                              |
+| [rc-tone-pill.svelte](../../../ui/src/lib/components/rack/rc-tone-pill.svelte)                                   | Named operational status with semantic colors                              |
+| [rc-stat.svelte](../../../ui/src/lib/components/rack/rc-stat.svelte)                                             | Small labels, monospace values, tabular numbers                            |
+| [rc-list-row.svelte](../../../ui/src/lib/components/rack/rc-list-row.svelte)                                     | Compact resource rows and selection emphasis                               |
+| [theme-toggle.svelte](../../../ui/src/lib/components/layout/theme-toggle.svelte)                                 | Explicit light/dark switching                                              |
+| [section-header.svelte](../../../ui/src/lib/components/sections/section-header.svelte)                           | Compact heading with sidebar toggle                                        |
+| [rc-panel.svelte](../../../ui/src/lib/components/rack/rc-panel.svelte)                                           | Rounded inset detail sections, reduced to borderless groups in the starter |
+| [settings-section.svelte](../../../ui/src/lib/components/sections/settings-section.svelte)                       | Sticky scrolling submenu, moving section marker and setting groups         |
+| [functions-section.svelte](../../../ui/src/lib/components/sections/functions-section.svelte)                     | Vertical resource list, collapse toggle and horizontal status pills        |
+| [Overview layout](../../../ui/src/routes/+page.svelte)                                                           | Metrics above a dotted canvas and adjacent activity                        |
+| [+page.svelte](../../../ui/src/routes/+page.svelte)                                                              | Overview header with a token filter and activity cubes                     |
+| [settings-section.svelte](../../../ui/src/lib/components/sections/settings-section.svelte)                       | Workspaces list with switch, archive, restore and hold-to-delete           |
+| [account-delete-confirmation.svelte](../../../ui/src/lib/components/sections/account-delete-confirmation.svelte) | Two-second hold to confirm account deletion                                |
+| [tag-filter.svelte](../../../ui/src/lib/components/layout/tag-filter.svelte)                                     | Token filter: Enter adds a token, Backspace removes the last one           |
 
-The 8px stage inset, 14px stage radius, 12px panel radius, compact header, resizable sidebar, and moving navigation pills are preserved.
+The 8px stage inset, 14px stage radius, compact header, resizable sidebar, and moving navigation pills are preserved. Panels no longer carry Tarn's rounded border; they are borderless groups separated by space and their titles.
 
 The starter consolidates Tarn's overlapping token families into one theme contract. It keeps the compact operational feel while providing readable secondary text, locally bundled fonts, and responsive layouts.
 
@@ -34,6 +38,12 @@ The compact rail and wider information rows were added from the local Goblin con
 The section skeleton is a new static recommendation. It intentionally leaves domain fields and actions undecided.
 
 `ResourceLayout` adapts Tarn's resource submenu and collapsed toolbar from `functions-section.svelte` and the shared `.list-toolbar` / `.item-chip` rules in `app.css`. It uses the starter's theme tokens and keeps one set of resource tabs in both views. `ResourceBrowserExample` supplies generic sample workers without importing Tarn's function model, API client, or resource details.
+
+## Refresh
+
+In October 2026 the starter was re-synced with Tarn's overview header and settings. The overview header now carries a token filter that narrows the workers, metrics, topology and inventory, plus activity cubes that link to the workers and activity routes. Settings gained a Workspaces section and an event detail preference (formatted or raw).
+
+The starter's `Panel` lost its `flat` prop and card chrome to match Tarn's borderless section groups. `PageHeader` gained a `toolbar` slot. `TokenFilter` follows Tarn's tag filter and adds comma and Escape handling. `HoldToDelete` follows Tarn's account deletion hold. `ActivityCube` is starter-specific and summarizes the overview's activity. Workspaces in the starter are sample data that reset on reload.
 
 ## Deliberately excluded
 

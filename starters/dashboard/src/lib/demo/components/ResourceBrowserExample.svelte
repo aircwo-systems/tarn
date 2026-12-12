@@ -78,7 +78,7 @@
   emptyMessage="No matching workers."
 >
   {#if selected}
-    <Panel flat title={selected.name} description={selected.id}>
+    <Panel title={selected.name} description={selected.id}>
       {#snippet actions()}<StatusBadge
           label={selected.status}
           tone={statusTone[selected.status]}
@@ -149,11 +149,7 @@
             />
           </section>
         </div>
-        <Panel
-          flat
-          title="Recent activity"
-          description="Events for this worker"
-        >
+        <Panel title="Recent activity" description="Events for this worker">
           <ActivityFeed {events} compact />
         </Panel>
       </div>

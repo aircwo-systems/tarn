@@ -109,11 +109,21 @@ Path selection and executable temporary files have been verified. Full PDF rende
 ### Event Source Mappings
 Automatically invoke Lambda from SQS queues and DynamoDB Streams.
 
+Standard SQS mappings support up to 10,000 records per invocation. Set
+`MaximumBatchingWindowInSeconds` to 1 through 300 for batch sizes above 10.
+FIFO mappings support up to 10 records. The 6 MiB invocation payload limit
+includes the message bodies and event metadata.
+
+Set the SQS visibility timeout to cover the Lambda timeout and the batching
+window. AWS recommends six times the Lambda timeout plus the batching window.
+[AWS SQS event source mapping configuration](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html)
+
 ```bash
 awslocal lambda create-event-source-mapping \
   --event-source-arn arn:aws:sqs:us-east-1:000000000000:my-queue \
   --function-name my-processor \
-  --batch-size 10
+  --batch-size 1000 \
+  --maximum-batching-window-in-seconds 1
 
 awslocal lambda create-event-source-mapping \
   --event-source-arn arn:aws:dynamodb:us-east-1:000000000000:table/my-table/stream/2026-03-30T00:00:00.000 \

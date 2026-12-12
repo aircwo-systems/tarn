@@ -1,5 +1,5 @@
 import { getContext, setContext } from "svelte";
-import { activity, workers } from "./fixtures";
+import { activity, workers, workspaces } from "./fixtures";
 import type { Activity, Worker } from "./models";
 
 const demoContext = Symbol("dashboard-demo");
@@ -9,6 +9,8 @@ export function createDemo() {
   const data = $state({
     workers: structuredClone([...workers]),
     activity: structuredClone([...activity]),
+    workspaces: structuredClone([...workspaces]),
+    activeWorkspace: "default",
   });
 
   function changeWorker(worker: Worker) {
@@ -29,12 +31,34 @@ export function createDemo() {
     data.activity.unshift(event);
   }
 
+  function archiveWorkspace(id: string, archived: boolean) {
+    const current = data.workspaces.find((item) => item.id === id);
+    if (!current || id === "default") return;
+    current.archivedAt = archived ? new Date().toISOString() : null;
+    if (archived && data.activeWorkspace === id)
+      data.activeWorkspace = "default";
+  }
+
+  function deleteWorkspace(id: string) {
+    if (id === "default") return;
+    data.workspaces = data.workspaces.filter((item) => item.id !== id);
+    if (data.activeWorkspace === id) data.activeWorkspace = "default";
+  }
+
   function reset() {
     data.workers = structuredClone([...workers]);
     data.activity = structuredClone([...activity]);
+    data.workspaces = structuredClone([...workspaces]);
+    data.activeWorkspace = "default";
   }
 
-  return setContext(demoContext, { data, changeWorker, reset });
+  return setContext(demoContext, {
+    data,
+    changeWorker,
+    archiveWorkspace,
+    deleteWorkspace,
+    reset,
+  });
 }
 
 export function getDemo() {

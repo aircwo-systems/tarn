@@ -12,10 +12,74 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aircwo-systems/tarn/internal/engine"
 	"github.com/aircwo-systems/tarn/pkg/types"
 )
+
+func TestRIETimeoutDiscardsEnvironment(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	rie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	}))
+	t.Cleanup(rie.Close)
+	defer close(release)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	s := &Service{invoker: engine.NewInvoker()}
+	dead := &engine.ContainerInfo{ID: "timed-out", FunctionName: "fn", HostPort: strings.TrimPrefix(rie.URL, "http://127.0.0.1:")}
+	info := dead
+	var removed *engine.ContainerInfo
+	out, err := s.invokeWithRecovery(ctx, &info, &types.InvokeInput{FunctionName: "fn"}, true,
+		func(c *engine.ContainerInfo) { removed = c },
+		func() (*engine.ContainerInfo, error) {
+			t.Fatal("attempted to invoke the timed-out event again")
+			return nil, nil
+		})
+	select {
+	case <-started:
+	default:
+		t.Fatal("the runtime did not receive the event")
+	}
+	if err != nil || out == nil || out.FunctionError != "Unhandled" || !strings.Contains(string(out.Payload), "TimeoutError") {
+		t.Fatalf("output=%+v, error=%v, want timeout function error", out, err)
+	}
+	if info != nil || removed != dead {
+		t.Fatal("timed-out container would have returned to the pool")
+	}
+}
+
+func TestRIEIncompleteResponseDiscardsEnvironment(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusBadGateway} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			rie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+			}))
+			t.Cleanup(rie.Close)
+
+			s := &Service{invoker: engine.NewInvoker()}
+			dead := &engine.ContainerInfo{ID: "dead", FunctionName: "fn", HostPort: strings.TrimPrefix(rie.URL, "http://127.0.0.1:")}
+			info := dead
+			var removed *engine.ContainerInfo
+			out, err := s.invokeWithRecovery(t.Context(), &info, &types.InvokeInput{FunctionName: "fn"}, true,
+				func(c *engine.ContainerInfo) { removed = c },
+				func() (*engine.ContainerInfo, error) {
+					t.Fatal("attempted to replay the event after receiving an incomplete response")
+					return nil, nil
+				})
+			if err != nil || out == nil || out.FunctionError != "Unhandled" {
+				t.Fatalf("output=%+v, error=%v, want Unhandled function error", out, err)
+			}
+			if info != nil || removed != dead {
+				t.Fatal("container with incomplete response would have returned to the pool")
+			}
+		})
+	}
+}
 
 func TestRIEDisconnectAfterReadingEventIsNotRetried(t *testing.T) {
 	const event = `{"action":"sign-out"}`

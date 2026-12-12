@@ -2,6 +2,7 @@ package eventsource
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -162,7 +163,11 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 
 	mapping, err := h.svc.UpdateMapping(uuid, req.BatchSize, req.MaximumBatchingWindowInSeconds, req.Enabled, req.FunctionName, req.FilterCriteria, req.ScalingConfig, eventsourcesvc.MappingOptions{FunctionResponseTypes: req.FunctionResponseTypes})
 	if err != nil {
-		writeError(w, http.StatusNotFound, "ResourceNotFoundException", err.Error())
+		if errors.Is(err, eventsourcesvc.ErrInvalidBatchingConfig) {
+			writeError(w, http.StatusBadRequest, "InvalidParameterValueException", err.Error())
+		} else {
+			writeError(w, http.StatusNotFound, "ResourceNotFoundException", err.Error())
+		}
 		return
 	}
 

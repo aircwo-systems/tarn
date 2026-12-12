@@ -2514,6 +2514,8 @@ func TestPumpLogsMarksStderrLinesAsError(t *testing.T) {
 		{line: "publish attempt 1 failed: HTTP 503", stderr: true},
 		{line: "WARN retrying in 100ms", stderr: true},
 		{line: "boom: unexpected ERROR talking to queue", stderr: false},
+		{line: `INFO:aiohttp.access:172.17.0.1 [08/Dec/2026:22:16:29 +0000] "POST /v0.7/config HTTP/1.1" 200 160 "-" "-"`, stderr: true},
+		{line: "INFO:worker:request completed with errors=0", stderr: true},
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2527,7 +2529,7 @@ func TestPumpLogsMarksStderrLinesAsError(t *testing.T) {
 		sink.mu.Lock()
 		n := len(sink.events)
 		sink.mu.Unlock()
-		if n >= 4 {
+		if n >= len(eng.scriptLines) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -2542,10 +2544,10 @@ func TestPumpLogsMarksStderrLinesAsError(t *testing.T) {
 
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
-	if len(sink.events) != 4 {
-		t.Fatalf("events = %d, want 4", len(sink.events))
+	wantLevels := []logs.LogLevel{logs.LevelINFO, logs.LevelERROR, logs.LevelWARN, logs.LevelERROR, logs.LevelINFO, logs.LevelINFO}
+	if len(sink.events) != len(wantLevels) {
+		t.Fatalf("events = %d, want %d", len(sink.events), len(wantLevels))
 	}
-	wantLevels := []logs.LogLevel{logs.LevelINFO, logs.LevelERROR, logs.LevelWARN, logs.LevelERROR}
 	for i, want := range wantLevels {
 		if sink.events[i].Level != want {
 			t.Errorf("event %d (%q): level = %s, want %s", i, sink.events[i].Message, sink.events[i].Level, want)

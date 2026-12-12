@@ -5,10 +5,39 @@
     type SettingsSection,
   } from "$lib/components/SettingsLayout.svelte";
   import Button from "$lib/components/Button.svelte";
+  import HoldToDelete from "$lib/components/HoldToDelete.svelte";
+  import {
+    ArchiveIcon,
+    ArrowCounterClockwiseIcon,
+    TrashIcon,
+  } from "phosphor-svelte";
+  import { tick } from "svelte";
+  import { getDemo } from "$lib/demo/store.svelte";
   import { getShell } from "$lib/shell.svelte";
   import { product } from "$lib/config";
   const shell = getShell();
+  const demo = getDemo();
+  let confirmDelete = $state("");
+  const activeWorkspaces = $derived(
+    demo.data.workspaces.filter((item) => !item.archivedAt),
+  );
+  const archivedWorkspaces = $derived(
+    demo.data.workspaces.filter((item) => item.archivedAt),
+  );
+  let showArchived = $state(false);
+
+  async function cancelDelete() {
+    const id = confirmDelete;
+    confirmDelete = "";
+    await tick();
+    document.getElementById(`delete-workspace-${id}`)?.focus();
+  }
+  function removeWorkspace(id: string) {
+    demo.deleteWorkspace(id);
+    confirmDelete = "";
+  }
   const sections: SettingsSection[] = [
+    { id: "workspaces", label: "Workspaces" },
     { id: "appearance", label: "Appearance" },
     { id: "navigation", label: "Navigation" },
     { id: "examples", label: "Layout examples" },
@@ -31,10 +60,127 @@
 
 <SettingsLayout {sections}>
   {#snippet section(item: SettingsSection)}
-    {#if item.id === "appearance"}
+    {#if item.id === "workspaces"}
+      <header>
+        <h2>Workspaces</h2>
+        <p>
+          Switch between isolated environments. Archive one to keep its data
+          while it is out of use.
+        </p>
+      </header>
+      <ul class="rows">
+        {#each activeWorkspaces as workspace (workspace.id)}
+          {@const isActive = demo.data.activeWorkspace === workspace.id}
+          <li class="row" class:active={isActive}>
+            <span class="row-main">
+              <span class="row-title">{workspace.name}</span>
+              <span class="row-sub"
+                >{workspace.id} · {workspace.resources} resources</span
+              >
+            </span>
+            {#if isActive}
+              <span class="setting-value">Active</span>
+            {:else}
+              <Button onclick={() => (demo.data.activeWorkspace = workspace.id)}
+                >Switch</Button
+              >
+            {/if}
+            {#if workspace.id === "default"}
+              <span class="icon-spacer"></span><span class="icon-spacer"></span>
+            {:else}
+              <button
+                type="button"
+                class="icon-btn"
+                title="Archive: keep its data, stop using it"
+                aria-label="Archive {workspace.name}"
+                onclick={() => demo.archiveWorkspace(workspace.id, true)}
+                ><ArchiveIcon size={12} /></button
+              >
+              <button
+                type="button"
+                id="delete-workspace-{workspace.id}"
+                class="icon-btn danger"
+                class:show={confirmDelete === workspace.id}
+                aria-expanded={confirmDelete === workspace.id}
+                aria-controls="delete-confirmation-{workspace.id}"
+                title="Delete this workspace and all of its data"
+                aria-label="Delete {workspace.name}"
+                onclick={() => (confirmDelete = workspace.id)}
+                ><TrashIcon size={12} /></button
+              >
+            {/if}
+            {#if confirmDelete === workspace.id}
+              <div class="row-confirmation">
+                <HoldToDelete
+                  id={workspace.id}
+                  name={workspace.name}
+                  description="Permanently removes its workers, queues and stored data. Shared activity stays."
+                  onconfirm={() => removeWorkspace(workspace.id)}
+                  oncancel={cancelDelete}
+                />
+              </div>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+      {#if archivedWorkspaces.length}
+        <button
+          type="button"
+          class="archived-toggle"
+          aria-expanded={showArchived}
+          onclick={() => (showArchived = !showArchived)}
+          >{showArchived ? "Hide" : "Show"} archived ({archivedWorkspaces.length})</button
+        >
+        {#if showArchived}
+          <ul class="rows">
+            {#each archivedWorkspaces as workspace (workspace.id)}
+              <li class="row">
+                <span class="row-main">
+                  <span class="row-title">{workspace.name}</span>
+                  <span class="row-sub"
+                    >{workspace.id} · {workspace.resources} resources · archived</span
+                  >
+                </span>
+                <Button
+                  onclick={() => demo.archiveWorkspace(workspace.id, false)}
+                  ><ArrowCounterClockwiseIcon size={10} />Restore</Button
+                >
+                <button
+                  type="button"
+                  id="delete-workspace-{workspace.id}"
+                  class="icon-btn danger"
+                  class:show={confirmDelete === workspace.id}
+                  aria-expanded={confirmDelete === workspace.id}
+                  aria-controls="delete-confirmation-{workspace.id}"
+                  title="Delete this workspace and all of its data"
+                  aria-label="Delete {workspace.name}"
+                  onclick={() => (confirmDelete = workspace.id)}
+                  ><TrashIcon size={12} /></button
+                >
+                {#if confirmDelete === workspace.id}
+                  <div class="row-confirmation">
+                    <HoldToDelete
+                      id={workspace.id}
+                      name={workspace.name}
+                      description="Permanently removes its workers, queues and stored data. Shared activity stays."
+                      onconfirm={() => removeWorkspace(workspace.id)}
+                      oncancel={cancelDelete}
+                    />
+                  </div>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      {/if}
+      <p class="note">
+        Workspace changes apply to this browser session. Reloading restores the
+        sample workspaces.
+      </p>
+    {:else if item.id === "appearance"}
       <header>
         <h2>Appearance</h2>
-        <p>Choose the same quiet surfaces in either theme.</p>
+        <p>Choose a theme and how events read.</p>
       </header>
       <div class="setting">
         <div class="setting-label">
@@ -60,6 +206,22 @@
           >
         </div>
         <span class="setting-value">System preference</span>
+      </div>
+      <div class="setting">
+        <div class="setting-label">
+          <span>Event detail</span><small
+            >Show a readable message, or the full event record as JSON.</small
+          >
+        </div>
+        <div class="controls" role="group" aria-label="Event detail">
+          <Button
+            aria-pressed={shell.state.eventFormat === "formatted"}
+            onclick={() => shell.setEventFormat("formatted")}>Formatted</Button
+          ><Button
+            aria-pressed={shell.state.eventFormat === "raw"}
+            onclick={() => shell.setEventFormat("raw")}>Raw</Button
+          >
+        </div>
       </div>
       <div class="preview">
         <span class="preview-outer"
@@ -266,6 +428,107 @@
     border-color: var(--line-strong);
     background: var(--nav-active);
     color: var(--ink);
+  }
+  .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 8px 7px 10px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-control);
+    transition:
+      background var(--duration-fast),
+      padding-left var(--duration-normal) var(--ease-out);
+  }
+  .row:hover {
+    background: var(--hover-fill);
+  }
+  .row.active {
+    padding-left: 18px;
+  }
+  .row-main {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .row-title {
+    font-size: 12.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .row-sub {
+    font: 10.5px var(--font-data);
+    color: var(--ink-tertiary);
+  }
+  .row-confirmation {
+    flex-basis: 100%;
+    min-width: 0;
+  }
+  .icon-btn,
+  .icon-spacer {
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+  .icon-btn {
+    display: grid;
+    border: 0;
+    background: transparent;
+    place-items: center;
+    border-radius: 6px;
+    color: var(--ink-tertiary);
+    opacity: 0;
+    transition:
+      opacity var(--duration-fast),
+      color var(--duration-fast),
+      background var(--duration-fast);
+  }
+  .row:hover .icon-btn,
+  .icon-btn:focus-visible,
+  .icon-btn.show {
+    opacity: 1;
+  }
+  .icon-btn:hover {
+    background: var(--hover-fill);
+    color: var(--ink);
+  }
+  .icon-btn.danger:hover,
+  .icon-btn.danger.show {
+    color: var(--danger);
+  }
+  .icon-btn:focus-visible,
+  .archived-toggle:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
+  .archived-toggle {
+    margin-top: 8px;
+    border: 0;
+    background: transparent;
+    padding: 4px 6px;
+    border-radius: var(--radius-control);
+    font-size: 11px;
+    color: var(--ink-tertiary);
+  }
+  .archived-toggle:hover {
+    background: var(--hover-fill);
+    color: var(--ink);
+  }
+  @media (hover: none) {
+    .icon-btn {
+      opacity: 1;
+    }
   }
   .setting-value {
     flex-shrink: 0;

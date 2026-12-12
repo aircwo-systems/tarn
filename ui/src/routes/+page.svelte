@@ -169,7 +169,10 @@
     ecs: () => import("#lib/components/sections/ecs-section.svelte"),
     logs: () => import("#lib/components/sections/logs-section.svelte"),
     queues: () => import("#lib/components/sections/queues-section.svelte"),
-    dynamodb: () => import("#lib/components/sections/dynamodb-section.svelte"),
+    dynamodb: () =>
+      import.meta.env.DEV && page.url.searchParams.get("aws-poc") === "1"
+        ? import("#lib/components/dynamodb/aws-prototype/aws-prototype.svelte")
+        : import("#lib/components/sections/dynamodb-section.svelte"),
     redis: () => import("#lib/components/sections/redis-section.svelte"),
     sns: () => import("#lib/components/sections/sns-section.svelte"),
     secrets: () => import("#lib/components/sections/secrets-section.svelte"),

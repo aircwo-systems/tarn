@@ -16,16 +16,16 @@ bun run dev
 
 Open [localhost:4174](http://localhost:4174). Tarn does not need to be running. Use Bun 1.3 or newer and a Node version supported by Vite 6.
 
-| Route                | Purpose                                                             |
-| -------------------- | ------------------------------------------------------------------- |
-| `/`                  | Metrics, topology, inventory, and recent activity                   |
-| `/workers/`          | Search, status filters, selection, details, pause/resume/retry      |
-| `/activity/`         | Searchable events with level filters and UTC timestamps             |
-| `/settings/`         | Tarn’s scrolling submenu, theme preferences and navigation controls |
-| `/section-template/` | Resource browser with a collapsible submenu and a generic skeleton  |
-| `/foundation/`       | Interactive examples of themes, controls, status, and data states   |
+| Route                | Purpose                                                            |
+| -------------------- | ------------------------------------------------------------------ |
+| `/`                  | Filterable metrics, topology, inventory, and activity cubes        |
+| `/workers/`          | Search, status filters, selection, details, pause/resume/retry     |
+| `/activity/`         | Searchable events with level filters and UTC timestamps            |
+| `/settings/`         | Scrolling submenu with workspaces, appearance and navigation       |
+| `/section-template/` | Resource browser with a collapsible submenu and a generic skeleton |
+| `/foundation/`       | Interactive examples of themes, controls, status, and data states  |
 
-Actions update sample data in this browser session. Navigation preserves it. Reloading restores the fixtures. The theme and expanded sidebar width persist in local storage. The sidebar has a 56px icon rail and reveals section information at widths of 296px and above. No action calls a real worker.
+Actions update sample data in this browser session. Navigation preserves it. Reloading restores the fixtures. The theme, expanded sidebar width, and event detail format (formatted or raw) persist in local storage. Workspace switching, archiving and deletion change sample data only. The sidebar has a 56px icon rail and reveals section information at widths of 296px and above. No action calls a real worker.
 
 Layout examples opens a working resource browser adapted from Tarn. Its vertical worker submenu collapses into horizontal pills, leaving more room for the selected worker's details. Search, status, actions, and selection work in both views. Arrow keys move between resources; Home and End select the first and last result. Switch to the section skeleton for static structural placeholders, or open it directly with `/section-template/?example=skeleton`.
 
@@ -47,7 +47,7 @@ The copy includes its own dependency lockfile, static adapter, fonts, and licens
 
 ## Change the product
 
-1. Set the name, subtitle, and environment in [config.ts](src/lib/config.ts). Rename the package in `package.json`.
+1. Set the name, subtitle, environment, and storage keys in [config.ts](src/lib/config.ts). Rename the package in `package.json`.
 2. Edit navigation in [the root layout](src/routes/+layout.svelte), and replace the generic mark and favicon.
 3. Adjust both themes in [tokens.css](src/lib/styles/tokens.css). Brand and status colors have separate roles.
 4. Replace the worker model, fixtures, and session store in `src/lib/demo/` with your data layer.

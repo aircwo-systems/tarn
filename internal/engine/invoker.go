@@ -23,8 +23,8 @@ type Invoker struct {
 	client *http.Client
 }
 
-// RIEConnectionError means the invocation failed to reach the RIE or lost its
-// response. A dial failure is known to have happened before sending the event.
+// RIEConnectionError means the invocation failed to reach the RIE or did not
+// get a valid response. A dial failure happened before sending the event.
 type RIEConnectionError struct {
 	DialFailed bool
 	err        error
@@ -123,12 +123,8 @@ func (inv *Invoker) Invoke(ctx context.Context, hostPort string, input *types.In
 
 	resp, err := inv.client.Do(req)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return &types.InvokeOutput{
-				StatusCode:    200,
-				Payload:       []byte(fmt.Sprintf(`{"errorMessage":"Task timed out after %s","errorType":"TimeoutError"}`, ctx.Err())),
-				FunctionError: "Unhandled",
-			}, nil
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		var netErr *net.OpError
 		return nil, &RIEConnectionError{
@@ -140,7 +136,15 @@ func (inv *Invoker) Invoke(ctx context.Context, hostPort string, input *types.In
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, &RIEConnectionError{err: fmt.Errorf("failed to read RIE response: %w", err)}
+	}
+
+	fnErr := resp.Header.Get("X-Amz-Function-Error")
+	if resp.StatusCode != http.StatusOK || (fnErr == "" && len(bytes.TrimSpace(body)) == 0) {
+		return nil, &RIEConnectionError{err: fmt.Errorf("incomplete RIE invocation response (HTTP %d, %d bytes)", resp.StatusCode, len(body))}
 	}
 
 	output := &types.InvokeOutput{
@@ -150,7 +154,7 @@ func (inv *Invoker) Invoke(ctx context.Context, hostPort string, input *types.In
 
 	// Honor an explicit error flag when available. Some RIE versions return
 	// runtime exceptions as JSON without any error header.
-	if fnErr := resp.Header.Get("X-Amz-Function-Error"); fnErr != "" {
+	if fnErr != "" {
 		output.FunctionError = fnErr
 	} else if isRIEErrorResponse(body) {
 		output.FunctionError = "Unhandled"

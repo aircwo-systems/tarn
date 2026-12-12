@@ -1,6 +1,7 @@
 package eventsource
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -174,6 +175,34 @@ func validResponseTypes(values []string) error {
 	return nil
 }
 
+// ErrInvalidBatchingConfig identifies validation failures on mapping updates.
+var ErrInvalidBatchingConfig = errors.New("invalid SQS batching configuration")
+
+const defaultEventSourceBatchSize = 10
+
+func mappingBatchSize(sourceType, sourceName string, batchSize, window int) (int, error) {
+	if batchSize <= 0 {
+		batchSize = defaultEventSourceBatchSize
+	}
+	if sourceType != "sqs" {
+		return min(batchSize, defaultEventSourceBatchSize), nil
+	}
+	limit := 10_000
+	if strings.HasSuffix(sourceName, ".fifo") {
+		limit = sqsReceiveLimit
+	}
+	if batchSize > limit {
+		return 0, fmt.Errorf("%w: BatchSize must be at most %d for this queue", ErrInvalidBatchingConfig, limit)
+	}
+	if window > 300 {
+		return 0, fmt.Errorf("%w: MaximumBatchingWindowInSeconds must be at most 300", ErrInvalidBatchingConfig)
+	}
+	if batchSize > sqsReceiveLimit && window < 1 {
+		return 0, fmt.Errorf("%w: MaximumBatchingWindowInSeconds must be at least 1 when BatchSize exceeds %d", ErrInvalidBatchingConfig, sqsReceiveLimit)
+	}
+	return batchSize, nil
+}
+
 // CreateMapping creates and starts a new event source mapping.
 func (s *Service) CreateMapping(eventSourceArn, functionArn, functionName string, batchSize, maxBatchingWindow int, enabled bool, filterCriteria *types.FilterCriteria, scalingConfig *types.ScalingConfig, options ...MappingOptions) (*types.EventSourceMapping, error) {
 	var opts MappingOptions
@@ -200,14 +229,10 @@ func (s *Service) CreateMapping(eventSourceArn, functionArn, functionName string
 		}
 	}
 
-	if batchSize <= 0 {
-		batchSize = 10
-	}
-	if batchSize > 10 {
-		batchSize = 10
-	}
-	if maxBatchingWindow < 0 {
-		maxBatchingWindow = 0
+	maxBatchingWindow = max(maxBatchingWindow, 0)
+	batchSize, err = mappingBatchSize(sourceType, sourceName, batchSize, maxBatchingWindow)
+	if err != nil {
+		return nil, err
 	}
 
 	// Idempotent create/upsert for the same (eventSourceArn, functionName) pair.
@@ -348,21 +373,16 @@ func (s *Service) UpdateMapping(uuid string, batchSize *int, maxBatchingWindow *
 	}
 	mapping.EventSourceMappingArn = s.mappingARN(uuid)
 	if batchSize != nil {
-		bs := *batchSize
-		if bs <= 0 {
-			bs = 10
-		}
-		if bs > 10 {
-			bs = 10
-		}
-		mapping.BatchSize = bs
+		mapping.BatchSize = *batchSize
 	}
 	if maxBatchingWindow != nil {
-		mbw := *maxBatchingWindow
-		if mbw < 0 {
-			mbw = 0
+		mapping.MaximumBatchingWindowInSeconds = max(*maxBatchingWindow, 0)
+	}
+	if batchSize != nil || maxBatchingWindow != nil {
+		mapping.BatchSize, err = mappingBatchSize(normalizeSourceType(mapping), mapping.QueueName, mapping.BatchSize, mapping.MaximumBatchingWindowInSeconds)
+		if err != nil {
+			return nil, err
 		}
-		mapping.MaximumBatchingWindowInSeconds = mbw
 	}
 	if functionName != nil {
 		mapping.FunctionName = normalizeLambdaFunctionName(*functionName)

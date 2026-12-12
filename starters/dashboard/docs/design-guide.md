@@ -56,7 +56,7 @@ The starter defaults to dark, matching the Tarn reference. The theme toggle appl
 
 ## Depth and shape
 
-Use Tarn's actual shape hierarchy. The main stage is inset 8px from the canvas with a 14px radius. Detail sections use the rack panel's 12px radius and 16px by 18px padding. Use `Panel flat` when a section should share the workspace directly.
+The main stage is inset 8px from the canvas with a 14px radius. Panels have no border, background, or radius. A panel's title and the space above it separate it from the next group, so most sections need no container. Tarn's 12px rack-panel radius is not carried over. Controls keep their borders: buttons, inputs, the token filter, activity cubes, and the hold-to-delete confirmation.
 
 `--line` separates rows and regions. `--line-strong` defines controls and emphasized boundaries. `--focus` makes the keyboard target clear. Do not make every divider as strong as an input border.
 
@@ -102,9 +102,11 @@ The active and hover pills are separate elements positioned from the navigation 
 
 ## Settings and section templates
 
-The settings screen carries Tarn’s sticky submenu, moving selection pill, rounded sections and scroll tracking. Selecting a submenu entry scrolls to its section; scrolling the workspace updates the selection. Below 1000px, the submenu becomes a sticky horizontal strip. Jump motion respects reduced motion.
+The settings screen carries Tarn’s sticky submenu, moving selection pill, borderless sections and scroll tracking. Selecting a submenu entry scrolls to its section; scrolling the workspace updates the selection. Below 1000px, the submenu becomes a sticky horizontal strip. Jump motion respects reduced motion.
 
-Theme preferences work and persist. Compact/expanded navigation changes the current session. Settings examples explain only implemented behavior; they do not invent refresh settings or backend connections.
+The Workspaces section comes first. Switching, archiving and restoring a workspace, and deleting one with a hold, change sample data only and reset on reload.
+
+Theme and event detail (formatted or raw) preferences work and persist. Compact/expanded navigation changes the current session. Settings examples explain only implemented behavior; they do not invent refresh settings or backend connections.
 
 The Layout examples route offers a working resource browser and a static section skeleton. The browser adapts Tarn's vertical resource submenu and horizontal pill switcher. Collapsing the submenu keeps the same resource selected and lets details span the work area. Search remains available in either view, status dots have text labels, and arrow keys move focus with selection. This menu expands independently of the main sidebar.
 
@@ -112,7 +114,7 @@ The skeleton's neutral placeholders show a toolbar, summary strip, primary conte
 
 ## Screen structure
 
-An overview starts with Tarn's compact section header and a divided metric strip. A dotted connection canvas and recent activity follow. The canvas expands to fill the work area, hiding secondary overview content. The worker inventory remains available below the canvas in the regular view.
+An overview starts with Tarn's compact section header. Its toolbar holds a token filter that narrows the workers, metrics, topology and inventory together. Its actions hold activity cubes: a 28px bar grid that links to the workers or activity route. The divided metric strip, dotted connection canvas and recent activity follow. Throughput, latency and error cubes appear only when the canvas is expanded; the event cube, colored by severity, is always shown. The canvas expands to fill the work area, hiding secondary overview content. The worker inventory remains available below the canvas in the regular view.
 
 A resource screen starts with search and status filters, followed by a count, inventory, and detail pane. The first column contains an actual selection button. The row's color alone is not an interaction target.
 

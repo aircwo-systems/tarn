@@ -135,8 +135,8 @@ type poller struct {
 	store      *Store
 	traceStore *tracesvc.Store
 	collector  *tracesvc.Collector
-	done       chan struct{}
-	stopOnce   sync.Once
+	ctx        context.Context
+	cancel     context.CancelFunc
 	// lambdaMaxConcurrency caps the SQS poll loops at the function's
 	// concurrency limit, so extra loops don't just queue for a container.
 	// Zero means no cap.
@@ -172,6 +172,7 @@ const (
 )
 
 func newPoller(mapping *types.EventSourceMapping, sqsSvc SQSInterface, streamsSvc StreamInterface, lambdaSvc LambdaInterface, store *Store, traceStore *tracesvc.Store, collector *tracesvc.Collector) *poller {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &poller{
 		mapping:    mapping,
 		sqs:        sqsSvc,
@@ -180,7 +181,8 @@ func newPoller(mapping *types.EventSourceMapping, sqsSvc SQSInterface, streamsSv
 		store:      store,
 		traceStore: traceStore,
 		collector:  collector,
-		done:       make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 }
 
@@ -220,9 +222,7 @@ func (p *poller) loops() int {
 // already in flight, which is given pollerStopGrace and then left to finish on
 // its own rather than holding up the API call that stopped it.
 func (p *poller) stop() {
-	p.stopOnce.Do(func() {
-		close(p.done)
-	})
+	p.cancel()
 
 	exited := make(chan struct{})
 	go func() {
@@ -238,12 +238,7 @@ func (p *poller) stop() {
 }
 
 func (p *poller) stopped() bool {
-	select {
-	case <-p.done:
-		return true
-	default:
-		return false
-	}
+	return p.ctx.Err() != nil
 }
 
 // run is the main poll loop. It polls once per tick while the source is idle.
@@ -251,7 +246,7 @@ func (p *poller) stopped() bool {
 // so a backlog is worked at invoke speed across up to loops() invokes at once.
 func (p *poller) run() {
 	interval := p.mapping.MaximumBatchingWindowInSeconds
-	if interval < 1 {
+	if interval < 1 || p.mapping.BatchSize > sqsReceiveLimit {
 		interval = 1
 	}
 	ticker := time.NewTicker(time.Duration(interval) * time.Second)
@@ -259,7 +254,7 @@ func (p *poller) run() {
 
 	for {
 		select {
-		case <-p.done:
+		case <-p.ctx.Done():
 			return
 		case <-ticker.C:
 		}
@@ -296,6 +291,106 @@ func (p *poller) drain() {
 	}
 }
 
+const (
+	sqsReceiveLimit       = 10
+	sqsLambdaPayloadLimit = 6 * 1024 * 1024
+)
+
+type sqsBatch struct {
+	messages  []*types.SQSMessage
+	payload   []byte
+	startedAt time.Time
+	full      bool
+}
+
+func (p *poller) receiveSQS(ctx context.Context, count, waitSeconds int) ([]*types.SQSMessage, error) {
+	if w, ok := p.sqs.(waitingReceiver); ok {
+		return w.ReceiveMessageUntil(p.mapping.QueueName, count, -1, waitSeconds, ctx.Done())
+	}
+	return p.sqs.ReceiveMessage(p.mapping.QueueName, count, -1, min(waitSeconds, 1))
+}
+
+func (p *poller) releaseSQSMessages(msgs []*types.SQSMessage) {
+	for _, msg := range msgs {
+		if err := p.sqs.ReleaseMessage(p.mapping.QueueName, msg.ReceiptHandle); err != nil {
+			log.Printf("[eventsource] %s: release SQS message %s: %v", p.mapping.UUID, msg.MessageId, err)
+		}
+	}
+}
+
+func (p *poller) receiveSQSEvent() (sqsBatch, error) {
+	const prefix, suffix = `{"Records":[`, `]}`
+	limit := p.mapping.BatchSize
+	msgs, err := p.receiveSQS(p.ctx, min(limit, sqsReceiveLimit), sqsLongPollSeconds)
+	if err != nil || len(msgs) == 0 {
+		return sqsBatch{}, err
+	}
+	// Measure from receipt, excluding the time spent waiting on an empty queue.
+	batch := sqsBatch{startedAt: time.Now(), payload: []byte(prefix)}
+	remaining := limit
+	var filtered []*types.SQSMessage
+	defer func() { p.releaseSQSMessages(filtered) }()
+	filter := p.mapping.FilterCriteria
+
+	// Large standard-queue batches collect several SQS receives. Stop
+	// collecting before an existing receipt can become visible again.
+	deadline := batch.startedAt.Add(time.Duration(p.mapping.MaximumBatchingWindowInSeconds) * time.Second)
+	waitSeconds := sqsLongPollSeconds
+	if visibleAt := time.UnixMilli(msgs[0].VisibleAt); msgs[0].VisibleAt > 0 && visibleAt.Before(deadline) {
+		deadline = visibleAt
+		// Gather the available backlog without spending the remaining visibility
+		// timeout waiting on new arrivals.
+		waitSeconds = 0
+	}
+	ctx, cancel := context.WithDeadline(p.ctx, deadline)
+	defer cancel()
+
+	for {
+		remaining -= len(msgs)
+		for i, msg := range msgs {
+			if filter != nil && len(filter.Filters) > 0 && !matchesAnyFilter(msg, filter) {
+				filtered = append(filtered, msg)
+				continue
+			}
+			record, _ := json.Marshal(makeSQSEventRecord(msg, p.mapping.EventSourceArn))
+			if len(batch.messages) > 0 {
+				if len(batch.payload)+1+len(record)+len(suffix) > sqsLambdaPayloadLimit {
+					p.releaseSQSMessages(msgs[i:])
+					batch.full = true
+					break
+				}
+				batch.payload = append(batch.payload, ',')
+			}
+			batch.messages = append(batch.messages, msg)
+			batch.payload = append(batch.payload, record...)
+			if len(batch.payload)+len(suffix) > sqsLambdaPayloadLimit {
+				// Give an oversized first record the normal failure/redrive path.
+				p.releaseSQSMessages(msgs[i+1:])
+				batch.full = true
+				break
+			}
+		}
+		if p.stopped() {
+			p.releaseSQSMessages(batch.messages)
+			return sqsBatch{}, nil
+		}
+		batch.full = batch.full || remaining <= 0
+		if batch.full || limit <= sqsReceiveLimit || ctx.Err() != nil {
+			break
+		}
+		msgs, err = p.receiveSQS(ctx, min(remaining, sqsReceiveLimit), waitSeconds)
+		if err != nil {
+			p.releaseSQSMessages(batch.messages)
+			return sqsBatch{}, err
+		}
+		if _, canWait := p.sqs.(waitingReceiver); len(msgs) == 0 && (waitSeconds == 0 || !canWait) {
+			break
+		}
+	}
+	batch.payload = append(batch.payload, suffix...)
+	return batch, nil
+}
+
 // poll receives one batch and invokes the function with it. It returns true
 // when the batch was full and was processed, meaning more work is likely
 // waiting. Filter misses alone never count, because they are released and
@@ -304,16 +399,7 @@ func (p *poller) poll() bool {
 	if normalizeSourceType(p.mapping) == "dynamodb-stream" {
 		return p.pollDynamoStream()
 	}
-	var msgs []*types.SQSMessage
-	var err error
-	if w, ok := p.sqs.(waitingReceiver); ok {
-		msgs, err = w.ReceiveMessageUntil(p.mapping.QueueName, p.mapping.BatchSize, -1, sqsLongPollSeconds, p.done)
-	} else {
-		msgs, err = p.sqs.ReceiveMessage(p.mapping.QueueName, p.mapping.BatchSize, -1, 1)
-	}
-	// Measured from receipt: time spent waiting on an empty queue is not
-	// part of handling the batch.
-	pollStart := time.Now()
+	batch, err := p.receiveSQSEvent()
 	if err != nil {
 		if isNotFoundError(err) {
 			p.disableWithError(err)
@@ -324,36 +410,11 @@ func (p *poller) poll() bool {
 		return false
 	}
 	p.resetNotFound()
+	msgs := batch.messages
 	if len(msgs) == 0 {
 		return false
 	}
-	fullBatch := len(msgs) >= p.mapping.BatchSize
-
-	// Apply filter criteria: partition messages into matching and non-matching.
-	// Non-matching messages are released so other pollers (with different
-	// filter policies on the same queue) can process them, without incrementing
-	// receive count toward DLQ redrive thresholds.
-	matching := msgs
-	if p.mapping.FilterCriteria != nil && len(p.mapping.FilterCriteria.Filters) > 0 {
-		matching = make([]*types.SQSMessage, 0, len(msgs))
-		for _, msg := range msgs {
-			if matchesAnyFilter(msg, p.mapping.FilterCriteria) {
-				matching = append(matching, msg)
-			} else {
-				// Release the message immediately for other consumers, without
-				// counting this filter miss as a processing attempt.
-				if err := p.sqs.ReleaseMessage(p.mapping.QueueName, msg.ReceiptHandle); err != nil {
-					log.Printf("[eventsource] %s: release filtered-out message %s: %v", p.mapping.UUID, msg.MessageId, err)
-				}
-			}
-		}
-	}
-	if len(matching) == 0 {
-		return false
-	}
-	msgs = matching
-
-	payload := buildSQSEventPayload(msgs, p.mapping.EventSourceArn, p.mapping.QueueName)
+	pollStart := batch.startedAt
 
 	ctx, cancel := context.WithTimeout(context.Background(), invokeTimeout)
 	defer cancel()
@@ -363,11 +424,16 @@ func (p *poller) poll() bool {
 	inv := p.collector.Begin()
 	lambdaStart := time.Now()
 	sqsDurationMs := lambdaStart.Sub(pollStart).Milliseconds()
-	output, err := p.lambda.Invoke(ctx, &types.InvokeInput{
-		FunctionName:   functionName,
-		Payload:        payload,
-		InvocationType: "RequestResponse",
-	})
+	var output *types.InvokeOutput
+	if len(batch.payload) > sqsLambdaPayloadLimit {
+		err = fmt.Errorf("SQS record exceeds the Lambda payload limit of %d bytes", sqsLambdaPayloadLimit)
+	} else {
+		output, err = p.lambda.Invoke(ctx, &types.InvokeInput{
+			FunctionName:   functionName,
+			Payload:        batch.payload,
+			InvocationType: "RequestResponse",
+		})
+	}
 	lambdaDurationMs := time.Since(lambdaStart).Milliseconds()
 
 	if err != nil {
@@ -444,7 +510,7 @@ func (p *poller) poll() bool {
 		p.recordTrace(pollStart, functionName, msgs, sqsDurationMs, lambdaDurationMs, len(msgs), 0, inv)
 	}
 	// Back off to the tick after failures rather than retrying at full speed.
-	return fullBatch && failCount == 0
+	return batch.full && failCount == 0
 }
 
 func (p *poller) pollDynamoStream() bool {
@@ -454,7 +520,7 @@ func (p *poller) pollDynamoStream() bool {
 		err     error
 	)
 	if w, ok := p.streams.(waitingStreamReceiver); ok {
-		records, nextSeq, err = w.StreamBatchUntil(p.mapping.EventSourceArn, p.mapping.LastStreamSequence, p.mapping.BatchSize, streamLongPollSeconds, p.done)
+		records, nextSeq, err = w.StreamBatchUntil(p.mapping.EventSourceArn, p.mapping.LastStreamSequence, p.mapping.BatchSize, streamLongPollSeconds, p.ctx.Done())
 	} else {
 		records, nextSeq, err = p.streams.StreamBatch(p.mapping.EventSourceArn, p.mapping.LastStreamSequence, p.mapping.BatchSize)
 	}
@@ -925,64 +991,59 @@ type sqsEventRecord struct {
 	MessageAttributesCompat map[string]sqsMessageAttribute `json:"MessageAttributes,omitempty"`
 }
 
-func buildSQSEventPayload(msgs []*types.SQSMessage, eventSourceArn, queueName string) []byte {
-	records := make([]sqsEventRecord, len(msgs))
-	for i, msg := range msgs {
-		// System attributes — always present (non-null) so Java SDKs can call
-		// getAttributes().get(...) without a NullPointerException.
-		attrs := map[string]string{
-			"ApproximateReceiveCount":          fmt.Sprintf("%d", msg.ApproximateReceiveCount),
-			"SentTimestamp":                    fmt.Sprintf("%d", msg.SentTimestamp),
-			"ApproximateFirstReceiveTimestamp": fmt.Sprintf("%d", msg.ApproximateFirstReceiveTimestamp),
-			"SenderId":                         "AIDAIENQZJOLO23YVJ4VO",
-		}
-		// FIFO-specific system attributes
-		if msg.MessageGroupId != "" {
-			attrs["MessageGroupId"] = msg.MessageGroupId
-		}
-		if msg.MessageDeduplicationId != "" {
-			attrs["MessageDeduplicationId"] = msg.MessageDeduplicationId
-		}
+func makeSQSEventRecord(msg *types.SQSMessage, eventSourceArn string) sqsEventRecord {
+	// System attributes — always present (non-null) so Java SDKs can call
+	// getAttributes().get(...) without a NullPointerException.
+	attrs := map[string]string{
+		"ApproximateReceiveCount":          fmt.Sprintf("%d", msg.ApproximateReceiveCount),
+		"SentTimestamp":                    fmt.Sprintf("%d", msg.SentTimestamp),
+		"ApproximateFirstReceiveTimestamp": fmt.Sprintf("%d", msg.ApproximateFirstReceiveTimestamp),
+		"SenderId":                         "AIDAIENQZJOLO23YVJ4VO",
+	}
+	// FIFO-specific system attributes
+	if msg.MessageGroupId != "" {
+		attrs["MessageGroupId"] = msg.MessageGroupId
+	}
+	if msg.MessageDeduplicationId != "" {
+		attrs["MessageDeduplicationId"] = msg.MessageDeduplicationId
+	}
 
-		// User-defined message attributes (different field/format from system attrs)
-		msgAttrs := make(map[string]sqsMessageAttribute, len(msg.MessageAttributes))
-		for k, v := range msg.MessageAttributes {
-			if v != nil {
-				var binVal string
-				if len(v.BinaryValue) > 0 {
-					binVal = base64.StdEncoding.EncodeToString(v.BinaryValue)
-				}
-				msgAttrs[k] = sqsMessageAttribute{
-					StringValue:            v.StringValue,
-					StringValueCompat:      v.StringValue,
-					Value:                  v.StringValue,
-					BinaryValue:            binVal,
-					BinaryValueCompat:      binVal,
-					DataType:               v.DataType,
-					DataTypeCompat:         v.DataType,
-					StringListValues:       []string{},
-					BinaryListValues:       []string{},
-					StringListValuesCompat: []string{},
-					BinaryListValuesCompat: []string{},
-				}
+	// User-defined message attributes (different field/format from system attrs)
+	msgAttrs := make(map[string]sqsMessageAttribute, len(msg.MessageAttributes))
+	for k, v := range msg.MessageAttributes {
+		if v != nil {
+			var binVal string
+			if len(v.BinaryValue) > 0 {
+				binVal = base64.StdEncoding.EncodeToString(v.BinaryValue)
+			}
+			msgAttrs[k] = sqsMessageAttribute{
+				StringValue:            v.StringValue,
+				StringValueCompat:      v.StringValue,
+				Value:                  v.StringValue,
+				BinaryValue:            binVal,
+				BinaryValueCompat:      binVal,
+				DataType:               v.DataType,
+				DataTypeCompat:         v.DataType,
+				StringListValues:       []string{},
+				BinaryListValues:       []string{},
+				StringListValuesCompat: []string{},
+				BinaryListValuesCompat: []string{},
 			}
 		}
-
-		records[i] = sqsEventRecord{
-			MessageId:               msg.MessageId,
-			ReceiptHandle:           msg.ReceiptHandle,
-			Body:                    msg.Body,
-			Md5OfBody:               msg.MD5OfBody,
-			EventSource:             "aws:sqs",
-			EventSourceARN:          eventSourceArn,
-			AwsRegion:               "us-east-1",
-			Attributes:              attrs,
-			MessageAttributes:       msgAttrs,
-			MessageAttributesCompat: msgAttrs,
-		}
 	}
-	data, _ := json.Marshal(map[string]any{"Records": records})
-	return data
+
+	return sqsEventRecord{
+		MessageId:               msg.MessageId,
+		ReceiptHandle:           msg.ReceiptHandle,
+		Body:                    msg.Body,
+		Md5OfBody:               msg.MD5OfBody,
+		EventSource:             "aws:sqs",
+		EventSourceARN:          eventSourceArn,
+		AwsRegion:               "us-east-1",
+		Attributes:              attrs,
+		MessageAttributes:       msgAttrs,
+		MessageAttributesCompat: msgAttrs,
+	}
 }
 
 func buildDynamoDBEventPayload(records []*types.StreamRecord) []byte {

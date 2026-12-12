@@ -6,11 +6,13 @@
     title,
     description = "",
     dataLabel = "Sample data",
+    toolbar,
     actions,
   }: {
     title: string;
     description?: string;
     dataLabel?: string;
+    toolbar?: Snippet;
     actions?: Snippet;
   } = $props();
   const shell = getShell();
@@ -41,6 +43,7 @@
       {#if description}<p>{description}</p>{/if}
     </div>
   </div>
+  {#if toolbar}<div class="toolbar">{@render toolbar()}</div>{/if}
   <div class="actions">
     {#if actions}{@render actions()}{:else if dataLabel}<span class="data-label"
         ><span aria-hidden="true"></span>{dataLabel}</span
@@ -93,6 +96,10 @@
     font-size: 12px;
     color: var(--ink-secondary);
     margin-top: 2px;
+  }
+  .toolbar {
+    flex: 1 1 220px;
+    min-width: 0;
   }
   .actions {
     display: flex;

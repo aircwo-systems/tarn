@@ -160,5 +160,5 @@ All services share a single endpoint (`localhost:4566`). Requests are routed by:
 
 1. **`X-Amz-Target` header:** CloudWatch Logs (`Logs_20140328.*`), EventBridge (`AWSEvents.*`), Step Functions (`AWSStepFunctions.*`), SQS JSON (`AmazonSQS.*`), Secrets Manager (`secretsmanager.*`), DynamoDB (`DynamoDB_20120810.*`), DynamoDB Streams (`DynamoDBStreams_20120810.*`), ECS (`AmazonEC2ContainerServiceV20141113.*`), and Cognito User Pools (`AWSCognitoIdentityProviderService.*`)
 2. **`Version` form parameter:** IAM (`2010-05-08`) and SNS (`2010-03-31`)
-3. **URL path:** Lambda (`/2015-03-31/functions/`), S3 (`/_s3/`), API Gateway (`/v2/apis/`, `/restapis/`), Cognito JWKS and discovery (`/<poolId>/.well-known/`), and Datadog trace and log intake (`/info`, `/v0.4/traces`, `/api/v2/logs`, `/v1/input`). See [Datadog](/guide/datadog)
+3. **URL path:** Lambda (`/2015-03-31/functions/`), S3 (`/_s3/`), API Gateway (`/v2/apis/`, `/restapis/`), Cognito JWKS and discovery (`/<poolId>/.well-known/`), and Datadog trace and log intake (`/info`, `/v0.4/traces`, `/v0.7/traces`, `/api/v2/logs`, `/v1/input`). See [Datadog](/guide/datadog)
 4. **Fallback:** SQS query protocol, the default for `POST /`

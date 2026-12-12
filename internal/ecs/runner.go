@@ -1858,19 +1858,10 @@ func taskRanStabilityWindow(task *types.Task) bool {
 func (r *Runner) pumpLogs(ctx context.Context, logGroup, streamName, containerID string, since time.Time) {
 	r.logs.CreateLogGroup(logGroup)
 	err := r.eng.FollowContainerLogs(ctx, containerID, since, func(line string, stderr bool) {
-		level := logs.DetectLevel(line)
-		if stderr && level == logs.LevelINFO {
-			// Plain containers carry no level metadata: anything they write
-			// to stderr is error output (e.g. Node's console.error), but
-			// keyword detection alone would file "failed: HTTP 503" as INFO.
-			// Only the unclassified default is upgraded — an explicit WARN
-			// or DEBUG token stays as detected.
-			level = logs.LevelERROR
-		}
 		r.logs.PutLogEvents(logGroup, streamName, []logs.LogEvent{{
 			Timestamp:  time.Now().UTC(),
 			Message:    line,
-			Level:      level,
+			Level:      logs.DetectContainerLevel(line, stderr),
 			Source:     logs.SourceOutput,
 			StreamName: streamName,
 		}})

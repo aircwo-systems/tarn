@@ -186,8 +186,7 @@ func classifyLambdaLogEvent(msg string) (string, LogLevel, LogSource) {
 	return msg, DetectLevel(msg), SourceRuntime
 }
 
-// extractLeadingLevel checks if the message starts with (optional whitespace +) a log level
-// token (INFO, DEBUG, WARN, ERROR, TRACE), as produced by Spring Boot / Log4j / Logback.
+// extractLeadingLevel recognizes prefixes such as "INFO [main]" and "INFO:aiohttp.access:".
 func extractLeadingLevel(msg string) (LogLevel, bool) {
 	trimmed := strings.TrimLeft(msg, " \t")
 	for _, level := range []LogLevel{LevelERROR, LevelWARN, LevelDEBUG, LevelINFO} {
@@ -383,6 +382,19 @@ func parseTimestamp(line string) (time.Time, string) {
 	}
 
 	return time.Now().UTC(), line
+}
+
+// DetectContainerLevel prefers a logger's explicit level and uses stderr as a
+// fallback for otherwise unclassified lines.
+func DetectContainerLevel(msg string, stderr bool) LogLevel {
+	if level, ok := extractLeadingLevel(msg); ok {
+		return level
+	}
+	level := DetectLevel(msg)
+	if stderr && level == LevelINFO {
+		return LevelERROR
+	}
+	return level
 }
 
 // DetectLevel infers the log level from the message content.
