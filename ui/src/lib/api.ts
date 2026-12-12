@@ -1,83 +1,104 @@
-import type {
-  UserService,
-  DisruptorRule,
-  ECSTaskDefinitionDetail,
-  ECSEnvironmentView,
-  ECSSecretReveal,
-  ECSRunTaskResult,
-  EventBridgeFireResult,
-  EventBridgeRaceResult,
-  OverviewResponse,
-  QueueMessagesResponse,
-  QueueMessageSummary,
-  SecretValueResult,
-  FunctionEnvironmentResult,
-  LogGroupSummary,
-  LogEventsResponse,
-  LogEvent,
-  RequestTrace,
-  InvokeFunctionInput,
-  InvokeFunctionResult,
-  SendQueueMessageInput,
-  SendQueueMessageResult,
-  RedriveQueueResult,
-  CognitoPoolDetail,
-  CognitoUserAction,
-  CognitoTokens,
-  CognitoDecodedToken,
-  DynamoTableDetailResponse,
-  DynamoReadRequest,
-  DynamoReadResponse,
-  DynamoItem,
-  DynamoStreamRecordsResponse,
-  RedisAuthOptions,
-  RedisTargetDetailResponse,
-  RedisScanRequest,
-  RedisScanResponse,
-  RedisKeyDetail,
-  RedisSetKeyRequest,
-  RedisMutateKeyRequest,
-  RedisCommandResult,
-} from "#lib/types";
+import type * as T from "#lib/types";
 
 let _activeAccountId = "000000000000";
-
-export function setApiAccount(id: string) {
+export const setApiAccount = (id: string) => {
   _activeAccountId = id;
+};
+
+const accountHeaders = (accountId = _activeAccountId): Record<string, string> =>
+  accountId === "000000000000"
+    ? {}
+    : { Authorization: `AWS4-HMAC-SHA256 Credential=${accountId}/20000101/us-east-1/tarn/aws4_request, SignedHeaders=host, Signature=0` };
+
+function parseBaseUrl(raw: string, rootOnly: boolean): string {
+  const input = raw.trim();
+  if (!input) return "";
+  try {
+    const url = new URL(input);
+    if (url.hostname === "0.0.0.0" || url.hostname === "::" || url.hostname === "[::]") url.hostname = "127.0.0.1";
+    if (rootOnly) {
+      url.pathname = "/";
+      url.search = "";
+      url.hash = "";
+    }
+    return url.toString().replace(/\/$/, "");
+  } catch {
+    return rootOnly ? "" : input.replace(/\/$/, "");
+  }
 }
 
-function accountHeaders(accountId = _activeAccountId): Record<string, string> {
-  if (accountId === "000000000000") return {};
-  return {
-    Authorization: `AWS4-HMAC-SHA256 Credential=${accountId}/20000101/us-east-1/tarn/aws4_request, SignedHeaders=host, Signature=0`,
+const rawBase = typeof import.meta !== "undefined" && import.meta.env?.VITE_TARN_API_BASE ? String(import.meta.env.VITE_TARN_API_BASE) : "";
+const configuredBase = parseBaseUrl(rawBase, false);
+const awsProtocolBase = parseBaseUrl(configuredBase, true);
+
+const endpoint = (path: string) => `${configuredBase}${path}`;
+const enc = encodeURIComponent;
+
+function qs(entries: Record<string, string | number | boolean | string[] | undefined>): string {
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(entries)) {
+    if (v === undefined || v === "" || v === false) continue;
+    if (Array.isArray(v)) {
+      if (v.length) params.set(k, v.join(","));
+    } else {
+      params.set(k, String(v));
+    }
+  }
+  const s = params.toString();
+  return s ? `?${s}` : "";
+}
+
+async function extractJSONError(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { error?: string; message?: string };
+    return body.error ?? body.message ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+type ReqOpts = {
+  method?: string;
+  body?: unknown;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  account?: string | false;
+  fallback?: string;
+  void?: boolean;
+};
+
+async function req<R>(path: string, opts: ReqOpts = {}): Promise<R> {
+  const hasBody = opts.body !== undefined;
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...(hasBody ? { "Content-Type": "application/json" } : {}),
+    ...(opts.account === false ? {} : accountHeaders(opts.account)),
+    ...(opts.headers ?? {}),
   };
+  const response = await fetch(endpoint(path), {
+    method: opts.method ?? "GET",
+    headers,
+    body: hasBody ? JSON.stringify(opts.body) : undefined,
+    signal: opts.signal,
+  });
+  if (!response.ok) {
+    const base = opts.fallback ? `${opts.fallback}: HTTP ${response.status}` : `HTTP ${response.status}`;
+    throw new Error(await extractJSONError(response, base));
+  }
+  return (opts.void ? undefined : await response.json()) as R;
 }
 
-const configuredBase = normalizeBase(
-  typeof import.meta !== "undefined" && import.meta.env?.VITE_TARN_API_BASE
-    ? String(import.meta.env.VITE_TARN_API_BASE)
-    : "",
-);
-const awsProtocolBase = normalizeAWSProtocolBase(configuredBase);
-
-function endpoint(path: string): string {
-  return `${configuredBase}${path}`;
-}
+const admin = <R>(path: string, opts?: ReqOpts) => req<R>(`/_tarn/admin${path}`, opts);
 
 /** Instance APIs use their own owner session, independently of emulated accounts. */
-export function fetchInstanceResource(path: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(endpoint(path), { ...init, credentials: "same-origin" });
-}
+export const fetchInstanceResource = (path: string, init: RequestInit = {}): Promise<Response> =>
+  fetch(endpoint(path), { ...init, credentials: "same-origin" });
 
 /** Fetch a backend resource using the configured base and the currently selected account. */
 export function fetchAccountResource(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   for (const [name, value] of Object.entries(accountHeaders())) headers.set(name, value);
   return fetch(endpoint(path), { ...init, headers });
-}
-
-function awsEndpoint(path: string): string {
-  return `${awsProtocolBase}${path}`;
 }
 
 /** Thrown when the selected account has been archived on the server. */
@@ -88,7 +109,6 @@ export class AccountArchivedError extends Error {
   }
 }
 
-/** An account as the server tracks it. */
 export interface ServerAccount {
   id: string;
   default: boolean;
@@ -101,19 +121,10 @@ export interface ServerAccount {
 }
 
 export async function fetchAccounts(signal?: AbortSignal): Promise<ServerAccount[]> {
-  const response = await fetch(endpoint("/_tarn/admin/accounts"), {
-    method: "GET",
-    headers: { Accept: "application/json" },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `Failed to load accounts: HTTP ${response.status}`));
-  }
-  const body = (await response.json()) as { accounts?: ServerAccount[] };
+  const body = await admin<{ accounts?: ServerAccount[] }>("/accounts", { signal, account: false, fallback: "Failed to load accounts" });
   return Array.isArray(body.accounts) ? body.accounts : [];
 }
 
-/** An MCP server (`tarn mcp`) currently heartbeating into this instance. */
 export interface MCPSession {
   id: string;
   clientName?: string;
@@ -124,7 +135,6 @@ export interface MCPSession {
   lastSeenAt: string;
 }
 
-/** Instance-wide client links: the local secrets proxy and MCP servers. */
 export interface TarnConnections {
   secretsProxy: {
     enabled: boolean;
@@ -142,296 +152,98 @@ export interface TarnConnections {
 }
 
 export async function fetchConnections(signal?: AbortSignal): Promise<TarnConnections> {
-  const response = await fetch(endpoint("/_tarn/admin/connections"), {
-    method: "GET",
-    headers: { Accept: "application/json" },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `Failed to load connections: HTTP ${response.status}`));
-  }
-  const body = (await response.json()) as TarnConnections;
+  const body = await admin<TarnConnections>("/connections", { signal, account: false, fallback: "Failed to load connections" });
   return { ...body, mcp: { sessions: Array.isArray(body.mcp?.sessions) ? body.mcp.sessions : [] } };
 }
 
-/** Archives, restores or deletes an account, returning the updated list. */
 export async function changeAccount(id: string, action: "archive" | "restore" | "delete"): Promise<ServerAccount[]> {
-  const base = `/_tarn/admin/accounts/${encodeURIComponent(id)}`;
-  const response = await fetch(endpoint(action === "delete" ? base : `${base}/${action}`), {
+  const base = `/accounts/${enc(id)}`;
+  const body = await admin<{ accounts?: ServerAccount[] }>(action === "delete" ? base : `${base}/${action}`, {
     method: action === "delete" ? "DELETE" : "POST",
-    headers: { Accept: "application/json" },
+    account: false,
+    fallback: `Failed to ${action} account`,
   });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `Failed to ${action} account: HTTP ${response.status}`));
-  }
-  const body = (await response.json()) as { accounts?: ServerAccount[] };
   return Array.isArray(body.accounts) ? body.accounts : [];
 }
 
-// The overview answers 304 when nothing has changed since the last poll, keyed
-// on an ETag the server hashes from the response body. The last response is
-// kept per account so a 304 can be answered from it, and so a poll that
-// returns nothing new costs no body and no recomputation server-side.
-let lastOverview: { key: string; etag: string; data: OverviewResponse } | null = null;
+let lastOverview: { key: string; etag: string; data: T.OverviewResponse } | null = null;
 
-export async function fetchOverview(signal?: AbortSignal): Promise<OverviewResponse> {
-  const overviewPath = "/_tarn/admin/overview";
-  const healthPath = "/_tarn/health";
-  const overviewURL = endpoint(overviewPath);
-  const accountKey = overviewURL + "|" + _activeAccountId;
-  const conditional =
-    lastOverview && lastOverview.key === accountKey ? lastOverview : null;
+export async function fetchOverview(signal?: AbortSignal): Promise<T.OverviewResponse> {
+  const overviewURL = endpoint("/_tarn/admin/overview");
+  const accountKey = `${overviewURL}|${_activeAccountId}`;
+  const conditional = lastOverview?.key === accountKey ? lastOverview : null;
   const response = await fetch(overviewURL, {
     method: "GET",
-    headers: {
-      Accept: "application/json",
-      ...(conditional ? { "If-None-Match": conditional.etag } : {}),
-      ...accountHeaders(),
-    },
+    headers: { Accept: "application/json", ...(conditional ? { "If-None-Match": conditional.etag } : {}), ...accountHeaders() },
     signal,
   });
 
   if (response.status === 404) {
-    const healthURL = endpoint(healthPath);
-    const health = await fetch(healthURL, {
+    const health = await fetch(endpoint("/_tarn/health"), {
       method: "GET",
-      headers: {
-        Accept: "application/json",
-        ...accountHeaders(),
-      },
+      headers: { Accept: "application/json", ...accountHeaders() },
       signal,
     }).catch(() => null);
-
     if (health?.ok) {
-      throw new Error(
-        "Connected to Tarn, but this instance does not expose /_tarn/admin/overview yet. Rebuild and restart Tarn from the latest code.",
-      );
+      throw new Error("Connected to Tarn, but this instance does not expose /_tarn/admin/overview yet. Rebuild and restart Tarn from the latest code.");
     }
   }
+  if (response.headers.get("x-amzn-ErrorType") === "AccountArchived") throw new AccountArchivedError();
+  if (response.status === 304 && conditional) return conditional.data;
+  if (!response.ok) throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
 
-  if (response.headers.get("x-amzn-ErrorType") === "AccountArchived") {
-    throw new AccountArchivedError();
-  }
-  // Checked before !response.ok, because a 304 is not an "ok" response.
-  if (response.status === 304 && conditional) {
-    // Nothing changed. The body is the one already held, so there is nothing to
-    // re-hydrate and nothing to replace.
-    return conditional.data;
-  }
-  if (!response.ok) {
-    let message = `HTTP ${response.status}`;
-    try {
-      const body = (await response.json()) as { error?: string };
-      if (body?.error) {
-        message = body.error;
-      }
-    } catch {
-      // Ignore non-JSON error bodies.
-    }
-    throw new Error(message);
-  }
-
-  const overview = (await response.json()) as OverviewResponse;
+  const overview = (await response.json()) as T.OverviewResponse;
   const etag = response.headers.get("ETag");
   lastOverview = etag ? { key: accountKey, etag, data: overview } : null;
-  await hydrateQueueMessages(overview, signal);
+  await Promise.all(
+    overview.queues
+      .filter((q) => q.approxVisible + q.approxInFlight + q.approxDelayed > 0 && !(Array.isArray(q.recentMessages) && q.recentMessages.length > 0))
+      .map(async (q) => {
+        try {
+          q.recentMessages = await fetchQueueMessages(q.name, signal);
+        } catch {
+          // Keep overview data even if queue detail fetch fails.
+        }
+      }),
+  );
   return overview;
 }
 
-export async function fetchQueueMessages(
-  queueName: string,
-  signal?: AbortSignal,
-): Promise<QueueMessageSummary[]> {
-  const messagesPath = `/_tarn/admin/queues/${encodeURIComponent(queueName)}/messages?limit=20`;
-  const response = await fetch(endpoint(messagesPath), {
-    method: "GET",
-    headers: {
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    signal,
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to load queue messages: HTTP ${response.status}`);
-  }
-
-  const payload = (await response.json()) as QueueMessagesResponse;
-  if (!Array.isArray(payload?.messages)) {
-    return [];
-  }
-  return payload.messages;
+export async function fetchQueueMessages(queueName: string, signal?: AbortSignal): Promise<T.QueueMessageSummary[]> {
+  const payload = await admin<T.QueueMessagesResponse>(`/queues/${enc(queueName)}/messages?limit=20`, { signal, fallback: "Failed to load queue messages" });
+  return Array.isArray(payload?.messages) ? payload.messages : [];
 }
 
-export async function fetchSecretValue(
-  secretName: string,
-  signal?: AbortSignal,
-): Promise<SecretValueResult> {
-  const secretPath = `/_tarn/admin/secrets/${encodeURIComponent(secretName)}/value`;
-  const response = await fetch(endpoint(secretPath), {
-    method: "GET",
-    headers: {
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    signal,
-  });
-
-  if (!response.ok) {
-    let message = `Failed to load secret value: HTTP ${response.status}`;
-    try {
-      const body = (await response.json()) as { error?: string };
-      if (body?.error) {
-        message = body.error;
-      }
-    } catch {
-      // Ignore non-JSON error bodies.
-    }
-    throw new Error(message);
-  }
-
-  const payload = (await response.json()) as SecretValueResult;
-  return {
-    name: payload.name ?? secretName,
-    value: payload.value ?? "",
-    valueType: payload.valueType ?? "string",
-  };
+export async function fetchSecretValue(secretName: string, signal?: AbortSignal): Promise<T.SecretValueResult> {
+  const payload = await admin<T.SecretValueResult>(`/secrets/${enc(secretName)}/value`, { signal, fallback: "Failed to load secret value" });
+  return { name: payload.name ?? secretName, value: payload.value ?? "", valueType: payload.valueType ?? "string" };
 }
 
-export async function fetchFunctionEnvironment(
-  functionName: string,
-  signal?: AbortSignal,
-): Promise<FunctionEnvironmentResult> {
-  const path = `/_tarn/admin/functions/${encodeURIComponent(functionName)}/environment`;
-  const response = await fetch(endpoint(path), {
-    method: "GET",
-    headers: {
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to load function environment: HTTP ${response.status}`);
-  }
-  return (await response.json()) as FunctionEnvironmentResult;
-}
+export const fetchFunctionEnvironment = (functionName: string, signal?: AbortSignal) =>
+  admin<T.FunctionEnvironmentResult>(`/functions/${enc(functionName)}/environment`, { signal, fallback: "Failed to load function environment" });
 
-export async function invokeFunction(
-  functionName: string,
-  input: InvokeFunctionInput,
-  signal?: AbortSignal,
-): Promise<InvokeFunctionResult> {
-  const path = `/_tarn/admin/functions/${encodeURIComponent(functionName)}/invoke`;
-  const response = await fetch(endpoint(path), {
+export const invokeFunction = (functionName: string, body: T.InvokeFunctionInput, signal?: AbortSignal) =>
+  admin<T.InvokeFunctionResult>(`/functions/${enc(functionName)}/invoke`, { method: "POST", body, signal, fallback: "Failed to invoke function" });
+
+export const sendQueueMessage = (queueName: string, body: T.SendQueueMessageInput, signal?: AbortSignal) =>
+  admin<T.SendQueueMessageResult>(`/queues/${enc(queueName)}/send`, { method: "POST", body, signal, fallback: "Failed to send queue message" });
+
+export const purgeQueue = (queueName: string, signal?: AbortSignal) =>
+  admin<void>(`/queues/${enc(queueName)}/purge`, { method: "POST", signal, void: true, fallback: "Failed to purge queue" });
+
+export const deleteQueueMessage = (queueName: string, messageId: string, signal?: AbortSignal) =>
+  admin<void>(`/queues/${enc(queueName)}/messages/${enc(messageId)}`, { method: "DELETE", signal, void: true, fallback: "Failed to delete queue message" });
+
+export const redriveQueueMessages = (queueName: string, targetQueue?: string, maxMessages?: number, signal?: AbortSignal) =>
+  admin<T.RedriveQueueResult>(`/queues/${enc(queueName)}/redrive`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    body: JSON.stringify(input),
+    body: { targetQueue, maxMessages },
     signal,
+    fallback: "Failed to redrive messages",
   });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `Failed to invoke function: HTTP ${response.status}`));
-  }
-  return (await response.json()) as InvokeFunctionResult;
-}
 
-export async function sendQueueMessage(
-  queueName: string,
-  input: SendQueueMessageInput,
-  signal?: AbortSignal,
-): Promise<SendQueueMessageResult> {
-  const path = `/_tarn/admin/queues/${encodeURIComponent(queueName)}/send`;
-  const response = await fetch(endpoint(path), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    body: JSON.stringify(input),
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `Failed to send queue message: HTTP ${response.status}`));
-  }
-  return (await response.json()) as SendQueueMessageResult;
-}
-
-export async function purgeQueue(
-  queueName: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  const path = `/_tarn/admin/queues/${encodeURIComponent(queueName)}/purge`;
-  const response = await fetch(endpoint(path), {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `Failed to purge queue: HTTP ${response.status}`));
-  }
-}
-
-export async function deleteQueueMessage(
-  queueName: string,
-  messageId: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  const path = `/_tarn/admin/queues/${encodeURIComponent(queueName)}/messages/${encodeURIComponent(messageId)}`;
-  const response = await fetch(endpoint(path), {
-    method: "DELETE",
-    headers: {
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `Failed to delete queue message: HTTP ${response.status}`));
-  }
-}
-
-export async function redriveQueueMessages(
-  queueName: string,
-  targetQueue?: string,
-  maxMessages?: number,
-  signal?: AbortSignal,
-): Promise<RedriveQueueResult> {
-  const path = `/_tarn/admin/queues/${encodeURIComponent(queueName)}/redrive`;
-  const response = await fetch(endpoint(path), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    body: JSON.stringify({ targetQueue, maxMessages }),
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `Failed to redrive messages: HTTP ${response.status}`));
-  }
-  return (await response.json()) as RedriveQueueResult;
-}
-
-export async function fetchOpenAPI(apiId: string, signal?: AbortSignal): Promise<unknown> {
-  const response = await fetch(endpoint(`/_tarn/admin/openapi/${encodeURIComponent(apiId)}`), {
-    method: "GET",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to load OpenAPI spec: HTTP ${response.status}`);
-  }
-  return response.json();
-}
+export const fetchOpenAPI = (apiId: string, signal?: AbortSignal) =>
+  admin<unknown>(`/openapi/${enc(apiId)}`, { signal, fallback: "Failed to load OpenAPI spec" });
 
 export interface TryOperationRequest {
   method: string;
@@ -450,40 +262,17 @@ export interface TryOperationResponse {
   url: string;
 }
 
-export async function tryOperation(
-  apiId: string,
-  request: TryOperationRequest,
-  signal?: AbortSignal,
-): Promise<TryOperationResponse> {
-  const response = await fetch(endpoint(`/_tarn/admin/openapi/${encodeURIComponent(apiId)}/try`), {
-    method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json", ...accountHeaders() },
-    body: JSON.stringify(request),
-    signal,
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.error ?? `Request failed: HTTP ${response.status}`);
-  }
-  return data as TryOperationResponse;
-}
+export const tryOperation = (apiId: string, body: TryOperationRequest, signal?: AbortSignal) =>
+  admin<TryOperationResponse>(`/openapi/${enc(apiId)}/try`, { method: "POST", body, signal, fallback: "Request failed" });
 
-export async function fetchLogGroups(signal?: AbortSignal): Promise<LogGroupSummary[]> {
-  const response = await fetch(endpoint("/_tarn/admin/logs/groups"), {
-    method: "GET",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to load log groups: HTTP ${response.status}`);
-  }
-  const data = await response.json();
-  return Array.isArray(data) ? data : [];
+export async function fetchLogGroups(signal?: AbortSignal): Promise<T.LogGroupSummary[]> {
+  const data = await admin<unknown>("/logs/groups", { signal, fallback: "Failed to load log groups" });
+  return Array.isArray(data) ? (data as T.LogGroupSummary[]) : [];
 }
 
 export interface FetchLogEventsParams {
   limit?: number;
-  offset?: number; // Deprecated
+  offset?: number;
   level?: string;
   pattern?: string;
   stream?: string;
@@ -492,67 +281,18 @@ export interface FetchLogEventsParams {
   groups?: string[];
 }
 
-export async function fetchLogEvents(
-  groupName: string,
-  params: FetchLogEventsParams = {},
-  signal?: AbortSignal,
-): Promise<LogEventsResponse> {
-  const query = new URLSearchParams();
-  if (params.limit) query.set("limit", String(params.limit));
-  if (params.offset) query.set("offset", String(params.offset)); // Deprecated
-  if (params.level) query.set("level", params.level);
-  if (params.pattern) query.set("pattern", params.pattern);
-  if (params.stream) query.set("stream", params.stream);
-  if (params.cursor) query.set("cursor", params.cursor);
-  if (params.order) query.set("order", params.order);
+export const fetchLogEvents = (groupName: string, params: FetchLogEventsParams = {}, signal?: AbortSignal) =>
+  admin<T.LogEventsResponse>(`/logs/events/${enc(groupName)}${qs({ ...params, groups: undefined })}`, { signal, fallback: "Failed to load log events" });
 
-  const qs = query.toString();
-  const url = endpoint(
-    `/_tarn/admin/logs/events/${encodeURIComponent(groupName)}${qs ? "?" + qs : ""}`,
-  );
-  const response = await fetch(url, {
-    method: "GET",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to load log events: HTTP ${response.status}`);
-  }
-  return (await response.json()) as LogEventsResponse;
-}
-
-export async function fetchAllLogEvents(
-  params: FetchLogEventsParams = {},
-  signal?: AbortSignal,
-): Promise<LogEventsResponse> {
-  const query = new URLSearchParams();
-  if (params.limit) query.set("limit", String(params.limit));
-  if (params.level) query.set("level", params.level);
-  if (params.pattern) query.set("pattern", params.pattern);
-  if (params.stream) query.set("stream", params.stream);
-  if (params.cursor) query.set("cursor", params.cursor);
-  if (params.order) query.set("order", params.order);
-  if (params.groups && params.groups.length > 0) query.set("groups", params.groups.join(","));
-
-  const qs = query.toString();
-  const url = endpoint(`/_tarn/admin/logs/events-all${qs ? "?" + qs : ""}`);
-  const response = await fetch(url, {
-    method: "GET",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to load log events: HTTP ${response.status}`);
-  }
-  return (await response.json()) as LogEventsResponse;
-}
+export const fetchAllLogEvents = (params: FetchLogEventsParams = {}, signal?: AbortSignal) =>
+  admin<T.LogEventsResponse>(`/logs/events-all${qs({ ...params, offset: undefined })}`, { signal, fallback: "Failed to load log events" });
 
 export interface LogGroupScanResult {
   groupName: string;
   matchCount: number;
   totalEvents: number;
   lastMatch?: string;
-  sampleEvents: LogEvent[];
+  sampleEvents: T.LogEvent[];
 }
 
 export interface LogScanResult {
@@ -572,32 +312,9 @@ export interface ScanLogsParams {
   endTime?: string;
 }
 
-export async function scanLogs(
-  params: ScanLogsParams,
-  signal?: AbortSignal,
-): Promise<LogScanResult> {
-  const query = new URLSearchParams();
-  if (params.pattern) query.set("pattern", params.pattern);
-  if (params.level) query.set("level", params.level);
-  if (params.samples !== undefined) query.set("samples", String(params.samples));
-  if (params.startTime) query.set("startTime", params.startTime);
-  if (params.endTime) query.set("endTime", params.endTime);
-  if (params.groups && params.groups.length > 0) query.set("groups", params.groups.join(","));
+export const scanLogs = (params: ScanLogsParams, signal?: AbortSignal) =>
+  admin<LogScanResult>(`/logs/scan${qs({ ...params })}`, { signal, fallback: "Failed to scan logs" });
 
-  const qs = query.toString();
-  const url = endpoint(`/_tarn/admin/logs/scan${qs ? "?" + qs : ""}`);
-  const response = await fetch(url, {
-    method: "GET",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to scan logs: HTTP ${response.status}`);
-  }
-  return (await response.json()) as LogScanResult;
-}
-
-/** A sample event from a log summary: the projected fields plus timestamp. */
 export type LogSummarySample = Record<string, unknown> & { timestamp: string; logGroup?: string };
 
 export interface LogSummaryGroup {
@@ -645,70 +362,24 @@ export interface LogSummaryParams {
   includeRuntime?: boolean;
 }
 
-export async function fetchLogSummary(params: LogSummaryParams, signal?: AbortSignal): Promise<LogSummary> {
-  const query = new URLSearchParams({ groupBy: params.groupBy });
-  if (params.fields) query.set("fields", params.fields);
-  if (params.flatten) query.set("flatten", params.flatten);
-  if (params.groups && params.groups.length > 0) query.set("groups", params.groups.join(","));
-  if (params.level) query.set("level", params.level);
-  if (params.pattern) query.set("pattern", params.pattern);
-  if (params.stream) query.set("stream", params.stream);
-  if (params.since) query.set("since", params.since);
-  if (params.until) query.set("until", params.until);
-  if (params.maxGroups) query.set("maxGroups", String(params.maxGroups));
-  if (params.maxErrorsPerGroup) query.set("maxErrorsPerGroup", String(params.maxErrorsPerGroup));
-  if (params.includeRuntime) query.set("includeRuntime", "true");
+export const fetchLogSummary = (params: LogSummaryParams, signal?: AbortSignal) =>
+  admin<LogSummary>(`/logs/summary${qs({ ...params })}`, { signal, fallback: "Failed to summarise logs" });
 
-  const response = await fetch(endpoint(`/_tarn/admin/logs/summary?${query}`), {
-    method: "GET",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `Failed to summarise logs: HTTP ${response.status}`));
-  }
-  return (await response.json()) as LogSummary;
-}
+export const pruneOldLogs = (retentionMinutes: number, signal?: AbortSignal) =>
+  admin<void>(`/logs/prune?retention=${retentionMinutes}`, { method: "POST", signal, void: true, fallback: "Failed to prune logs" });
 
-export async function pruneOldLogs(retentionMinutes: number, signal?: AbortSignal): Promise<void> {
-  const url = endpoint(`/_tarn/admin/logs/prune?retention=${retentionMinutes}`);
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to prune logs: HTTP ${response.status}`);
-  }
-}
-
-export async function clearLogGroup(groupName: string, signal?: AbortSignal): Promise<void> {
-  const url = endpoint(`/_tarn/admin/logs/events/${encodeURIComponent(groupName)}`);
-  const response = await fetch(url, {
-    method: "DELETE",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to clear logs: HTTP ${response.status}`);
-  }
-}
+export const clearLogGroup = (groupName: string, signal?: AbortSignal) =>
+  admin<void>(`/logs/events/${enc(groupName)}`, { method: "DELETE", signal, void: true, fallback: "Failed to clear logs" });
 
 export async function fetchTraceForLog(
-  params: { signal?: AbortSignal } & (
-    | { traceId: string }
-    | { functionName: string; timestamp: string }
-  ),
-): Promise<RequestTrace | null> {
-  const qs = "traceId" in params
-    ? new URLSearchParams({ traceId: params.traceId })
-    : new URLSearchParams({ function: params.functionName, ts: params.timestamp });
-  const response = await fetch(endpoint(`/_tarn/admin/traces/for-log?${qs}`), {
+  params: { signal?: AbortSignal } & ({ traceId: string } | { functionName: string; timestamp: string }),
+): Promise<T.RequestTrace | null> {
+  const query = "traceId" in params ? qs({ traceId: params.traceId }) : qs({ function: params.functionName, ts: params.timestamp });
+  const response = await fetch(endpoint(`/_tarn/admin/traces/for-log${query}`), {
     headers: { Accept: "application/json", ...accountHeaders() },
     signal: params.signal,
   });
-  if (!response.ok) return null;
-  return response.json();
+  return response.ok ? ((await response.json()) as T.RequestTrace) : null;
 }
 
 export interface PutEventBridgeRuleInput {
@@ -724,10 +395,7 @@ export interface EventBridgeTargetInput {
   arn: string;
   input?: string;
   inputPath?: string;
-  inputTransformer?: {
-    inputPathsMap?: Record<string, string>;
-    inputTemplate: string;
-  };
+  inputTransformer?: { inputPathsMap?: Record<string, string>; inputTemplate: string };
 }
 
 export interface EventBridgeBatchFailedEntry {
@@ -741,9 +409,42 @@ export interface EventBridgeBatchResult {
   failedEntries: EventBridgeBatchFailedEntry[];
 }
 
-export async function putEventBridgeRule(
-  input: PutEventBridgeRuleInput,
-): Promise<{ ruleArn: string }> {
+type RawBatchResult = {
+  FailedEntryCount?: number;
+  FailedEntries?: Array<{ TargetId?: string; ErrorCode?: string; ErrorMessage?: string }>;
+};
+
+const toBatchResult = (payload: RawBatchResult): EventBridgeBatchResult => ({
+  failedEntryCount: payload.FailedEntryCount ?? 0,
+  failedEntries: payload.FailedEntries?.map((e) => ({ targetId: e.TargetId, errorCode: e.ErrorCode, errorMessage: e.ErrorMessage })) ?? [],
+});
+
+async function eventBridgeCall<R = unknown>(action: string, body: unknown): Promise<R> {
+  const headers = { "Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": `AWSEvents.${action}`, Accept: "application/json", ...accountHeaders() };
+  const payload = JSON.stringify(body ?? {});
+  const urls = [...new Set([endpoint("/_tarn/events"), ...(awsProtocolBase ? [`${awsProtocolBase}/_tarn/events`, `${awsProtocolBase}/`] : [])])];
+
+  let response: Response | null = null;
+  for (let i = 0; i < urls.length; i++) {
+    response = await fetch(urls[i], { method: "POST", headers, body: payload });
+    if (response.status !== 405 || i === urls.length - 1) break;
+  }
+  if (!response) throw new Error(`AWSEvents.${action} failed: no response`);
+  if (!response.ok) {
+    const fallback = `AWSEvents.${action} failed: HTTP ${response.status}`;
+    let msg = fallback;
+    try {
+      const err = (await response.json()) as { __type?: string; message?: string; error?: string };
+      const code = err.__type?.trim() ?? "";
+      const bodyMsg = err.message?.trim() || err.error?.trim() || fallback;
+      msg = code ? `${code}: ${bodyMsg}` : bodyMsg;
+    } catch {}
+    throw new Error(msg);
+  }
+  return (await response.json()) as R;
+}
+
+export async function putEventBridgeRule(input: PutEventBridgeRuleInput): Promise<{ ruleArn: string }> {
   const payload = await eventBridgeCall<{ RuleArn?: string }>("PutRule", {
     Name: input.name,
     ScheduleExpression: input.scheduleExpression,
@@ -755,141 +456,38 @@ export async function putEventBridgeRule(
   return { ruleArn: payload.RuleArn ?? "" };
 }
 
-export async function deleteEventBridgeRule(ruleName: string): Promise<void> {
-  await eventBridgeCall("DeleteRule", {
-    Name: ruleName,
-    EventBusName: "default",
-  });
-}
+export const deleteEventBridgeRule = async (Name: string): Promise<void> => {
+  await eventBridgeCall("DeleteRule", { Name, EventBusName: "default" });
+};
+export const enableEventBridgeRule = async (Name: string): Promise<void> => {
+  await eventBridgeCall("EnableRule", { Name, EventBusName: "default" });
+};
+export const disableEventBridgeRule = async (Name: string): Promise<void> => {
+  await eventBridgeCall("DisableRule", { Name, EventBusName: "default" });
+};
 
-export async function enableEventBridgeRule(ruleName: string): Promise<void> {
-  await eventBridgeCall("EnableRule", {
-    Name: ruleName,
-    EventBusName: "default",
-  });
-}
+export const putEventBridgeTargets = async (ruleName: string, targets: EventBridgeTargetInput[]): Promise<EventBridgeBatchResult> =>
+  toBatchResult(
+    await eventBridgeCall<RawBatchResult>("PutTargets", {
+      Rule: ruleName,
+      EventBusName: "default",
+      Targets: targets.map((t) => ({
+        Id: t.id,
+        Arn: t.arn,
+        Input: t.input,
+        InputPath: t.inputPath,
+        InputTransformer: t.inputTransformer ? { InputPathsMap: t.inputTransformer.inputPathsMap, InputTemplate: t.inputTransformer.inputTemplate } : undefined,
+      })),
+    }),
+  );
 
-export async function disableEventBridgeRule(ruleName: string): Promise<void> {
-  await eventBridgeCall("DisableRule", {
-    Name: ruleName,
-    EventBusName: "default",
-  });
-}
+export const removeEventBridgeTargets = async (ruleName: string, ids: string[]): Promise<EventBridgeBatchResult> =>
+  toBatchResult(await eventBridgeCall<RawBatchResult>("RemoveTargets", { Rule: ruleName, EventBusName: "default", Ids: ids }));
 
-export async function putEventBridgeTargets(
-  ruleName: string,
-  targets: EventBridgeTargetInput[],
-): Promise<EventBridgeBatchResult> {
-  const payload = await eventBridgeCall<{
-    FailedEntryCount?: number;
-    FailedEntries?: Array<{
-      TargetId?: string;
-      ErrorCode?: string;
-      ErrorMessage?: string;
-    }>;
-  }>("PutTargets", {
-    Rule: ruleName,
-    EventBusName: "default",
-    Targets: targets.map((target) => ({
-      Id: target.id,
-      Arn: target.arn,
-      Input: target.input,
-      InputPath: target.inputPath,
-      InputTransformer: target.inputTransformer
-        ? {
-            InputPathsMap: target.inputTransformer.inputPathsMap,
-            InputTemplate: target.inputTransformer.inputTemplate,
-          }
-        : undefined,
-    })),
-  });
-  return {
-    failedEntryCount: payload.FailedEntryCount ?? 0,
-    failedEntries:
-      payload.FailedEntries?.map((entry) => ({
-        targetId: entry.TargetId,
-        errorCode: entry.ErrorCode,
-        errorMessage: entry.ErrorMessage,
-      })) ?? [],
-  };
-}
+export const fireEventBridgeRule = (ruleName: string) => admin<T.EventBridgeFireResult>("/eventbridge/fire", { method: "POST", body: { ruleName } });
 
-export async function removeEventBridgeTargets(
-  ruleName: string,
-  ids: string[],
-): Promise<EventBridgeBatchResult> {
-  const payload = await eventBridgeCall<{
-    FailedEntryCount?: number;
-    FailedEntries?: Array<{
-      TargetId?: string;
-      ErrorCode?: string;
-      ErrorMessage?: string;
-    }>;
-  }>("RemoveTargets", {
-    Rule: ruleName,
-    EventBusName: "default",
-    Ids: ids,
-  });
-
-  return {
-    failedEntryCount: payload.FailedEntryCount ?? 0,
-    failedEntries:
-      payload.FailedEntries?.map((entry) => ({
-        targetId: entry.TargetId,
-        errorCode: entry.ErrorCode,
-        errorMessage: entry.ErrorMessage,
-      })) ?? [],
-  };
-}
-
-export async function fireEventBridgeRule(ruleName: string): Promise<EventBridgeFireResult> {
-  const response = await fetch(endpoint("/_tarn/admin/eventbridge/fire"), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    body: JSON.stringify({ ruleName }),
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-  return (await response.json()) as EventBridgeFireResult;
-}
-
-export async function runEventBridgeRace(
-  ruleName: string,
-  runs: number,
-  concurrency: number,
-): Promise<EventBridgeRaceResult> {
-  const response = await fetch(endpoint("/_tarn/admin/eventbridge/race"), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    body: JSON.stringify({ ruleName, runs, concurrency }),
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-  return (await response.json()) as EventBridgeRaceResult;
-}
-
-export async function fetchDisruptorRules(signal?: AbortSignal): Promise<DisruptorRule[]> {
-  const response = await fetch(endpoint("/_tarn/admin/sqs/disruptor"), {
-    method: "GET",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-  const payload = (await response.json()) as { rules?: DisruptorRule[] };
-  return Array.isArray(payload?.rules) ? payload.rules : [];
-}
+export const runEventBridgeRace = (ruleName: string, runs: number, concurrency: number) =>
+  admin<T.EventBridgeRaceResult>("/eventbridge/race", { method: "POST", body: { ruleName, runs, concurrency } });
 
 export interface SetDisruptorInput {
   queue?: string;
@@ -899,47 +497,20 @@ export interface SetDisruptorInput {
   code?: string;
 }
 
-export async function setDisruptorRules(input: SetDisruptorInput): Promise<DisruptorRule[]> {
-  const response = await fetch(endpoint("/_tarn/admin/sqs/disruptor"), {
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    body: JSON.stringify(input),
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-  const payload = (await response.json()) as { rules?: DisruptorRule[] };
+export async function fetchDisruptorRules(signal?: AbortSignal): Promise<T.DisruptorRule[]> {
+  const payload = await admin<{ rules?: T.DisruptorRule[] }>("/sqs/disruptor", { signal });
   return Array.isArray(payload?.rules) ? payload.rules : [];
 }
 
-export async function clearDisruptorRules(queues?: string[]): Promise<void> {
-  let url = endpoint("/_tarn/admin/sqs/disruptor");
-  let init: RequestInit;
-  if (!queues || queues.length === 0) {
-    url += "?all=true";
-    init = { method: "DELETE", headers: { Accept: "application/json", ...accountHeaders() } };
-  } else if (queues.length === 1) {
-    url += `?queue=${encodeURIComponent(queues[0])}`;
-    init = { method: "DELETE", headers: { Accept: "application/json", ...accountHeaders() } };
-  } else {
-    init = {
-      method: "DELETE",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        ...accountHeaders(),
-      },
-      body: JSON.stringify({ queues }),
-    };
-  }
-  const response = await fetch(url, init);
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
+export async function setDisruptorRules(body: SetDisruptorInput): Promise<T.DisruptorRule[]> {
+  const payload = await admin<{ rules?: T.DisruptorRule[] }>("/sqs/disruptor", { method: "PUT", body });
+  return Array.isArray(payload?.rules) ? payload.rules : [];
+}
+
+export function clearDisruptorRules(queues?: string[]): Promise<void> {
+  if (!queues?.length) return admin<void>("/sqs/disruptor?all=true", { method: "DELETE", void: true });
+  if (queues.length === 1) return admin<void>(`/sqs/disruptor?queue=${enc(queues[0])}`, { method: "DELETE", void: true });
+  return admin<void>("/sqs/disruptor", { method: "DELETE", body: { queues }, void: true });
 }
 
 export interface ECSContainerOverrideInput {
@@ -953,539 +524,111 @@ export interface RunECSTaskInput {
   taskDefinition: string;
   count?: number;
   launchType?: string;
-  overrides?: {
-    containerOverrides: ECSContainerOverrideInput[];
-  };
+  overrides?: { containerOverrides: ECSContainerOverrideInput[] };
 }
 
-export async function describeECSTaskDefinition(
-  family: string,
-  signal?: AbortSignal,
-): Promise<ECSTaskDefinitionDetail> {
-  const response = await fetch(
-    endpoint(`/_tarn/admin/ecs/task-definitions/${encodeURIComponent(family)}`),
-    {
-      method: "GET",
-      headers: { Accept: "application/json", ...accountHeaders() },
-      signal,
-    },
-  );
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-  return (await response.json()) as ECSTaskDefinitionDetail;
-}
-
-/** What an ECS environment request is about: a task's launch, or a task definition revision. */
 export type ECSEnvTarget = { task: string } | { taskDefinition: string };
 
-function ecsEnvQuery(target: ECSEnvTarget, extra: Record<string, string> = {}): string {
-  return new URLSearchParams({ ...target, ...extra }).toString();
-}
+export const describeECSTaskDefinition = (family: string, signal?: AbortSignal) =>
+  admin<T.ECSTaskDefinitionDetail>(`/ecs/task-definitions/${enc(family)}`, { signal });
 
-export async function fetchECSEnvironment(target: ECSEnvTarget, signal?: AbortSignal): Promise<ECSEnvironmentView> {
-  const response = await fetch(endpoint(`/_tarn/admin/ecs/environment?${ecsEnvQuery(target)}`), {
-    method: "GET",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-  return (await response.json()) as ECSEnvironmentView;
-}
+export const fetchECSEnvironment = (target: ECSEnvTarget, signal?: AbortSignal) =>
+  admin<T.ECSEnvironmentView>(`/ecs/environment${qs(target)}`, { signal });
 
-/** Resolves one container's secret references to their current values. */
-export async function revealECSSecrets(target: ECSEnvTarget, container: string, signal?: AbortSignal): Promise<ECSSecretReveal> {
-  const response = await fetch(endpoint(`/_tarn/admin/ecs/environment/reveal?${ecsEnvQuery(target, { container })}`), {
-    method: "POST",
-    headers: { Accept: "application/json", ...accountHeaders() },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-  const payload = (await response.json()) as ECSSecretReveal;
+export async function revealECSSecrets(target: ECSEnvTarget, container: string, signal?: AbortSignal): Promise<T.ECSSecretReveal> {
+  const payload = await admin<T.ECSSecretReveal>(`/ecs/environment/reveal${qs({ ...target, container })}`, { method: "POST", signal });
   return { container: payload.container ?? container, values: payload.values ?? {}, errors: payload.errors ?? {} };
 }
 
-export async function stopECSTask(input: { cluster?: string; task: string; reason?: string }): Promise<void> {
-  const response = await fetch(endpoint("/_tarn/admin/ecs/stop-task"), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    body: JSON.stringify(input),
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-}
+export const stopECSTask = (body: { cluster?: string; task: string; reason?: string }) =>
+  admin<void>("/ecs/stop-task", { method: "POST", body, void: true });
 
-export async function runECSTask(input: RunECSTaskInput): Promise<ECSRunTaskResult> {
-  const response = await fetch(endpoint("/_tarn/admin/ecs/run-task"), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...accountHeaders(),
-    },
-    body: JSON.stringify(input),
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-  const payload = (await response.json()) as ECSRunTaskResult;
+export async function runECSTask(body: RunECSTaskInput): Promise<T.ECSRunTaskResult> {
+  const payload = await admin<T.ECSRunTaskResult>("/ecs/run-task", { method: "POST", body });
   return { tasks: payload.tasks ?? [], failures: payload.failures ?? [] };
 }
 
-async function hydrateQueueMessages(
-  overview: OverviewResponse,
-  signal?: AbortSignal,
-): Promise<void> {
-  const queuesToHydrate = overview.queues.filter((queue) => {
-    const totalMessages = queue.approxVisible + queue.approxInFlight + queue.approxDelayed;
-    const hasRecentMessages =
-      Array.isArray(queue.recentMessages) && queue.recentMessages.length > 0;
-    return totalMessages > 0 && !hasRecentMessages;
-  });
-
-  await Promise.all(
-    queuesToHydrate.map(async (queue) => {
-      try {
-        queue.recentMessages = await fetchQueueMessages(queue.name, signal);
-      } catch {
-        // Keep overview data even if queue detail fetch fails.
-      }
-    }),
-  );
-}
-
-function normalizeBase(raw: string): string {
-  const input = raw.trim();
-  if (!input) return "";
-
-  try {
-    const url = new URL(input);
-    if (url.hostname === "0.0.0.0" || url.hostname === "::" || url.hostname === "[::]") {
-      url.hostname = "127.0.0.1";
-    }
-    return url.toString().replace(/\/$/, "");
-  } catch {
-    return input.replace(/\/$/, "");
-  }
-}
-
-function normalizeAWSProtocolBase(base: string): string {
-  const input = base.trim();
-  if (!input) return "";
-
-  try {
-    const url = new URL(input);
-    if (url.hostname === "0.0.0.0" || url.hostname === "::" || url.hostname === "[::]") {
-      url.hostname = "127.0.0.1";
-    }
-    url.pathname = "/";
-    url.search = "";
-    url.hash = "";
-    return url.toString().replace(/\/$/, "");
-  } catch {
-    // Relative base paths are typically dashboard/admin prefixes.
-    // AWS JSON protocol actions should target the API root.
-    return "";
-  }
-}
-
-async function eventBridgeCall<T = unknown>(action: string, body: unknown): Promise<T> {
-  const headers = {
-    "Content-Type": "application/x-amz-json-1.1",
-    "X-Amz-Target": `AWSEvents.${action}`,
-    Accept: "application/json",
-    ...accountHeaders(),
-  };
-  const payload = JSON.stringify(body ?? {});
-  const candidateURLs = [endpoint("/_tarn/events")];
-  if (awsProtocolBase) {
-    const protocolScopedPath = awsEndpoint("/_tarn/events");
-    if (!candidateURLs.includes(protocolScopedPath)) {
-      candidateURLs.push(protocolScopedPath);
-    }
-    const protocolRoot = awsEndpoint("/");
-    if (!candidateURLs.includes(protocolRoot)) {
-      candidateURLs.push(protocolRoot);
-    }
-  }
-
-  let response: Response | null = null;
-  for (let i = 0; i < candidateURLs.length; i++) {
-    response = await fetch(candidateURLs[i], {
-      method: "POST",
-      headers,
-      body: payload,
-    });
-    if (response.status !== 405 || i === candidateURLs.length - 1) {
-      break;
-    }
-  }
-
-  if (!response) {
-    throw new Error(`AWSEvents.${action} failed: no response`);
-  }
-
-  if (!response.ok) {
-    const fallback = `AWSEvents.${action} failed: HTTP ${response.status}`;
-    throw new Error(await extractAMZError(response, fallback));
-  }
-
-  return (await response.json()) as T;
-}
-
-async function extractAMZError(response: Response, fallback: string): Promise<string> {
-  try {
-    const body = (await response.json()) as {
-      __type?: string;
-      message?: string;
-      error?: string;
-    };
-    const code = body.__type?.trim() ?? "";
-    const message = body.message?.trim() || body.error?.trim() || fallback;
-    return code ? `${code}: ${message}` : message;
-  } catch {
-    return fallback;
-  }
-}
-
-async function extractJSONError(response: Response, fallback: string): Promise<string> {
-  try {
-    const body = (await response.json()) as {
-      error?: string;
-      message?: string;
-    };
-    return body.error ?? body.message ?? fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-export async function fetchUserServices({ signal, accountId = _activeAccountId }: { signal?: AbortSignal; accountId?: string } = {}): Promise<UserService[]> {
-  const response = await fetch(endpoint("/_tarn/admin/infrastructure/services"), {
-    method: "GET",
-    headers: { Accept: "application/json", ...accountHeaders(accountId) },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-  const payload = (await response.json()) as { services?: UserService[] };
+export async function fetchUserServices({ signal, accountId = _activeAccountId }: { signal?: AbortSignal; accountId?: string } = {}): Promise<T.UserService[]> {
+  const payload = await admin<{ services?: T.UserService[] }>("/infrastructure/services", { signal, account: accountId });
   return Array.isArray(payload?.services) ? payload.services : [];
 }
 
-export async function saveUserServices({ services, accountId = _activeAccountId }: { services: UserService[]; accountId?: string }): Promise<UserService[]> {
-  const response = await fetch(endpoint("/_tarn/admin/infrastructure/services"), {
-    method: "PUT",
-    headers: { "Content-Type": "application/json", Accept: "application/json", ...accountHeaders(accountId) },
-    body: JSON.stringify({ services }),
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `HTTP ${response.status}`));
-  }
-  const payload = (await response.json()) as { services?: UserService[] };
+export async function saveUserServices({ services, accountId = _activeAccountId }: { services: T.UserService[]; accountId?: string }): Promise<T.UserService[]> {
+  const payload = await admin<{ services?: T.UserService[] }>("/infrastructure/services", { method: "PUT", body: { services }, account: accountId });
   return Array.isArray(payload?.services) ? payload.services : [];
 }
 
 // ── Cognito ──────────────────────────────────────────────────────
+const pool = (id: string) => `/cognito/pools/${enc(id)}`;
+export const fetchCognitoPool = (poolId: string, signal?: AbortSignal) =>
+  admin<T.CognitoPoolDetail>(pool(poolId), { signal, fallback: "Failed to load user pool" });
+export const fetchCognitoClientSecret = (poolId: string, clientId: string) =>
+  admin<{ clientSecret: string }>(`${pool(poolId)}/clients/${enc(clientId)}/secret`, { fallback: "Failed to load client secret" });
+export const cognitoUserAction = (poolId: string, username: string, action: T.CognitoUserAction, body?: { password: string; permanent: boolean }) =>
+  admin<{ ok: boolean }>(`${pool(poolId)}/users/${enc(username)}/${action}`, { method: "POST", body, fallback: "User action failed" });
+export const mintCognitoTokens = (poolId: string, clientId: string, username: string) =>
+  admin<T.CognitoTokens>(`${pool(poolId)}/tokens`, { method: "POST", body: { clientId, username }, fallback: "Failed to mint tokens" });
+export const decodeCognitoToken = (token: string) =>
+  admin<T.CognitoDecodedToken>("/cognito/decode", { method: "POST", body: { token }, fallback: "Failed to decode token" });
 
-async function cognitoAdmin<T>(path: string, init: RequestInit, fallback: string): Promise<T> {
-  const response = await fetch(endpoint(`/_tarn/admin/cognito${path}`), {
-    ...init,
-    headers: { Accept: "application/json", "Content-Type": "application/json", ...accountHeaders(), ...(init.headers ?? {}) },
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `${fallback}: HTTP ${response.status}`));
-  }
-  return (await response.json()) as T;
-}
-
-const poolPath = (poolId: string) => `/pools/${encodeURIComponent(poolId)}`;
-
-export function fetchCognitoPool(poolId: string, signal?: AbortSignal): Promise<CognitoPoolDetail> {
-  return cognitoAdmin(poolPath(poolId), { method: "GET", signal }, "Failed to load user pool");
-}
-
-export function fetchCognitoClientSecret(poolId: string, clientId: string): Promise<{ clientSecret: string }> {
-  return cognitoAdmin(`${poolPath(poolId)}/clients/${encodeURIComponent(clientId)}/secret`, { method: "GET" }, "Failed to load client secret");
-}
-
-export function cognitoUserAction(
-  poolId: string,
-  username: string,
-  action: CognitoUserAction,
-  body?: { password: string; permanent: boolean },
-): Promise<{ ok: boolean }> {
-  return cognitoAdmin(
-    `${poolPath(poolId)}/users/${encodeURIComponent(username)}/${action}`,
-    { method: "POST", body: body ? JSON.stringify(body) : undefined },
-    "User action failed",
-  );
-}
-
-export function mintCognitoTokens(poolId: string, clientId: string, username: string): Promise<CognitoTokens> {
-  return cognitoAdmin(`${poolPath(poolId)}/tokens`, { method: "POST", body: JSON.stringify({ clientId, username }) }, "Failed to mint tokens");
-}
-
-export function decodeCognitoToken(token: string): Promise<CognitoDecodedToken> {
-  return cognitoAdmin("/decode", { method: "POST", body: JSON.stringify({ token }) }, "Failed to decode token");
-}
-
-// ── DynamoDB Built-in Viewer ──────────────────────────────────────────
-
-async function dynamoAdmin<T>(path: string, init: RequestInit, fallback: string): Promise<T> {
-  const response = await fetch(endpoint(`/_tarn/admin/dynamodb${path}`), {
-    ...init,
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      ...accountHeaders(),
-      ...(init.headers ?? {}),
-    },
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `${fallback}: HTTP ${response.status}`));
-  }
-  return (await response.json()) as T;
-}
-
-export function fetchDynamoTableDetail(
+// ── DynamoDB ─────────────────────────────────────────────────────
+const ddb = (table: string, tail = "") => `/dynamodb/tables/${enc(table)}${tail}`;
+export const fetchDynamoTableDetail = (tableName: string, signal?: AbortSignal) =>
+  admin<T.DynamoTableDetailResponse>(ddb(tableName), { signal, fallback: "Failed to load table detail" });
+export const scanDynamoTable = (tableName: string, body: T.DynamoReadRequest = {}, signal?: AbortSignal) =>
+  admin<T.DynamoReadResponse>(ddb(tableName, "/scan"), { method: "POST", body, signal, fallback: "DynamoDB scan failed" });
+export const queryDynamoTable = (tableName: string, body: T.DynamoReadRequest, signal?: AbortSignal) =>
+  admin<T.DynamoReadResponse>(ddb(tableName, "/query"), { method: "POST", body, signal, fallback: "DynamoDB query failed" });
+export const getDynamoItem = (tableName: string, key: T.DynamoItem, signal?: AbortSignal) =>
+  admin<{ found: boolean; item: T.DynamoItem | null }>(ddb(tableName, "/items/get"), { method: "POST", body: { key }, signal, fallback: "Failed to get item" });
+export const putDynamoItem = (
   tableName: string,
-  signal?: AbortSignal,
-): Promise<DynamoTableDetailResponse> {
-  return dynamoAdmin(
-    `/tables/${encodeURIComponent(tableName)}`,
-    { method: "GET", signal },
-    "Failed to load table detail",
-  );
-}
-
-export function scanDynamoTable(
+  body: { item: T.DynamoItem; conditionExpression?: string; expressionAttributeNames?: Record<string, string>; expressionAttributeValues?: T.DynamoItem },
+) => admin<{ ok: boolean; attributes?: T.DynamoItem }>(ddb(tableName, "/items"), { method: "PUT", body, fallback: "Failed to put item" });
+export const updateDynamoItem = (
   tableName: string,
-  req: DynamoReadRequest = {},
-  signal?: AbortSignal,
-): Promise<DynamoReadResponse> {
-  return dynamoAdmin(
-    `/tables/${encodeURIComponent(tableName)}/scan`,
-    { method: "POST", body: JSON.stringify(req), signal },
-    "DynamoDB scan failed",
-  );
-}
-
-export function queryDynamoTable(
-  tableName: string,
-  req: DynamoReadRequest,
-  signal?: AbortSignal,
-): Promise<DynamoReadResponse> {
-  return dynamoAdmin(
-    `/tables/${encodeURIComponent(tableName)}/query`,
-    { method: "POST", body: JSON.stringify(req), signal },
-    "DynamoDB query failed",
-  );
-}
-
-export function getDynamoItem(
-  tableName: string,
-  key: DynamoItem,
-  signal?: AbortSignal,
-): Promise<{ found: boolean; item: DynamoItem | null }> {
-  return dynamoAdmin(
-    `/tables/${encodeURIComponent(tableName)}/items/get`,
-    { method: "POST", body: JSON.stringify({ key }), signal },
-    "Failed to get item",
-  );
-}
-
-export function putDynamoItem(
-  tableName: string,
-  input: {
-    item: DynamoItem;
-    conditionExpression?: string;
-    expressionAttributeNames?: Record<string, string>;
-    expressionAttributeValues?: DynamoItem;
-  },
-): Promise<{ ok: boolean; attributes?: DynamoItem }> {
-  return dynamoAdmin(
-    `/tables/${encodeURIComponent(tableName)}/items`,
-    { method: "PUT", body: JSON.stringify(input) },
-    "Failed to put item",
-  );
-}
-
-export function updateDynamoItem(
-  tableName: string,
-  input: {
-    key: DynamoItem;
+  body: {
+    key: T.DynamoItem;
     updateExpression: string;
     conditionExpression?: string;
     expressionAttributeNames?: Record<string, string>;
-    expressionAttributeValues?: DynamoItem;
+    expressionAttributeValues?: T.DynamoItem;
     returnValues?: string;
   },
-): Promise<{ ok: boolean; attributes?: DynamoItem }> {
-  return dynamoAdmin(
-    `/tables/${encodeURIComponent(tableName)}/items`,
-    { method: "PATCH", body: JSON.stringify(input) },
-    "Failed to update item",
-  );
-}
-
-export function deleteDynamoItem(
+) => admin<{ ok: boolean; attributes?: T.DynamoItem }>(ddb(tableName, "/items"), { method: "PATCH", body, fallback: "Failed to update item" });
+export const deleteDynamoItem = (tableName: string, key: T.DynamoItem, conditionExpression?: string) =>
+  admin<{ ok: boolean; attributes?: T.DynamoItem }>(ddb(tableName, "/items/delete"), { method: "POST", body: { key, conditionExpression }, fallback: "Failed to delete item" });
+export const fetchDynamoStreamRecords = (
   tableName: string,
-  key: DynamoItem,
-  conditionExpression?: string,
-): Promise<{ ok: boolean; attributes?: DynamoItem }> {
-  return dynamoAdmin(
-    `/tables/${encodeURIComponent(tableName)}/items/delete`,
-    { method: "POST", body: JSON.stringify({ key, conditionExpression }) },
-    "Failed to delete item",
-  );
-}
-
-export function fetchDynamoStreamRecords(
-  tableName: string,
-  params: {
-    iteratorType?: "TRIM_HORIZON" | "LATEST" | "AT_SEQUENCE_NUMBER" | "AFTER_SEQUENCE_NUMBER";
-    sequenceNumber?: string;
-    shardId?: string;
-    shardIterator?: string;
-    limit?: number;
-  } = {},
+  params: { iteratorType?: "TRIM_HORIZON" | "LATEST" | "AT_SEQUENCE_NUMBER" | "AFTER_SEQUENCE_NUMBER"; sequenceNumber?: string; shardId?: string; shardIterator?: string; limit?: number } = {},
   signal?: AbortSignal,
-): Promise<DynamoStreamRecordsResponse> {
-  const qs = new URLSearchParams();
-  if (params.iteratorType) qs.set("iteratorType", params.iteratorType);
-  if (params.sequenceNumber) qs.set("sequenceNumber", params.sequenceNumber);
-  if (params.shardId) qs.set("shardId", params.shardId);
-  if (params.shardIterator) qs.set("shardIterator", params.shardIterator);
-  if (params.limit) qs.set("limit", String(params.limit));
-  const suffix = qs.toString();
-  return dynamoAdmin(
-    `/tables/${encodeURIComponent(tableName)}/stream/records${suffix ? `?${suffix}` : ""}`,
-    { method: "GET", signal },
-    "Failed to load stream records",
-  );
-}
+) => admin<T.DynamoStreamRecordsResponse>(ddb(tableName, `/stream/records${qs({ ...params })}`), { signal, fallback: "Failed to load stream records" });
 
-// ── Redis Built-in Viewer ─────────────────────────────────────────────
-
-async function redisAdmin<T>(path: string, init: RequestInit, fallback: string): Promise<T> {
-  const response = await fetch(endpoint(`/_tarn/admin/redis${path}`), {
-    ...init,
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      ...accountHeaders(),
-      ...(init.headers ?? {}),
-    },
-  });
-  if (!response.ok) {
-    throw new Error(await extractJSONError(response, `${fallback}: HTTP ${response.status}`));
-  }
-  return (await response.json()) as T;
-}
-
-export function saveRedisViewerSettings(enabled: boolean): Promise<{ enabled: boolean }> {
-  return redisAdmin(
-    "/settings",
-    { method: "PUT", body: JSON.stringify({ enabled }) },
-    "Failed to update Redis viewer setting",
-  );
-}
-
-export function fetchRedisTargetDetail(
-  targetId: string,
-  auth: RedisAuthOptions = {},
-  signal?: AbortSignal,
-): Promise<RedisTargetDetailResponse> {
-  const qs = new URLSearchParams();
-  if (auth.db && auth.db > 0) qs.set("db", String(auth.db));
-  if (auth.tls) qs.set("tls", "true");
-  const suffix = qs.toString();
+// ── Redis ────────────────────────────────────────────────────────
+const redisTarget = (id: string, tail = "") => `/redis/targets/${enc(id)}${tail}`;
+export const saveRedisViewerSettings = (enabled: boolean) =>
+  admin<{ enabled: boolean }>("/redis/settings", { method: "PUT", body: { enabled }, fallback: "Failed to update Redis viewer setting" });
+export function fetchRedisTargetDetail(targetId: string, auth: T.RedisAuthOptions = {}, signal?: AbortSignal): Promise<T.RedisTargetDetailResponse> {
   const headers: Record<string, string> = {};
   if (auth.username) headers["X-Tarn-Redis-Username"] = auth.username;
   if (auth.password) headers["X-Tarn-Redis-Password"] = auth.password;
-  return redisAdmin(
-    `/targets/${encodeURIComponent(targetId)}${suffix ? `?${suffix}` : ""}`,
-    { method: "GET", headers, signal },
-    "Failed to load Redis target",
+  return admin<T.RedisTargetDetailResponse>(
+    redisTarget(targetId, qs({ db: auth.db && auth.db > 0 ? auth.db : undefined, tls: auth.tls ? "true" : undefined })),
+    { headers, signal, fallback: "Failed to load Redis target" },
   );
 }
-
-export function scanRedisKeys(
+export const scanRedisKeys = (targetId: string, body: T.RedisScanRequest, signal?: AbortSignal) =>
+  admin<T.RedisScanResponse>(redisTarget(targetId, "/scan"), { method: "POST", body, signal, fallback: "Redis scan failed" });
+export const getRedisKey = (
   targetId: string,
-  req: RedisScanRequest,
+  body: T.RedisAuthOptions & { key: string; limit?: number; cursor?: string; offset?: number; match?: string },
   signal?: AbortSignal,
-): Promise<RedisScanResponse> {
-  return redisAdmin(
-    `/targets/${encodeURIComponent(targetId)}/scan`,
-    { method: "POST", body: JSON.stringify(req), signal },
-    "Redis scan failed",
-  );
-}
-
-export function getRedisKey(
-  targetId: string,
-  req: RedisAuthOptions & { key: string; limit?: number; cursor?: string; offset?: number; match?: string },
-  signal?: AbortSignal,
-): Promise<RedisKeyDetail> {
-  return redisAdmin(
-    `/targets/${encodeURIComponent(targetId)}/keys/get`,
-    { method: "POST", body: JSON.stringify(req), signal },
-    "Failed to inspect key",
-  );
-}
-
-export function mutateRedisKey(
-  targetId: string,
-  req: RedisMutateKeyRequest,
-): Promise<{ ok: boolean; key: string; action: string }> {
-  return redisAdmin(
-    `/targets/${encodeURIComponent(targetId)}/keys/mutate`,
-    { method: "POST", body: JSON.stringify(req) },
-    "Failed to mutate key",
-  );
-}
-
-export function setRedisKey(
-  targetId: string,
-  req: RedisSetKeyRequest,
-): Promise<{ ok: boolean; key: string }> {
-  return redisAdmin(
-    `/targets/${encodeURIComponent(targetId)}/keys`,
-    { method: "PUT", body: JSON.stringify(req) },
-    "Failed to save key",
-  );
-}
-
-export function deleteRedisKeys(
-  targetId: string,
-  req: RedisAuthOptions & { keys: string[] },
-): Promise<{ ok: boolean; deleted: number }> {
-  return redisAdmin(
-    `/targets/${encodeURIComponent(targetId)}/keys/delete`,
-    { method: "POST", body: JSON.stringify(req) },
-    "Failed to delete key",
-  );
-}
-
-export function execRedisCommand(
-  targetId: string,
-  req: RedisAuthOptions & { command: string },
-  signal?: AbortSignal,
-): Promise<RedisCommandResult> {
-  return redisAdmin(
-    `/targets/${encodeURIComponent(targetId)}/command`,
-    { method: "POST", body: JSON.stringify(req), signal },
-    "Redis command failed",
-  );
-}
-
+) => admin<T.RedisKeyDetail>(redisTarget(targetId, "/keys/get"), { method: "POST", body, signal, fallback: "Failed to inspect key" });
+export const mutateRedisKey = (targetId: string, body: T.RedisMutateKeyRequest) =>
+  admin<{ ok: boolean; key: string; action: string }>(redisTarget(targetId, "/keys/mutate"), { method: "POST", body, fallback: "Failed to mutate key" });
+export const setRedisKey = (targetId: string, body: T.RedisSetKeyRequest) =>
+  admin<{ ok: boolean; key: string }>(redisTarget(targetId, "/keys"), { method: "PUT", body, fallback: "Failed to save key" });
+export const deleteRedisKeys = (targetId: string, body: T.RedisAuthOptions & { keys: string[] }) =>
+  admin<{ ok: boolean; deleted: number }>(redisTarget(targetId, "/keys/delete"), { method: "POST", body, fallback: "Failed to delete key" });
+export const execRedisCommand = (targetId: string, body: T.RedisAuthOptions & { command: string }, signal?: AbortSignal) =>
+  admin<T.RedisCommandResult>(redisTarget(targetId, "/command"), { method: "POST", body, signal, fallback: "Redis command failed" });

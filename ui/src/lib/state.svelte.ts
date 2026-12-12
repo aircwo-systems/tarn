@@ -2,146 +2,86 @@ import { AccountArchivedError, fetchOverview, fetchUserServices, pruneOldLogs, s
 import { resetLogPulse } from "#lib/log-pulse.svelte";
 import type { InfraProbe, OverviewResponse, UserService } from "#lib/types";
 
-export type InfraProbeKind =
-  | "docker"
-  | "postgresql"
-  | "redis"
-  | "mysql"
-  | "mongodb"
-  | "http";
+export { matchesTagFilter } from "#lib/filter-utils";
 
-const DEFAULT_INFRA_ENABLED_KINDS: InfraProbeKind[] = [
-  "docker",
-  "postgresql",
-  "redis",
-  "mysql",
-  "mongodb",
-  "http",
-];
-
-/** Shape of services saved in localStorage before they moved to the backend. */
+export type InfraProbeKind = "docker" | "postgresql" | "redis" | "mysql" | "mongodb" | "http";
+export type ThemeMode = "system" | "light" | "dark";
+export type CollapsedSidebarMode = "icons" | "hidden";
+export interface KnownAccount {
+  id: string;
+  label: string;
+}
 interface LegacyFrontendTarget {
   name: string;
   host: string;
   port: number;
 }
 
-let data = $state<OverviewResponse | null>(null);
-let loading = $state(true);
-let error = $state("");
-let lastRefresh = $state("");
+const INFRA_KINDS: InfraProbeKind[] = ["docker", "postgresql", "redis", "mysql", "mongodb", "http"];
+const VALID_INFRA_KINDS = new Set<string>(INFRA_KINDS);
+const DEFAULT_ACCOUNT: KnownAccount = { id: "000000000000", label: "Default" };
+const SETTINGS_COOKIE = "tarn-ui-settings";
+const INFRA_KEY = "tarn-infra-settings";
+const PROJECT_KEY = "tarn-project-settings";
+const ACCOUNTS_KEY = "tarn-accounts";
+
+const dashboard = $state({ data: null as OverviewResponse | null, loading: true, error: "", lastRefresh: "" });
+const ui = $state({
+  pollingIntervalSeconds: 5,
+  themeMode: "system" as ThemeMode,
+  collapsedSidebarMode: "icons" as CollapsedSidebarMode,
+  formatDatadogLogs: true,
+  resolvedTheme: "dark" as "light" | "dark",
+  persistenceEnabled: false,
+  schemaSourceDir: "",
+  logRetentionMinutes: 30,
+});
+const filters = $state({ tagFilter: "" });
+const infra = $state({ enabledKinds: [...INFRA_KINDS] as InfraProbeKind[], userServices: [] as UserService[], userServicesLoaded: false });
+const accounts = $state({ activeAccountId: DEFAULT_ACCOUNT.id, knownAccounts: [{ ...DEFAULT_ACCOUNT }] as KnownAccount[] });
 
 let pollHandle: ReturnType<typeof setInterval> | null = null;
 let refreshPromise: Promise<void> | null = null;
 let refreshQueued = false;
 let refreshController: AbortController | null = null;
-let accountGeneration = 0;
-
-const SETTINGS_COOKIE = "tarn-ui-settings";
-const INFRA_SETTINGS_KEY = "tarn-infra-settings";
-const PROJECT_SETTINGS_KEY = "tarn-project-settings";
-const ACCOUNTS_KEY = "tarn-accounts";
-const DEFAULT_POLLING_INTERVAL_SECONDS = 5;
-const MIN_POLLING_INTERVAL_SECONDS = 1;
-const MAX_POLLING_INTERVAL_SECONDS = 120;
-const DEFAULT_PERSISTENCE_ENABLED = false;
-const MAX_SCHEMA_SOURCE_LENGTH = 1024;
-const DEFAULT_LOG_RETENTION_MINUTES = 30;
-const MIN_LOG_RETENTION_MINUTES = 1;
-const MAX_LOG_RETENTION_MINUTES = 1440; // 24 hours
-
-export type ThemeMode = "system" | "light" | "dark";
-export type CollapsedSidebarMode = "icons" | "hidden";
-
-let pollingIntervalSeconds = $state(DEFAULT_POLLING_INTERVAL_SECONDS);
-let themeMode = $state<ThemeMode>("system");
-let collapsedSidebarMode = $state<CollapsedSidebarMode>("icons");
-let formatDatadogLogs = $state(true);
-let resolvedTheme = $state<"light" | "dark">("dark");
-let persistenceEnabled = $state(DEFAULT_PERSISTENCE_ENABLED);
-let dashboardTagFilter = $state("");
-let settingsInitialized = false;
-let schemaSourceDir = $state("");
-let logRetentionMinutes = $state(DEFAULT_LOG_RETENTION_MINUTES);
-
-let infraEnabledKinds = $state<InfraProbeKind[]>([...DEFAULT_INFRA_ENABLED_KINDS]);
-let userServices = $state<UserService[]>([]);
-let userServicesLoaded = $state(false);
 let servicesLoadController: AbortController | null = null;
+let accountGeneration = 0;
+let settingsInitialized = false;
+let lastPruneTime = 0;
 let legacyFrontendTargets: LegacyFrontendTarget[] = [];
+let systemThemeMQ: MediaQueryList | null = null;
+let systemThemeListener: ((e: MediaQueryListEvent) => void) | null = null;
 
-export interface KnownAccount {
-  id: string;
-  label: string;
-}
+export const getDashboard = () => dashboard;
+export const getUISettings = () => ui;
+export const getDashboardFilters = () => filters;
+export const getInfraSettings = () => infra;
+export const getAccountSettings = () => accounts;
 
-const DEFAULT_ACCOUNT: KnownAccount = { id: "000000000000", label: "Default" };
-let activeAccountId = $state("000000000000");
-let knownAccounts = $state<KnownAccount[]>([{ ...DEFAULT_ACCOUNT }]);
+const clampInt = (v: unknown, min: number, max: number, fallback: number): number => {
+  const n = typeof v === "number" ? v : Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
+};
 
-let systemThemeMediaQuery: MediaQueryList | null = null;
-let systemThemeListener: ((event: MediaQueryListEvent) => void) | null = null;
+const readStorage = <T>(key: string): T | null => {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+};
 
-export function getDashboard() {
-  return {
-    get data() {
-      return data;
-    },
-    get loading() {
-      return loading;
-    },
-    get error() {
-      return error;
-    },
-    get lastRefresh() {
-      return lastRefresh;
-    },
-  };
-}
-
-export function getUISettings() {
-  return {
-    get pollingIntervalSeconds() {
-      return pollingIntervalSeconds;
-    },
-    get themeMode() {
-      return themeMode;
-    },
-    get collapsedSidebarMode() {
-      return collapsedSidebarMode;
-    },
-    get formatDatadogLogs() {
-      return formatDatadogLogs;
-    },
-    get resolvedTheme() {
-      return resolvedTheme;
-    },
-    get persistenceEnabled() {
-      return persistenceEnabled;
-    },
-    get schemaSourceDir() {
-      return schemaSourceDir;
-    },
-    get logRetentionMinutes() {
-      return logRetentionMinutes;
-    },
-  };
-}
-
-export function getDashboardFilters() {
-  return {
-    get tagFilter() {
-      return dashboardTagFilter;
-    },
-  };
-}
+const writeStorage = (key: string, value: unknown) => {
+  if (typeof localStorage !== "undefined") localStorage.setItem(key, JSON.stringify(value));
+};
 
 export function refresh(): Promise<void> {
   if (refreshPromise) {
     refreshQueued = true;
     return refreshPromise;
   }
-
   refreshController = new AbortController();
   refreshPromise = refreshDashboard(accountGeneration, refreshController.signal);
   return refreshPromise;
@@ -151,29 +91,25 @@ async function refreshDashboard(generation: number, signal: AbortSignal) {
   try {
     do {
       refreshQueued = false;
-      if (!loading) error = "";
-
+      if (!dashboard.loading) dashboard.error = "";
       try {
         const overview = await fetchOverview(signal);
         if (generation !== accountGeneration) return;
-        data = overview;
-        lastRefresh = new Date().toLocaleTimeString();
-        error = "";
+        dashboard.data = overview;
+        dashboard.lastRefresh = new Date().toLocaleTimeString();
+        dashboard.error = "";
       } catch (err) {
         if (generation !== accountGeneration) return;
-        if (err instanceof AccountArchivedError && activeAccountId !== DEFAULT_ACCOUNT.id) {
-          // The selected account was archived (here or by another client):
-          // fall back to the default account rather than showing an error.
+        if (err instanceof AccountArchivedError && accounts.activeAccountId !== DEFAULT_ACCOUNT.id) {
           switchAccount(DEFAULT_ACCOUNT.id);
           return;
         }
-        error = err instanceof Error ? err.message : "Failed to load dashboard data";
+        dashboard.error = err instanceof Error ? err.message : "Failed to load dashboard data";
       } finally {
-        if (generation === accountGeneration) loading = false;
+        if (generation === accountGeneration) dashboard.loading = false;
       }
     } while (refreshQueued);
   } finally {
-    // A superseded load must not clear the newer account's in-flight refresh.
     if (generation === accountGeneration) {
       refreshPromise = null;
       refreshController = null;
@@ -184,7 +120,7 @@ async function refreshDashboard(generation: number, signal: AbortSignal) {
 export function startPolling() {
   initUISettings();
   refresh();
-  loadUserServices();
+  void loadUserServices();
   schedulePolling();
 }
 
@@ -195,387 +131,217 @@ export function stopPolling() {
   }
 }
 
+function schedulePolling() {
+  stopPolling();
+  pollHandle = setInterval(() => {
+    if (document.hidden) return;
+    refresh();
+    const now = Date.now();
+    if (now - lastPruneTime >= 60_000) {
+      lastPruneTime = now;
+      pruneOldLogs(ui.logRetentionMinutes).catch(() => {});
+    }
+  }, ui.pollingIntervalSeconds * 1000);
+}
+
 export function initUISettings() {
   if (settingsInitialized) return;
   settingsInitialized = true;
+  const s = readSettingsFromCookie();
+  ui.pollingIntervalSeconds = clampInt(s.pollingIntervalSeconds, 1, 120, 5);
+  ui.themeMode = s.themeMode === "light" || s.themeMode === "dark" || s.themeMode === "system" ? s.themeMode : "system";
+  ui.collapsedSidebarMode = s.collapsedSidebarMode === "hidden" ? "hidden" : "icons";
+  ui.formatDatadogLogs = s.formatDatadogLogs !== false;
+  ui.persistenceEnabled = s.persistenceEnabled === true;
+  ui.logRetentionMinutes = clampInt(s.logRetentionMinutes, 1, 1440, 30);
+  applyTheme(ui.themeMode);
 
-  const settings = readSettingsFromCookie();
-  pollingIntervalSeconds = normalizePollingInterval(settings.pollingIntervalSeconds);
-  themeMode = normalizeThemeMode(settings.themeMode);
-  collapsedSidebarMode = normalizeCollapsedSidebarMode(settings.collapsedSidebarMode);
-  formatDatadogLogs = settings.formatDatadogLogs !== false;
-  persistenceEnabled = normalizePersistenceEnabled(settings.persistenceEnabled);
-  logRetentionMinutes = normalizeLogRetention(settings.logRetentionMinutes);
-  applyTheme(themeMode);
-  initInfraSettings();
-  initProjectSettings();
-  initAccountSettings();
-}
+  const savedInfra = readStorage<{ enabledKinds?: unknown[]; frontendTargets?: unknown[] }>(INFRA_KEY);
+  if (Array.isArray(savedInfra?.enabledKinds)) infra.enabledKinds = savedInfra.enabledKinds.filter(isValidInfraKind);
+  if (Array.isArray(savedInfra?.frontendTargets)) legacyFrontendTargets = savedInfra.frontendTargets.filter(isValidFrontendTarget);
 
-export function getInfraSettings() {
-  return {
-    get enabledKinds() {
-      return infraEnabledKinds;
-    },
-    /** services registered on the backend; [] until the first load completes */
-    get userServices() {
-      return userServices;
-    },
-    get userServicesLoaded() {
-      return userServicesLoaded;
-    },
-  };
-}
+  const savedProject = readStorage<{ schemaSourceDir?: unknown }>(PROJECT_KEY);
+  if (savedProject) ui.schemaSourceDir = sanitizeSchemaSourceDir(savedProject.schemaSourceDir);
 
-export function getAccountSettings() {
-  return {
-    get activeAccountId() {
-      return activeAccountId;
-    },
-    get knownAccounts() {
-      return knownAccounts;
-    },
-  };
+  const savedAcc = readStorage<{ activeAccountId?: string; knownAccounts?: unknown[] }>(ACCOUNTS_KEY);
+  if (Array.isArray(savedAcc?.knownAccounts)) {
+    const valid = savedAcc.knownAccounts.filter(isValidKnownAccount);
+    if (valid.length) {
+      if (!valid.some((a) => a.id === DEFAULT_ACCOUNT.id)) valid.unshift({ ...DEFAULT_ACCOUNT });
+      accounts.knownAccounts = valid;
+    }
+  }
+  const urlAcc = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("account") : null;
+  const candidate = urlAcc && /^\d{12}$/.test(urlAcc) ? urlAcc : savedAcc?.activeAccountId;
+  if (typeof candidate === "string" && /^\d{12}$/.test(candidate)) {
+    accounts.activeAccountId = candidate;
+    setApiAccount(candidate);
+  }
 }
 
 export function switchAccount(id: string) {
-  if (id === activeAccountId) return;
-  activeAccountId = id;
+  if (id === accounts.activeAccountId) return;
+  accounts.activeAccountId = id;
   setApiAccount(id);
   accountGeneration += 1;
   refreshController?.abort();
   refreshController = null;
   refreshPromise = null;
   refreshQueued = false;
-  data = null;
-  error = "";
-  lastRefresh = "";
-  loading = true;
-  userServices = [];
-  userServicesLoaded = false;
+  dashboard.data = null;
+  dashboard.error = "";
+  dashboard.lastRefresh = "";
+  dashboard.loading = true;
+  infra.userServices = [];
+  infra.userServicesLoaded = false;
   resetLogPulse();
   void loadUserServices();
-  persistAccountSettings();
+  writeStorage(ACCOUNTS_KEY, { activeAccountId: accounts.activeAccountId, knownAccounts: accounts.knownAccounts });
   refresh();
 }
 
 export function addKnownAccount(id: string, label: string): boolean {
   const trimmed = id.trim();
-  if (!/^\d{12}$/.test(trimmed)) return false;
-  if (knownAccounts.some((a) => a.id === trimmed)) return false;
-  knownAccounts = [...knownAccounts, { id: trimmed, label: label.trim() || trimmed }];
-  persistAccountSettings();
+  if (!/^\d{12}$/.test(trimmed) || accounts.knownAccounts.some((a) => a.id === trimmed)) return false;
+  accounts.knownAccounts = [...accounts.knownAccounts, { id: trimmed, label: label.trim() || trimmed }];
+  writeStorage(ACCOUNTS_KEY, { activeAccountId: accounts.activeAccountId, knownAccounts: accounts.knownAccounts });
   return true;
 }
 
-/** Saves a browser-local label, including for an account discovered by the server. */
 export function setAccountLabel(id: string, label: string) {
-  if (!knownAccounts.some((account) => account.id === id)) {
+  if (!accounts.knownAccounts.some((a) => a.id === id)) {
     addKnownAccount(id, label);
     return;
   }
   const normalized = label.trim() || (id === DEFAULT_ACCOUNT.id ? DEFAULT_ACCOUNT.label : id);
-  knownAccounts = knownAccounts.map((account) =>
-    account.id === id ? { ...account, label: normalized } : account,
-  );
-  persistAccountSettings();
+  accounts.knownAccounts = accounts.knownAccounts.map((a) => (a.id === id ? { ...a, label: normalized } : a));
+  writeStorage(ACCOUNTS_KEY, { activeAccountId: accounts.activeAccountId, knownAccounts: accounts.knownAccounts });
 }
 
 export function removeKnownAccount(id: string) {
-  if (id === "000000000000") return;
-  knownAccounts = knownAccounts.filter((a) => a.id !== id);
-  if (activeAccountId === id) {
-    switchAccount(DEFAULT_ACCOUNT.id);
-  }
-  persistAccountSettings();
+  if (id === DEFAULT_ACCOUNT.id) return;
+  accounts.knownAccounts = accounts.knownAccounts.filter((a) => a.id !== id);
+  if (accounts.activeAccountId === id) switchAccount(DEFAULT_ACCOUNT.id);
+  writeStorage(ACCOUNTS_KEY, { activeAccountId: accounts.activeAccountId, knownAccounts: accounts.knownAccounts });
 }
 
 export function setInfraEnabledKinds(kinds: InfraProbeKind[]) {
-  infraEnabledKinds = kinds;
-  persistInfraSettings();
+  infra.enabledKinds = kinds;
+  writeStorage(INFRA_KEY, { enabledKinds: infra.enabledKinds });
 }
 
-/** Replaces the registered services on the backend. Throws with the server's validation message. */
 export async function setUserServices(services: UserService[]): Promise<void> {
-  const accountId = activeAccountId;
+  const accountId = accounts.activeAccountId;
   const generation = accountGeneration;
   const saved = await saveUserServices({ services, accountId });
   if (generation !== accountGeneration) return;
-  userServices = saved;
+  infra.userServices = saved;
   await refresh();
 }
 
-// Services the user registered are always shown; kind toggles only filter built-in probes.
-export function getVisibleInfra(backendInfra: InfraProbe[]): InfraProbe[] {
-  return backendInfra.filter(
-    (p) => p.source === "user" || (infraEnabledKinds as string[]).includes(p.kind),
-  );
-}
+export const getVisibleInfra = (backendInfra: InfraProbe[]): InfraProbe[] =>
+  backendInfra.filter((p) => p.source === "user" || (infra.enabledKinds as string[]).includes(p.kind));
 
 export function setPollingIntervalSeconds(next: number) {
-  const normalized = normalizePollingInterval(next);
-  if (normalized === pollingIntervalSeconds) return;
-
-  pollingIntervalSeconds = normalized;
+  const n = clampInt(next, 1, 120, 5);
+  if (n === ui.pollingIntervalSeconds) return;
+  ui.pollingIntervalSeconds = n;
   persistSettingsToCookie();
-  restartPollingIfActive();
+  if (pollHandle) schedulePolling();
 }
 
 export function setThemeMode(next: ThemeMode) {
-  const normalized = normalizeThemeMode(next);
-  if (normalized === themeMode) return;
-
-  themeMode = normalized;
-  applyTheme(themeMode);
+  const n: ThemeMode = next === "light" || next === "dark" || next === "system" ? next : "system";
+  if (n === ui.themeMode) return;
+  ui.themeMode = n;
+  applyTheme(n);
   persistSettingsToCookie();
 }
 
 export function setCollapsedSidebarMode(next: CollapsedSidebarMode) {
-  const normalized = normalizeCollapsedSidebarMode(next);
-  if (normalized === collapsedSidebarMode) return;
-
-  collapsedSidebarMode = normalized;
+  const n: CollapsedSidebarMode = next === "hidden" ? "hidden" : "icons";
+  if (n === ui.collapsedSidebarMode) return;
+  ui.collapsedSidebarMode = n;
   persistSettingsToCookie();
 }
 
 export function setFormatDatadogLogs(next: boolean) {
-  if (next === formatDatadogLogs) return;
-  formatDatadogLogs = next;
+  if (next === ui.formatDatadogLogs) return;
+  ui.formatDatadogLogs = next;
   persistSettingsToCookie();
 }
 
 export function setPersistenceEnabled(next: boolean) {
-  const normalized = normalizePersistenceEnabled(next);
-  if (normalized === persistenceEnabled) return;
-
-  persistenceEnabled = normalized;
+  const n = next === true;
+  if (n === ui.persistenceEnabled) return;
+  ui.persistenceEnabled = n;
   persistSettingsToCookie();
 }
 
 export function setSchemaSourceDir(next: string) {
-  const normalized = sanitizeSchemaSourceDir(next);
-  if (normalized === schemaSourceDir) return;
-
-  schemaSourceDir = normalized;
-  persistProjectSettings();
+  const n = sanitizeSchemaSourceDir(next);
+  if (n === ui.schemaSourceDir) return;
+  ui.schemaSourceDir = n;
+  writeStorage(PROJECT_KEY, { schemaSourceDir: n });
 }
 
 export function setLogRetentionMinutes(next: number) {
-  const normalized = normalizeLogRetention(next);
-  if (normalized === logRetentionMinutes) return;
-
-  logRetentionMinutes = normalized;
+  const n = clampInt(next, 1, 1440, 30);
+  if (n === ui.logRetentionMinutes) return;
+  ui.logRetentionMinutes = n;
   persistSettingsToCookie();
 }
 
-export function setDashboardTagFilter(next: string) {
-  dashboardTagFilter = next.trim();
-}
-
-export { matchesTagFilter } from "#lib/filter-utils";
-
-function schedulePolling() {
-  stopPolling();
-  pollHandle = setInterval(() => {
-    if (!document.hidden) {
-      refresh();
-      pruneLogsIfNeeded();
-    }
-  }, pollingIntervalSeconds * 1000);
-}
-
-let lastPruneTime = 0;
-const PRUNE_INTERVAL_MS = 60_000; // Only call prune endpoint once per minute
-
-function pruneLogsIfNeeded() {
-  const now = Date.now();
-  if (now - lastPruneTime < PRUNE_INTERVAL_MS) return;
-  lastPruneTime = now;
-  pruneOldLogs(logRetentionMinutes).catch(() => {
-    // Silently ignore prune failures
-  });
-}
-
-function restartPollingIfActive() {
-  if (!pollHandle) return;
-  schedulePolling();
-}
+export const setDashboardTagFilter = (next: string) => {
+  filters.tagFilter = next.trim();
+};
 
 function applyTheme(mode: ThemeMode) {
   if (typeof window === "undefined" || typeof document === "undefined") return;
-
-  const root = document.documentElement;
-  const resolved = resolveThemeMode(mode);
-
-  resolvedTheme = resolved;
-  root.classList.toggle("dark", resolved === "dark");
-  root.classList.toggle("light", resolved === "light");
-
+  const resolved: "light" | "dark" =
+    mode === "light" || mode === "dark" ? mode : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  ui.resolvedTheme = resolved;
+  document.documentElement.classList.toggle("dark", resolved === "dark");
+  document.documentElement.classList.toggle("light", resolved === "light");
   if (mode === "system") {
-    ensureSystemThemeListener();
-  } else {
-    detachSystemThemeListener();
+    systemThemeMQ ??= window.matchMedia("(prefers-color-scheme: dark)");
+    if (!systemThemeListener) {
+      systemThemeListener = () => {
+        if (ui.themeMode === "system") applyTheme("system");
+      };
+      systemThemeMQ.addEventListener("change", systemThemeListener);
+    }
+  } else if (systemThemeMQ && systemThemeListener) {
+    systemThemeMQ.removeEventListener("change", systemThemeListener);
+    systemThemeListener = null;
   }
 }
 
-function resolveThemeMode(mode: ThemeMode): "light" | "dark" {
-  if (mode === "light" || mode === "dark") return mode;
-  if (typeof window === "undefined") return "dark";
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
-function ensureSystemThemeListener() {
-  if (typeof window === "undefined") return;
-  if (!systemThemeMediaQuery) {
-    systemThemeMediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-  }
-  if (systemThemeListener) return;
-
-  systemThemeListener = () => {
-    if (themeMode !== "system") return;
-    applyTheme("system");
-  };
-  systemThemeMediaQuery.addEventListener("change", systemThemeListener);
-}
-
-function detachSystemThemeListener() {
-  if (!systemThemeMediaQuery || !systemThemeListener) return;
-  systemThemeMediaQuery.removeEventListener("change", systemThemeListener);
-  systemThemeListener = null;
-}
+type CookieSettings = Partial<Pick<typeof ui, "pollingIntervalSeconds" | "themeMode" | "collapsedSidebarMode" | "formatDatadogLogs" | "persistenceEnabled" | "logRetentionMinutes">>;
 
 function persistSettingsToCookie() {
   if (typeof document === "undefined") return;
-
-  const payload = encodeURIComponent(
-    JSON.stringify({
-      pollingIntervalSeconds,
-      themeMode,
-      collapsedSidebarMode,
-      formatDatadogLogs,
-      persistenceEnabled,
-      logRetentionMinutes,
-    }),
-  );
+  const { pollingIntervalSeconds, themeMode, collapsedSidebarMode, formatDatadogLogs, persistenceEnabled, logRetentionMinutes } = ui;
+  const payload = encodeURIComponent(JSON.stringify({ pollingIntervalSeconds, themeMode, collapsedSidebarMode, formatDatadogLogs, persistenceEnabled, logRetentionMinutes }));
   document.cookie = `${SETTINGS_COOKIE}=${payload}; Path=/; Max-Age=31536000; SameSite=Lax`;
 }
 
-function readSettingsFromCookie(): {
-  pollingIntervalSeconds?: number;
-  themeMode?: ThemeMode;
-  collapsedSidebarMode?: CollapsedSidebarMode;
-  formatDatadogLogs?: boolean;
-  persistenceEnabled?: boolean;
-  logRetentionMinutes?: number;
-} {
+function readSettingsFromCookie(): CookieSettings {
   if (typeof document === "undefined") return {};
-
-  const raw = document.cookie.split("; ").find((entry) => entry.startsWith(`${SETTINGS_COOKIE}=`));
-
+  const raw = document.cookie.split("; ").find((e) => e.startsWith(`${SETTINGS_COOKIE}=`));
   if (!raw) return {};
-
-  const encoded = raw.slice(SETTINGS_COOKIE.length + 1);
   try {
-    const parsed = JSON.parse(decodeURIComponent(encoded)) as {
-      pollingIntervalSeconds?: number;
-      themeMode?: ThemeMode;
-      collapsedSidebarMode?: CollapsedSidebarMode;
-      formatDatadogLogs?: boolean;
-      persistenceEnabled?: boolean;
-      logRetentionMinutes?: number;
-    };
-    return parsed ?? {};
+    return (JSON.parse(decodeURIComponent(raw.slice(SETTINGS_COOKIE.length + 1))) as CookieSettings) ?? {};
   } catch {
     return {};
   }
 }
 
-function normalizePollingInterval(value: unknown): number {
-  const numeric = typeof value === "number" ? value : Number(value);
-  if (!Number.isFinite(numeric)) return DEFAULT_POLLING_INTERVAL_SECONDS;
-  const rounded = Math.round(numeric);
-  return Math.min(MAX_POLLING_INTERVAL_SECONDS, Math.max(MIN_POLLING_INTERVAL_SECONDS, rounded));
-}
-
-function normalizeThemeMode(value: unknown): ThemeMode {
-  if (value === "light" || value === "dark" || value === "system") {
-    return value;
-  }
-  return "system";
-}
-
-function normalizeCollapsedSidebarMode(value: unknown): CollapsedSidebarMode {
-  return value === "hidden" ? "hidden" : "icons";
-}
-
-function normalizePersistenceEnabled(value: unknown): boolean {
-  return value === true;
-}
-
-function normalizeLogRetention(value: unknown): number {
-  const numeric = typeof value === "number" ? value : Number(value);
-  if (!Number.isFinite(numeric)) return DEFAULT_LOG_RETENTION_MINUTES;
-  const rounded = Math.round(numeric);
-  return Math.min(MAX_LOG_RETENTION_MINUTES, Math.max(MIN_LOG_RETENTION_MINUTES, rounded));
-}
-
 export function sanitizeSchemaSourceDir(value: unknown): string {
   if (typeof value !== "string") return "";
-
-  let normalized = value.replace(/[\u0000-\u001F\u007F]/g, "").trim();
-  if (
-    normalized.length >= 2 &&
-    ((normalized.startsWith('"') && normalized.endsWith('"')) ||
-      (normalized.startsWith("'") && normalized.endsWith("'")))
-  ) {
-    normalized = normalized.slice(1, -1).trim();
-  }
-  if (normalized.length > MAX_SCHEMA_SOURCE_LENGTH) {
-    normalized = normalized.slice(0, MAX_SCHEMA_SOURCE_LENGTH);
-  }
-  return normalized;
-}
-
-function initInfraSettings() {
-  if (typeof localStorage === "undefined") return;
-  try {
-    const raw = localStorage.getItem(INFRA_SETTINGS_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as { enabledKinds?: unknown[]; frontendTargets?: unknown[] };
-    if (Array.isArray(parsed.enabledKinds)) {
-      infraEnabledKinds = parsed.enabledKinds.filter(isValidInfraKind);
-    }
-    if (Array.isArray(parsed.frontendTargets)) {
-      legacyFrontendTargets = parsed.frontendTargets.filter(isValidFrontendTarget);
-    }
-  } catch {
-    // ignore corrupt data
-  }
-}
-
-function persistInfraSettings() {
-  if (typeof localStorage === "undefined") return;
-  localStorage.setItem(
-    INFRA_SETTINGS_KEY,
-    JSON.stringify({ enabledKinds: infraEnabledKinds }),
-  );
-}
-
-function initProjectSettings() {
-  if (typeof localStorage === "undefined") return;
-  try {
-    const raw = localStorage.getItem(PROJECT_SETTINGS_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as { schemaSourceDir?: unknown };
-    schemaSourceDir = sanitizeSchemaSourceDir(parsed.schemaSourceDir);
-  } catch {
-    // ignore corrupt data
-  }
-}
-
-function persistProjectSettings() {
-  if (typeof localStorage === "undefined") return;
-  localStorage.setItem(PROJECT_SETTINGS_KEY, JSON.stringify({ schemaSourceDir }));
+  let s = value.replace(/[\u0000-\u001F\u007F]/g, "").trim();
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) s = s.slice(1, -1).trim();
+  return s.slice(0, 1024);
 }
 
 async function loadUserServices() {
@@ -583,106 +349,40 @@ async function loadUserServices() {
   servicesLoadController?.abort();
   const controller = new AbortController();
   servicesLoadController = controller;
-  const accountId = activeAccountId;
+  const accountId = accounts.activeAccountId;
   const generation = accountGeneration;
   try {
-    // Browser-era registrations also belong to the default account.
     if (legacyFrontendTargets.length > 0) {
       const existing = await fetchUserServices({ signal: controller.signal, accountId: DEFAULT_ACCOUNT.id });
-      const known = new Set(existing.map((svc) => svc.url));
+      const known = new Set(existing.map((s) => s.url));
       const migrated: UserService[] = legacyFrontendTargets
-        .map((target): UserService => ({ name: target.name, url: `http://${target.host}:${target.port}`, scope: "account", accountId: DEFAULT_ACCOUNT.id }))
-        .filter((service) => !known.has(service.url));
+        .map((t): UserService => ({ name: t.name, url: `http://${t.host}:${t.port}`, scope: "account", accountId: DEFAULT_ACCOUNT.id }))
+        .filter((s) => !known.has(s.url));
       if (controller.signal.aborted) return;
       if (migrated.length > 0) await saveUserServices({ services: [...existing, ...migrated], accountId: DEFAULT_ACCOUNT.id });
       legacyFrontendTargets = [];
-      persistInfraSettings();
+      writeStorage(INFRA_KEY, { enabledKinds: infra.enabledKinds });
     }
     const loaded = await fetchUserServices({ signal: controller.signal, accountId });
-    if (generation === accountGeneration && !controller.signal.aborted) userServices = loaded;
+    if (generation === accountGeneration && !controller.signal.aborted) infra.userServices = loaded;
   } catch {
     // Older servers have no services endpoint; keep the list empty.
   } finally {
     if (generation === accountGeneration && servicesLoadController === controller) {
-      userServicesLoaded = true;
+      infra.userServicesLoaded = true;
       servicesLoadController = null;
     }
   }
 }
 
-function initAccountSettings() {
-  if (typeof localStorage === "undefined") return;
-  try {
-    const raw = localStorage.getItem(ACCOUNTS_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as { activeAccountId?: string; knownAccounts?: unknown[] };
-    if (Array.isArray(parsed.knownAccounts)) {
-      const valid = parsed.knownAccounts.filter(isValidKnownAccount);
-      if (valid.length > 0) {
-        if (!valid.some((a) => a.id === "000000000000")) {
-          valid.unshift({ ...DEFAULT_ACCOUNT });
-        }
-        knownAccounts = valid;
-      }
-    }
-    if (
-      typeof parsed.activeAccountId === "string" &&
-      /^\d{12}$/.test(parsed.activeAccountId)
-    ) {
-      // Server-discovered accounts can be selected without being saved locally.
-      activeAccountId = parsed.activeAccountId;
-      setApiAccount(activeAccountId);
-    }
-  } catch {
-    // ignore corrupt data
-  }
-  if (typeof window !== "undefined") {
-    const urlAccount = new URLSearchParams(window.location.search).get("account");
-    if (urlAccount && /^\d{12}$/.test(urlAccount)) {
-      activeAccountId = urlAccount;
-      setApiAccount(activeAccountId);
-    }
-  }
-}
+const isValidKnownAccount = (v: unknown): v is KnownAccount =>
+  typeof v === "object" && v !== null && typeof (v as KnownAccount).id === "string" && typeof (v as KnownAccount).label === "string";
 
-function persistAccountSettings() {
-  if (typeof localStorage === "undefined") return;
-  localStorage.setItem(
-    ACCOUNTS_KEY,
-    JSON.stringify({ activeAccountId, knownAccounts }),
-  );
-}
+const isValidInfraKind = (v: unknown): v is InfraProbeKind => typeof v === "string" && VALID_INFRA_KINDS.has(v);
 
-function isValidKnownAccount(v: unknown): v is KnownAccount {
-  return (
-    typeof v === "object" &&
-    v !== null &&
-    "id" in v &&
-    typeof (v as KnownAccount).id === "string" &&
-    "label" in v &&
-    typeof (v as KnownAccount).label === "string"
-  );
-}
-
-const VALID_INFRA_KINDS = new Set<InfraProbeKind>([
-	"docker",
-	"postgresql",
-	"redis",
-	"mysql",
-	"mongodb",
-	"http",
-]);
-
-function isValidInfraKind(v: unknown): v is InfraProbeKind {
-  return typeof v === "string" && VALID_INFRA_KINDS.has(v as InfraProbeKind);
-}
-
-function isValidFrontendTarget(v: unknown): v is LegacyFrontendTarget {
-  return (
-    typeof v === "object" &&
-    v !== null &&
-    typeof (v as LegacyFrontendTarget).name === "string" &&
-    typeof (v as LegacyFrontendTarget).host === "string" &&
-    typeof (v as LegacyFrontendTarget).port === "number"
-  );
-}
+const isValidFrontendTarget = (v: unknown): v is LegacyFrontendTarget =>
+  typeof v === "object" &&
+  v !== null &&
+  typeof (v as LegacyFrontendTarget).name === "string" &&
+  typeof (v as LegacyFrontendTarget).host === "string" &&
+  typeof (v as LegacyFrontendTarget).port === "number";
