@@ -13,41 +13,30 @@
   let owner = $state<AWSOwnerState>({ kind: "locked" });
   let connections = $state<AWSConnection[]>([]);
   let editor = $state<Editor>({ kind: "closed" });
-  let loading = $state(true);
-  let busy = $state("");
-  let error = $state("");
-  let notice = $state("");
-  let name = $state("");
-  let region = $state("us-east-1");
-  let credentialSource = $state<"profile" | "manual">("profile");
-  let credentialKind = $state<ManualAWSCredentials["kind"]>("temporary");
-  let profiles = $state<string[]>([]);
-  let profile = $state("default");
-  let pastedNotice = $state("");
-  let accessKeyId = $state("");
-  let secretAccessKey = $state("");
-  let sessionToken = $state("");
-  let proposedIdentity = $state<AWSIdentity | null>(null);
-  let identityAcknowledged = $state(false);
-  let deleting = $state<AWSConnection | null>(null);
-  let errorElement = $state<HTMLParagraphElement>();
-  let nameInput = $state<HTMLInputElement>();
+  let loading = $state(true), busy = $state(""), error = $state(""), notice = $state("");
+  let name = $state(""), region = $state("us-east-1"), credentialSource = $state<"profile" | "manual">("profile");
+  let credentialKind = $state<ManualAWSCredentials["kind"]>("temporary"), profiles = $state<string[]>([]), profile = $state("default");
+  let pastedNotice = $state(""), accessKeyId = $state(""), secretAccessKey = $state(""), sessionToken = $state("");
+  let proposedIdentity = $state<AWSIdentity | null>(null), identityAcknowledged = $state(false);
+  let deleting = $state<AWSConnection | null>(null), errorElement = $state<HTMLParagraphElement>(), nameInput = $state<HTMLInputElement>();
   let active = true;
 
   const needsCredentials = $derived(editor.kind === "create" || editor.kind === "replace");
   const manualAvailable = $derived(owner.kind === "unlocked" && owner.manualCredentialsAvailable);
+  const STATUS_LABELS: Record<AWSConnection["status"], string> = {
+    verified: "Identity verified", rejected: "Credentials rejected", expired: "Session expired",
+    unavailable: "Could not verify", untested: "Not tested this session", "needs-login": "Sign in again",
+  };
 
-  function clearSecrets() { accessKeyId = ""; secretAccessKey = ""; sessionToken = ""; pastedNotice = ""; proposedIdentity = null; identityAcknowledged = false; }
-  function closeEditor() { clearSecrets(); editor = { kind: "closed" }; }
-  function resetAcknowledgement() { proposedIdentity = null; identityAcknowledged = false; }
+  const clearSecrets = () => { accessKeyId = ""; secretAccessKey = ""; sessionToken = ""; pastedNotice = ""; proposedIdentity = null; identityAcknowledged = false; };
+  const closeEditor = () => { clearSecrets(); editor = { kind: "closed" }; };
+  const resetAcknowledgement = () => { proposedIdentity = null; identityAcknowledged = false; };
+  const formatDate = (value: string) => new Date(value).toLocaleString();
 
   async function showError(cause: unknown) {
     error = cause instanceof Error ? cause.message : "Could not manage AWS connections.";
-    if (cause instanceof AWSConnectionError && cause.status === 401) {
-      owner = { kind: "locked" }; connections = []; closeEditor(); deleting = null;
-    }
-    await tick();
-    errorElement?.focus();
+    if (cause instanceof AWSConnectionError && cause.status === 401) { owner = { kind: "locked" }; connections = []; closeEditor(); deleting = null; }
+    await tick(); errorElement?.focus();
   }
 
   async function load() {
@@ -67,14 +56,13 @@
   onDestroy(() => { active = false; clearSecrets(); connections = []; });
 
   async function openEditor(next: Editor) {
-    closeEditor(); deleting = null; error = ""; notice = "";
-    editor = next;
-    name = next.kind === "edit" || next.kind === "replace" ? next.connection.name : "";
-    region = next.kind === "edit" || next.kind === "replace" ? next.connection.region : "us-east-1";
-    const connection = next.kind === "replace" ? next.connection : null;
-    credentialSource = connection && connection.kind !== "profile" ? "manual" : "profile";
-    credentialKind = connection && connection.kind !== "profile" ? connection.kind : "temporary";
-    profile = connection?.kind === "profile" ? connection.profile : profiles.includes("default") ? "default" : profiles[0] ?? "default";
+    closeEditor(); deleting = null; error = ""; notice = ""; editor = next;
+    const conn = next.kind === "edit" || next.kind === "replace" ? next.connection : null;
+    name = conn?.name ?? ""; region = conn?.region ?? "us-east-1";
+    const rep = next.kind === "replace" ? next.connection : null;
+    credentialSource = rep && rep.kind !== "profile" ? "manual" : "profile";
+    credentialKind = rep && rep.kind !== "profile" ? rep.kind : "temporary";
+    profile = rep?.kind === "profile" ? rep.profile : profiles.includes("default") ? "default" : profiles[0] ?? "default";
     await tick(); nameInput?.focus();
   }
 
@@ -89,9 +77,8 @@
         : { kind: "long-lived", accessKeyId: accessKeyId.trim(), secretAccessKey: secretAccessKey.trim() };
     }
     if (proposedIdentity && identityAcknowledged) input.acceptedIdentity = proposedIdentity;
-    const id = editor.kind === "create" ? null : editor.connection.id;
     try {
-      const saved = await saveAWSConnection(id, input);
+      const saved = await saveAWSConnection(editor.kind === "create" ? null : editor.connection.id, input);
       if (!active) return;
       connections = [...connections.filter((c) => c.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name));
       notice = needsCredentials ? "Identity verified and connection saved. AWS service permissions have not been checked." : "Connection details saved.";
@@ -112,8 +99,7 @@
       const parsed = parseAWSCredentialPaste(text);
       clearSecrets(); credentialSource = "manual"; credentialKind = parsed.kind;
       accessKeyId = parsed.accessKeyId; secretAccessKey = parsed.secretAccessKey;
-      sessionToken = parsed.kind === "temporary" ? parsed.sessionToken : "";
-      error = "";
+      sessionToken = parsed.kind === "temporary" ? parsed.sessionToken : ""; error = "";
       pastedNotice = parsed.kind === "temporary" ? "Access key, secret key and session token filled. Ready to validate and save." : "Access key and secret key filled. Ready to validate and save.";
     } catch (cause) { void showError(cause); }
   }
@@ -133,13 +119,11 @@
 
   async function removeConnection() {
     if (!deleting || busy) return;
-    const connection = deleting;
-    busy = connection.id; error = "";
+    const connection = deleting; busy = connection.id; error = "";
     try {
       await deleteAWSConnection(connection.id);
       if (!active) return;
-      connections = connections.filter((c) => c.id !== connection.id);
-      deleting = null;
+      connections = connections.filter((c) => c.id !== connection.id); deleting = null;
       notice = "Connection deleted locally. Its AWS keys remain active until revoked in AWS.";
     } catch (cause) { if (active) await showError(cause); }
     finally { if (active) busy = ""; }
@@ -148,24 +132,10 @@
   async function lock() {
     if (busy) return;
     busy = "lock"; error = "";
-    try {
-      await lockAWSConnections();
-      closeEditor(); deleting = null; connections = []; owner = { kind: "locked" }; notice = "AWS connections locked.";
-    } catch (cause) { await showError(cause); }
+    try { await lockAWSConnections(); closeEditor(); deleting = null; connections = []; owner = { kind: "locked" }; notice = "AWS connections locked."; }
+    catch (cause) { await showError(cause); }
     finally { busy = ""; }
   }
-
-  function statusLabel(connection: AWSConnection): string {
-    switch (connection.status) {
-      case "verified": return "Identity verified";
-      case "rejected": return "Credentials rejected";
-      case "expired": return "Session expired";
-      case "unavailable": return "Could not verify";
-      case "untested": return "Not tested this session";
-      case "needs-login": return "Sign in again";
-    }
-  }
-  function formatDate(value: string): string { return new Date(value).toLocaleString(); }
 </script>
 
 <svelte:window onhashchange={() => { closeEditor(); void load(); }} />
@@ -182,15 +152,9 @@
   {#if loading}
     <p class="hint" role="status">Checking local owner session…</p>
   {:else if owner.kind === "unavailable"}
-    <div class="access-state">
-      <LockKeyIcon size={18} aria-hidden="true" />
-      <div><h3>Local access required</h3><p>{owner.reason}</p><code>tarn start --host 127.0.0.1 --ui</code></div>
-    </div>
+    <div class="access-state"><LockKeyIcon size={18} aria-hidden="true" /><div><h3>Local access required</h3><p>{owner.reason}</p><code>tarn start --host 127.0.0.1 --ui</code></div></div>
   {:else if owner.kind === "locked"}
-    <div class="access-state">
-      <LockKeyIcon size={18} aria-hidden="true" />
-      <div><h3>Unlock from your terminal</h3><p>Run this beside your local Tarn server, then open the single-use link it prints.</p><code>tarn vault unlock</code><p class="hint">Use the same <code>--data-dir</code> if you started Tarn with a custom directory. The owner session lasts eight hours.</p></div>
-    </div>
+    <div class="access-state"><LockKeyIcon size={18} aria-hidden="true" /><div><h3>Unlock from your terminal</h3><p>Run this beside your local Tarn server, then open the single-use link it prints.</p><code>tarn vault unlock</code><p class="hint">Use the same <code>--data-dir</code> if you started Tarn with a custom directory. The owner session lasts eight hours.</p></div></div>
     <RcButton onclick={load}>Check session</RcButton>
   {:else}
     <div class="toolbar">
@@ -205,7 +169,7 @@
     <ul class="connections" aria-label="Saved AWS connections">
       {#each connections as connection (connection.id)}
         <li class="connection">
-          <div class="connection-heading"><h3>{connection.name}</h3><span class="test-status" data-status={connection.status}>{statusLabel(connection)}</span></div>
+          <div class="connection-heading"><h3>{connection.name}</h3><span class="test-status" data-status={connection.status}>{STATUS_LABELS[connection.status]}</span></div>
           <dl>
             <div><dt>Account</dt><dd class="mono">{connection.identity.accountId}</dd></div>
             <div><dt>Region</dt><dd class="mono">{connection.region}</dd></div>
@@ -224,7 +188,7 @@
           {#if deleting?.id === connection.id}
             <div class="confirmation" role="group" aria-label="Confirm connection deletion">
               <p>Delete {connection.name} from this machine? Its AWS keys will remain active. No AWS resources will be deleted.</p>
-              <div class="actions"><RcButton variant="danger" disabled={!!busy} onclick={removeConnection}>Delete local connection</RcButton><RcButton disabled={!!busy} onclick={() => deleting = null}>Cancel</RcButton></div>
+              <div class="actions"><RcButton variant="danger" disabled={!!busy} onclick={removeConnection}>Delete local connection</RcButton><RcButton disabled={!!busy} onclick={() => (deleting = null)}>Cancel</RcButton></div>
             </div>
           {/if}
         </li>
@@ -246,7 +210,7 @@
                 <p class="hint wide">Uses the profile on the Tarn server. Tarn stores its name and region, and lets the AWS SDK renew credentials while your provider session permits it. When sign-in is required, log in through the AWS CLI and test again.</p>
               {/if}
               {#if manualAvailable}
-                <label class="wide">Paste AWS credentials<textarea rows="2" autocomplete="off" spellcheck="false" onpaste={(event) => pasteCredentials(event, true)} oninput={(event) => { event.currentTarget.value = ""; }} placeholder="Paste the full credential block copied from AWS. Each key will fill its own field."></textarea></label>
+                <label class="wide">Paste AWS credentials<textarea rows="2" autocomplete="off" spellcheck="false" onpaste={(e) => pasteCredentials(e, true)} oninput={(e) => { e.currentTarget.value = ""; }} placeholder="Paste the full credential block copied from AWS. Each key will fill its own field."></textarea></label>
                 {#if pastedNotice}<p class="hint wide" role="status">{pastedNotice}</p>{/if}
               {:else}<p class="hint wide">Manual credentials require Vault encryption. Profile references can be saved without a Vault key.</p>{/if}
               {#if credentialSource === "manual"}
@@ -318,9 +282,5 @@
   .notice { color: var(--accent-green); }
   .feedback:focus { outline: none; }
   .footnote { border-top: 1px solid var(--border-subtle); padding-top: 12px; }
-  @media (max-width: 640px) {
-    .form-grid { grid-template-columns: 1fr; }
-    .actions :global(button) { min-height: 44px; }
-    dl { gap: 10px; } dl > div { width: 100%; }
-  }
+  @media (max-width: 640px) { .form-grid { grid-template-columns: 1fr; } .actions :global(button) { min-height: 44px; } dl { gap: 10px; } dl > div { width: 100%; } }
 </style>

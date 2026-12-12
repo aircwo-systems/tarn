@@ -1,70 +1,39 @@
 <script lang="ts">
   import { Layer, type Render } from "svelte-canvas";
-  import type {
-    EventBridgeRuleSummary,
-    FunctionSummary,
-    InfraProbe,
-    RequestTrace,
-  } from "#lib/types";
+  import type { EventBridgeRuleSummary, FunctionSummary, InfraProbe, RequestTrace } from "#lib/types";
   import { formatBytes } from "#lib/utils";
   import {
-    CONNECTION_CANVAS,
-    DETAIL_ROW,
-    nodeBounds,
-    nodeHeaderY,
-    nodeOpen,
-    portPos,
-    TOGGLE_INSET,
-    selectedTraceNodes,
-    traceStatusTone,
-    type HoverFocusState,
-    type TopologyGraphModel,
-    type ViewportTransform,
+    CONNECTION_CANVAS, DETAIL_ROW, nodeBounds, nodeHeaderY, nodeOpen, portPos,
+    TOGGLE_INSET, selectedTraceNodes, traceStatusTone,
+    type HoverFocusState, type TopologyGraphModel, type ViewportTransform,
   } from "../topology-connection-model";
-  import {
-    infraKindColor,
-    kindColor,
-    normalizeTopologyExternalKind,
-    type TopologyCanvasPalette,
-  } from "../topology-canvas-theme";
+  import { infraKindColor, kindColor, normalizeTopologyExternalKind, type TopologyCanvasPalette } from "../topology-canvas-theme";
   import type { ConnectionNode } from "../types";
 
-  const MONO_FONT = '"JetBrains Mono Variable", "SF Mono", ui-monospace, monospace';
-  const SANS_FONT = '"Inter Variable", Inter, ui-sans-serif, system-ui, sans-serif';
-
-  // A short tag for each kind, so a node's kind reads as text and not
-  // only as its colour.
+  const MONO = '"JetBrains Mono Variable", "SF Mono", ui-monospace, monospace';
+  const SANS = '"Inter Variable", Inter, ui-sans-serif, system-ui, sans-serif';
   const KIND_TAG: Record<string, string> = {
-    gateway: "API",
-    eventbridge: "EB",
-    topic: "SNS",
-    queue: "SQS",
-    function: "λ",
-    dynamodb: "DDB",
-    bucket: "S3",
-    secret: "KEY",
-    extension: "EXT",
+    gateway: "API", eventbridge: "EB", topic: "SNS", queue: "SQS",
+    function: "λ", dynamodb: "DDB", bucket: "S3", secret: "KEY", extension: "EXT",
   };
   const INFRA_TAG: Record<string, string> = {
-    postgresql: "PG",
-    mysql: "SQL",
-    redis: "RDS",
-    mongodb: "MDB",
-    docker: "DKR",
-    http: "HTTP",
-    https: "HTTP",
+    postgresql: "PG", mysql: "SQL", redis: "RDS", mongodb: "MDB", docker: "DKR", http: "HTTP", https: "HTTP",
+  };
+  const INFRA_LABEL: Record<string, string> = {
+    postgres: "PostgreSQL", postgresql: "PostgreSQL", mysql: "MySQL",
+    redis: "Redis", mongodb: "MongoDB", mongo: "MongoDB", http: "HTTP", https: "HTTP", docker: "Docker",
+  };
+
+  type Bounds = ReturnType<typeof nodeBounds>;
+  type NodeStyle = {
+    palette: TopologyCanvasPalette;
+    stroke: string; fill: string; titleColor: string; subColor: string;
+    hovered: boolean; focused: boolean; time: number;
   };
 
   let {
-    model,
-    selectedTrace = null,
-    hoverFocus,
-    palette,
-    viewportTransform,
-    hoveredNodeId = null,
-    selectedNodeKeys = new Set(),
-    activeDragKeys = [],
-    placementConfirmation = null,
+    model, selectedTrace = null, hoverFocus, palette, viewportTransform,
+    hoveredNodeId = null, selectedNodeKeys = new Set(), activeDragKeys = [], placementConfirmation = null,
   }: {
     model: TopologyGraphModel;
     selectedTrace?: RequestTrace | null;
@@ -74,1629 +43,621 @@
     hoveredNodeId?: string | null;
     selectedNodeKeys?: Set<string>;
     activeDragKeys?: string[];
-    placementConfirmation?: {
-      nodeKeys: string[];
-      startedAt: number;
-      flashes: number;
-      durationMs: number;
-    } | null;
+    placementConfirmation?: { nodeKeys: string[]; startedAt: number; flashes: number; durationMs: number } | null;
   } = $props();
 
-  // Links from the secrets cache are drawn as one bracket, so they give a
-  // secret no connector of its own; only a direct link does.
   const inputNodeIds = $derived(
     new Set(
       model.allEdges
-        .filter((edge) => !(edge.from.kind === "extension" && edge.to.kind === "secret"))
-        .map((edge) => `${edge.to.kind}:${edge.to.id}`),
+        .filter((e) => !(e.from.kind === "extension" && e.to.kind === "secret"))
+        .map((e) => `${e.to.kind}:${e.to.id}`),
     ),
   );
-  const outputNodeIds = $derived(
-    new Set(model.allEdges.map((edge) => `${edge.from.kind}:${edge.from.id}`)),
-  );
+  const outputNodeIds = $derived(new Set(model.allEdges.map((e) => `${e.from.kind}:${e.from.id}`)));
   const activeDragKeySet = $derived(new Set(activeDragKeys));
-  const placementConfirmationKeySet = $derived(
-    new Set(placementConfirmation?.nodeKeys ?? []),
-  );
+  const placementConfirmationKeySet = $derived(new Set(placementConfirmation?.nodeKeys ?? []));
 
-  const render: Render = ({ context, width, height, time }) => {
+  const isFocused = (id: string) => !hoverFocus.active || hoverFocus.nodeIds.has(id);
+  const screenPx = (units: number, screen: number) => Math.max(units, screen / Math.max(0.05, viewportTransform.scale));
+
+  function focusOpacity(base: number, focused: boolean, p: TopologyCanvasPalette = palette): number {
+    const boosted = p.isDark ? base : Math.min(1, base * 1.3 + 0.06);
+    return !hoverFocus.active || focused ? boosted : boosted * (p.isDark ? 0.22 : 0.12);
+  }
+
+  function fillBox(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number, color: string, alpha: number) {
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawText(
+    ctx: CanvasRenderingContext2D, text: string, x: number, y: number,
+    color: string, alpha: number, font: string, align: CanvasTextAlign = "left",
+  ) {
+    ctx.textBaseline = "middle";
+    ctx.textAlign = align;
+    ctx.fillStyle = color;
+    ctx.globalAlpha = alpha;
+    ctx.font = font;
+    ctx.fillText(text, x, y);
+  }
+
+  function clipCard(ctx: CanvasRenderingContext2D, b: Bounds, r = 7) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(b.left + 1, b.top + 1, b.right - b.left - 2, b.bottom - b.top - 2, r);
+    ctx.clip();
+  }
+
+  function drawKeyValueRows(
+    ctx: CanvasRenderingContext2D, rows: Array<[string, string]>, b: Bounds,
+    padX: number, rowTop: number, rowGap: number, fontSize: number, style: NodeStyle, labelAlpha = 0.82,
+  ) {
+    const font = `${fontSize}px ${MONO}`;
+    rows.forEach(([label, value], i) => {
+      const y = rowTop + i * rowGap;
+      drawText(ctx, label, b.left + padX + 10, y, style.subColor, focusOpacity(labelAlpha, style.focused), font, "left");
+      drawText(ctx, value, b.right - padX - 10, y, style.titleColor, focusOpacity(0.94, style.focused), font, "right");
+    });
+  }
+
+  const fittedText = new Map<string, Map<number, Map<string, string>>>();
+  const widths = new Map<string, Map<string, number>>();
+  let cached = 0;
+
+  function fitCanvasText(ctx: CanvasRenderingContext2D, text: string, width: number): string {
+    const w = Math.round(width);
+    let byWidth = fittedText.get(ctx.font);
+    if (!byWidth) fittedText.set(ctx.font, (byWidth = new Map()));
+    let byText = byWidth.get(w);
+    if (!byText) byWidth.set(w, (byText = new Map()));
+    let fitted = byText.get(text);
+    if (fitted === undefined) {
+      if (++cached > 8000) { fittedText.clear(); widths.clear(); cached = 0; }
+      if (ctx.measureText(text).width <= width) fitted = text;
+      else {
+        let lo = 0;
+        let hi = text.length;
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          if (ctx.measureText(`${text.slice(0, mid)}…`).width <= width) lo = mid;
+          else hi = mid - 1;
+        }
+        fitted = `${text.slice(0, Math.max(1, lo))}…`;
+      }
+      byText.set(text, fitted);
+    }
+    return fitted;
+  }
+
+  function textWidth(ctx: CanvasRenderingContext2D, text: string): number {
+    let byText = widths.get(ctx.font);
+    if (!byText) widths.set(ctx.font, (byText = new Map()));
+    let w = byText.get(text);
+    if (w === undefined) { cached += 1; w = ctx.measureText(text).width; byText.set(text, w); }
+    return w;
+  }
+
+  const trimText = (text: string, width: number, approxChars: number) => {
+    const max = Math.max(6, Math.min(approxChars, Math.floor(width / 6.5)));
+    return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+  };
+
+  function splitTextLines(text: string, width: number, maxLines: number, approxChars: number): string[] {
+    const max = Math.max(10, Math.min(approxChars, Math.floor(width / 6.5)));
+    const words = text.split(/\s+/).filter(Boolean);
+    const lines: string[] = [];
+    let cur = "";
+    for (const word of words) {
+      const next = cur ? `${cur} ${word}` : word;
+      if (next.length <= max) { cur = next; continue; }
+      lines.push(cur || trimText(word, width, max));
+      cur = word;
+      if (lines.length === maxLines - 1) break;
+    }
+    if (lines.length < maxLines && cur) lines.push(cur);
+    if (lines.length > maxLines) return lines.slice(0, maxLines);
+    if (words.length > 0 && lines.length === maxLines) lines[maxLines - 1] = trimText(lines[maxLines - 1], width, max);
+    return lines;
+  }
+
+  const bucketObjectLabel = (key: string) => key.split("/").filter(Boolean).at(-1) ?? key;
+
+  function compactTimestamp(value?: string, empty = "recently"): string {
+    const n = value?.trim();
+    if (!n) return empty;
+    const [d, t = ""] = n.replace("Z", "").split("T");
+    return t.slice(0, 5) ? `${d} ${t.slice(0, 5)}` : d;
+  }
+
+  function bucketArtifactColor(ct: string, p: TopologyCanvasPalette): string {
+    if (ct.startsWith("image/")) return p.chart4;
+    if (ct.includes("json")) return p.chart5;
+    if (ct.startsWith("text/")) return p.primary;
+    if (ct.includes("pdf") || ct.includes("zip")) return p.warning;
+    return p.chart2;
+  }
+
+  const render: Render = ({ context: ctx, width, height, time }) => {
     if (!model.hasData) return;
-
-    context.save();
-    context.translate(viewportTransform.offsetX, viewportTransform.offsetY);
-    context.scale(viewportTransform.scale, viewportTransform.scale);
-
-    // Only cards in view (with a margin for ports and focus scaling).
     const { scale, offsetX, offsetY } = viewportTransform;
-    const viewLeft = -offsetX / scale - 40;
-    const viewTop = -offsetY / scale - 40;
-    const viewRight = (width - offsetX) / scale + 40;
-    const viewBottom = (height - offsetY) / scale + 40;
+    const viewL = -offsetX / scale - 40;
+    const viewT = -offsetY / scale - 40;
+    const viewR = (width - offsetX) / scale + 40;
+    const viewB = (height - offsetY) / scale + 40;
+
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
 
     for (const node of model.allNodes) {
       const b = nodeBounds(node);
-      if (b.right < viewLeft || b.left > viewRight || b.bottom < viewTop || b.top > viewBottom) continue;
+      if (b.right < viewL || b.left > viewR || b.bottom < viewT || b.top > viewB) continue;
       const stroke =
         node.kind === "infra"
           ? node.status === "connected"
             ? infraKindColor(model.infraById.get(node.id)?.kind ?? "", palette)
             : palette.destructive
           : kindColor(node.kind, palette);
-      drawNode(context, node, {
-        palette,
-        stroke,
-        fill: palette.popover,
-        titleColor: palette.foreground,
-        subColor: palette.mutedForeground,
-        hovered: hoveredNodeId === node.id,
-        focused: isFocused(node.id),
-        time,
+      const focused = isFocused(node.id);
+      drawNode(ctx, node, {
+        palette, stroke, fill: palette.popover,
+        titleColor: palette.foreground, subColor: palette.mutedForeground,
+        hovered: hoveredNodeId === node.id, focused, time,
       });
-      drawNodePorts(
-        context,
-        node,
-        stroke,
-        isFocused(node.id),
-        inputNodeIds.has(`${node.kind}:${node.id}`),
-        outputNodeIds.has(`${node.kind}:${node.id}`),
-      );
+      const key = `${node.kind}:${node.id}`;
+      drawNodePorts(ctx, node, stroke, focused, inputNodeIds.has(key), outputNodeIds.has(key));
     }
 
     if (selectedTrace) {
       const tone = traceStatusTone(selectedTrace.status);
-      const highlight =
-        tone === "destructive"
-          ? palette.destructive
-          : tone === "warning"
-            ? palette.warning
-            : palette.primary;
+      const highlight = tone === "destructive" ? palette.destructive : tone === "warning" ? palette.warning : palette.primary;
       const pulseAlpha = 0.35 + 0.35 * (0.5 + 0.5 * Math.sin(time / 280));
-      const matchedNodes = selectedTraceNodes(model, selectedTrace);
-      for (const node of matchedNodes) {
-        const bounds = nodeBounds(node);
-        context.save();
-        context.strokeStyle = highlight;
-        context.globalAlpha = focusOpacity(pulseAlpha, isFocused(node.id), palette);
-        context.lineWidth = 1.5;
-        context.setLineDash([4, 2]);
-        context.lineDashOffset = -(time / 110);
-        roundRect(
-          context,
-          bounds.left - 3,
-          bounds.top - 3,
-          bounds.right - bounds.left + 6,
-          bounds.bottom - bounds.top + 6,
-          8,
-        );
-        context.stroke();
-        context.restore();
+      for (const node of selectedTraceNodes(model, selectedTrace)) {
+        const b = nodeBounds(node);
+        ctx.save();
+        ctx.strokeStyle = highlight;
+        ctx.globalAlpha = focusOpacity(pulseAlpha, isFocused(node.id));
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 2]);
+        ctx.lineDashOffset = -(time / 110);
+        ctx.beginPath();
+        ctx.roundRect(b.left - 3, b.top - 3, b.right - b.left + 6, b.bottom - b.top + 6, 8);
+        ctx.stroke();
+        ctx.restore();
       }
     }
 
     for (const node of model.allNodes) {
-      if (!activeDragKeySet.has(nodeGraphKey(node))) continue;
-      drawActiveDragBorder(context, node, palette, time);
+      const key = `${node.kind}:${node.id}`;
+      if (activeDragKeySet.has(key)) drawActiveDragBorder(ctx, node, time);
+      if (placementConfirmation && placementConfirmationKeySet.has(key)) drawPlacementConfirmation(ctx, node, time);
     }
 
-    if (placementConfirmation) {
-      for (const node of model.allNodes) {
-        if (!placementConfirmationKeySet.has(nodeGraphKey(node))) continue;
-        drawPlacementConfirmation(context, node, palette, time);
-      }
-    }
-
-    context.restore();
+    ctx.restore();
   };
 
-  function isFocused(nodeId: string): boolean {
-    if (!hoverFocus.active) return true;
-    return hoverFocus.nodeIds.has(nodeId);
-  }
-
-  function nodeGraphKey(node: ConnectionNode): string {
-    return `${node.kind}:${node.id}`;
-  }
-
-  function focusOpacity(
-    base: number,
-    focused: boolean,
-    palette: TopologyCanvasPalette,
-  ): number {
-    const boostedBase = palette.isDark ? base : Math.min(1, base * 1.3 + 0.06);
-    if (!hoverFocus.active) return boostedBase;
-    const dimmed = boostedBase * (palette.isDark ? 0.22 : 0.12);
-    return focused ? boostedBase : dimmed;
-  }
-
-  /** Canvas units that never draw thinner than `screen` pixels. */
-  function screenPx(units: number, screen: number): number {
-    return Math.max(units, screen / Math.max(0.05, viewportTransform.scale));
-  }
-
-  function drawNodePorts(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    color: string,
-    focused: boolean,
-    showInput: boolean,
-    showOutput: boolean,
-  ) {
-    if (!showInput && !showOutput) return;
-
-    // Stations, as on a metro map: an open ring in the line's colour.
+  function drawNodePorts(ctx: CanvasRenderingContext2D, node: ConnectionNode, color: string, focused: boolean, showIn: boolean, showOut: boolean) {
+    if (!showIn && !showOut) return;
     const r = screenPx(3.5, 3.75);
-    context.save();
-    context.fillStyle = palette.background;
-    context.strokeStyle = color;
-    context.lineWidth = screenPx(1.8, 2);
-    context.globalAlpha = focusOpacity(1, focused, palette);
-    for (const role of [showInput && "input", showOutput && "output"] as const) {
+    ctx.save();
+    ctx.fillStyle = palette.background;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = screenPx(1.8, 2);
+    ctx.globalAlpha = focusOpacity(1, focused);
+    for (const role of [showIn && "input", showOut && "output"] as const) {
       if (!role) continue;
       const at = portPos(node, role);
-      context.beginPath();
-      context.arc(at.x, at.y, r, 0, Math.PI * 2);
-      context.fill();
-      context.stroke();
+      ctx.beginPath();
+      ctx.arc(at.x, at.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
     }
-    context.restore();
+    ctx.restore();
   }
 
-  function drawNode(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    style: {
-      palette: TopologyCanvasPalette;
-      stroke: string;
-      fill: string;
-      titleColor: string;
-      subColor: string;
-      hovered: boolean;
-      focused: boolean;
-      time: number;
-    },
-  ) {
-    const { palette } = style;
-    const bounds = nodeBounds(node);
-    const boost =
-      hoverFocus.active && style.focused
-        ? 1 + 0.024 * (0.5 + 0.5 * Math.sin(style.time / 190))
-        : 1;
+  function drawNode(ctx: CanvasRenderingContext2D, node: ConnectionNode, style: NodeStyle) {
+    const b = nodeBounds(node);
+    const boost = hoverFocus.active && style.focused ? 1 + 0.024 * (0.5 + 0.5 * Math.sin(style.time / 190)) : 1;
 
-    context.save();
+    ctx.save();
     if (boost !== 1) {
-      context.translate(node.x, node.y);
-      context.scale(boost, boost);
-      context.translate(-node.x, -node.y);
+      ctx.translate(node.x, node.y);
+      ctx.scale(boost, boost);
+      ctx.translate(-node.x, -node.y);
     }
 
-    context.fillStyle = style.fill;
-    context.strokeStyle = style.stroke;
-    const baseAlpha = palette.isDark
-      ? style.hovered
-        ? 0.96
-        : 0.84
-      : style.hovered
-        ? 1
-        : 0.97;
-    context.globalAlpha = focusOpacity(baseAlpha, style.focused, palette);
-    roundRect(
-      context,
-      bounds.left,
-      bounds.top,
-      bounds.right - bounds.left,
-      bounds.bottom - bounds.top,
-      10,
-    );
-    context.fill();
-    // Kind-colour frame so each card reads at a glance; trouble
-    // (an unreachable service) keeps its red one, hover brings it fully up.
+    const baseAlpha = palette.isDark ? (style.hovered ? 0.96 : 0.84) : style.hovered ? 1 : 0.97;
+    ctx.fillStyle = style.fill;
+    ctx.globalAlpha = focusOpacity(baseAlpha, style.focused);
+    ctx.beginPath();
+    ctx.roundRect(b.left, b.top, b.right - b.left, b.bottom - b.top, 10);
+    ctx.fill();
+
     const trouble = node.kind === "infra" && node.status !== "connected";
-    context.strokeStyle = style.stroke;
-    context.globalAlpha = focusOpacity(
-      trouble || style.hovered ? 1 : palette.isDark ? 0.8 : 0.85,
-      style.focused,
-      palette,
-    );
-    context.lineWidth = style.hovered ? screenPx(2.5, 2.75) : screenPx(1.75, 1.75);
-    context.stroke();
+    ctx.strokeStyle = style.stroke;
+    ctx.globalAlpha = focusOpacity(trouble || style.hovered ? 1 : palette.isDark ? 0.8 : 0.85, style.focused);
+    ctx.lineWidth = style.hovered ? screenPx(2.5, 2.75) : screenPx(1.75, 1.75);
+    ctx.stroke();
 
-    if (node.kind === "bucket" && node.bucket && node.size && node.size !== "small") {
-      drawBucketNodeContent(context, node, bounds, style);
-    } else if (
-      node.kind === "eventbridge" &&
-      node.size &&
-      node.size !== "small" &&
-      model.eventBridgeRuleById.get(node.id)
-    ) {
-      drawEventBridgeNodeContent(
-        context,
-        node,
-        bounds,
-        style,
-        model.eventBridgeRuleById.get(node.id)!,
-      );
-    } else if (
-      node.kind === "function" &&
-      node.size &&
-      node.size !== "small" &&
-      model.functionById.get(node.id)
-    ) {
-      drawFunctionNodeContent(
-        context,
-        node,
-        bounds,
-        style,
-        model.functionById.get(node.id)!,
-      );
-    } else if (
-      node.kind === "extension" &&
-      node.size &&
-      node.size !== "small"
-    ) {
-      drawCacheExtensionNodeContent(
-        context,
-        node,
-        bounds,
-        style,
-      );
-    } else if (
-      node.kind === "infra" &&
-      node.size &&
-      node.size !== "small" &&
-      model.infraById.get(node.id)
-    ) {
-      drawExternalNodeContent(
-        context,
-        node,
-        bounds,
-        style,
-        model.infraById.get(node.id)!,
-      );
+    const expandedSize = !!node.size && node.size !== "small";
+    if (expandedSize && node.kind === "bucket" && node.bucket) {
+      drawBucketContent(ctx, node, b, style);
+    } else if (expandedSize && node.kind === "eventbridge" && model.eventBridgeRuleById.has(node.id)) {
+      drawEventBridgeContent(ctx, node, b, style, model.eventBridgeRuleById.get(node.id)!);
+    } else if (expandedSize && node.kind === "function" && model.functionById.has(node.id)) {
+      drawFunctionContent(ctx, node, b, style, model.functionById.get(node.id)!);
+    } else if (expandedSize && node.kind === "extension") {
+      drawCacheExtensionContent(ctx, node, b, style);
+    } else if (expandedSize && node.kind === "infra" && model.infraById.has(node.id)) {
+      drawExternalContent(ctx, node, b, style, model.infraById.get(node.id)!);
     } else {
-      drawCompactNodeContent(context, node, bounds, style);
+      drawCompactContent(ctx, node, b, style);
     }
-
-    context.restore();
+    ctx.restore();
   }
 
-  // The everyday node: a kind tag on the left, the name beside it in the
-  // UI's sans at full contrast, and one muted line of detail beneath.
-  function drawCompactNodeContent(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    bounds: { left: number; right: number; top: number; bottom: number },
-    style: { palette: TopologyCanvasPalette; stroke: string; titleColor: string; subColor: string; focused: boolean },
-  ) {
-    const { palette } = style;
+  function drawCompactContent(ctx: CanvasRenderingContext2D, node: ConnectionNode, b: Bounds, style: NodeStyle) {
     const probe = node.kind === "infra" ? model.infraById.get(node.id) : undefined;
     const tag = probe ? (INFRA_TAG[normalizeTopologyExternalKind(probe.kind)] ?? "SVC") : (KIND_TAG[node.kind] ?? "•");
     const trouble = !!probe && probe.status !== "connected";
-    // An open card keeps its header at the top, details below.
     const hy = nodeHeaderY(node);
     const canOpen = !!node.details?.length;
 
-    context.font = `700 11px ${MONO_FONT}`;
-    const chipW = Math.max(30, textWidth(context, tag) + 14);
-    const chipH = 24;
-    const chipX = bounds.left + 12;
-    const chipY = hy - chipH / 2;
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(palette.isDark ? 0.18 : 0.14, style.focused, palette);
-    roundRect(context, chipX, chipY, chipW, chipH, 6);
-    context.fill();
-    context.strokeStyle = style.stroke;
-    context.lineWidth = 1;
-    context.globalAlpha = focusOpacity(0.7, style.focused, palette);
-    context.stroke();
-    context.fillStyle = style.titleColor;
-    context.globalAlpha = focusOpacity(0.92, style.focused, palette);
-    context.textAlign = "center";
-    context.textBaseline = "middle";
-    context.fillText(tag, chipX + chipW / 2, hy + 0.5);
+    ctx.font = `700 11px ${MONO}`;
+    const chipW = Math.max(30, textWidth(ctx, tag) + 14);
+    const chipX = b.left + 12;
+    ctx.fillStyle = style.stroke;
+    ctx.globalAlpha = focusOpacity(palette.isDark ? 0.18 : 0.14, style.focused);
+    ctx.beginPath();
+    ctx.roundRect(chipX, hy - 12, chipW, 24, 6);
+    ctx.fill();
+    ctx.strokeStyle = style.stroke;
+    ctx.lineWidth = 1;
+    ctx.globalAlpha = focusOpacity(0.7, style.focused);
+    ctx.stroke();
+    drawText(ctx, tag, chipX + chipW / 2, hy + 0.5, style.titleColor, focusOpacity(0.92, style.focused), `700 11px ${MONO}`, "center");
 
     const textX = chipX + chipW + 12;
-    const textW = bounds.right - (canOpen ? 38 : 14) - textX;
-    const name = node.fullLabel ?? node.label;
-    context.textAlign = "left";
-    context.fillStyle = style.titleColor;
-    context.globalAlpha = focusOpacity(1, style.focused, palette);
-    context.font = `600 15px ${SANS_FONT}`;
-    context.fillText(fitCanvasText(context, name, textW), textX, node.sub || trouble ? hy - 8 : hy);
-
+    const textW = b.right - (canOpen ? 38 : 14) - textX;
     const detail = trouble ? probe!.status : node.sub;
+    ctx.font = `600 15px ${SANS}`;
+    drawText(ctx, fitCanvasText(ctx, node.fullLabel ?? node.label, textW), textX, detail ? hy - 8 : hy, style.titleColor, focusOpacity(1, style.focused), `600 15px ${SANS}`);
     if (detail) {
-      context.fillStyle = trouble ? palette.destructive : style.subColor;
-      context.globalAlpha = focusOpacity(1, style.focused, palette);
-      context.font = `12px ${MONO_FONT}`;
-      context.fillText(fitCanvasText(context, detail, textW), textX, hy + 11);
+      ctx.font = `12px ${MONO}`;
+      drawText(ctx, fitCanvasText(ctx, detail, textW), textX, hy + 11, trouble ? palette.destructive : style.subColor, focusOpacity(1, style.focused), `12px ${MONO}`);
     }
 
     if (!canOpen) return;
-    // The toggle: a caret pointing right when shut, down when open.
     const open = nodeOpen(node);
-    const cx = bounds.right - TOGGLE_INSET;
-    context.strokeStyle = style.subColor;
-    context.globalAlpha = focusOpacity(0.9, style.focused, palette);
-    context.lineWidth = 1.75;
-    context.lineCap = "round";
-    context.lineJoin = "round";
-    context.beginPath();
-    if (open) {
-      context.moveTo(cx - 5, hy - 2.5);
-      context.lineTo(cx, hy + 2.5);
-      context.lineTo(cx + 5, hy - 2.5);
-    } else {
-      context.moveTo(cx - 2.5, hy - 5);
-      context.lineTo(cx + 2.5, hy);
-      context.lineTo(cx - 2.5, hy + 5);
-    }
-    context.stroke();
+    const cx = b.right - TOGGLE_INSET;
+    ctx.strokeStyle = style.subColor;
+    ctx.globalAlpha = focusOpacity(0.9, style.focused);
+    ctx.lineWidth = 1.75;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    if (open) { ctx.moveTo(cx - 5, hy - 2.5); ctx.lineTo(cx, hy + 2.5); ctx.lineTo(cx + 5, hy - 2.5); }
+    else { ctx.moveTo(cx - 2.5, hy - 5); ctx.lineTo(cx + 2.5, hy); ctx.lineTo(cx - 2.5, hy + 5); }
+    ctx.stroke();
     if (!open) return;
 
     const rowsTop = hy + CONNECTION_CANVAS.nodeHalfHeight;
-    context.strokeStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.25, style.focused, palette);
-    context.lineWidth = 1;
-    context.beginPath();
-    context.moveTo(bounds.left + 12, rowsTop);
-    context.lineTo(bounds.right - 12, rowsTop);
-    context.stroke();
+    ctx.strokeStyle = style.stroke;
+    ctx.globalAlpha = focusOpacity(0.25, style.focused);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(b.left + 12, rowsTop);
+    ctx.lineTo(b.right - 12, rowsTop);
+    ctx.stroke();
     node.details!.forEach(([label, value], i) => {
       const y = rowsTop + 8 + DETAIL_ROW * (i + 0.5);
-      context.textAlign = "left";
-      context.font = `12px ${MONO_FONT}`;
-      context.fillStyle = style.subColor;
-      context.globalAlpha = focusOpacity(1, style.focused, palette);
-      context.fillText(label, bounds.left + 14, y);
-      const labelW = textWidth(context, label);
-      context.textAlign = "right";
-      context.font = `500 13px ${SANS_FONT}`;
-      context.fillStyle = style.titleColor;
-      context.fillText(
-        fitCanvasText(context, value, bounds.right - bounds.left - 42 - labelW),
-        bounds.right - 14,
-        y,
-      );
+      drawText(ctx, label, b.left + 14, y, style.subColor, focusOpacity(1, style.focused), `12px ${MONO}`, "left");
+      const labelW = textWidth(ctx, label);
+      ctx.font = `500 13px ${SANS}`;
+      drawText(ctx, fitCanvasText(ctx, value, b.right - b.left - 42 - labelW), b.right - 14, y, style.titleColor, focusOpacity(1, style.focused), `500 13px ${SANS}`, "right");
     });
   }
 
-  // Cut text by font, width and string: measuring is the dearest part of a
-  // frame, and labels hardly ever change between frames.
-  // Keyed font, then width, then text: nested so a hit allocates nothing.
-  const fittedText = new Map<string, Map<number, Map<string, string>>>();
-  const widths = new Map<string, Map<string, number>>();
-  let cached = 0;
-
-  /** The text, cut with an ellipsis to fit a width in the current font. */
-  function fitCanvasText(context: CanvasRenderingContext2D, text: string, width: number): string {
-    const w = Math.round(width);
-    let byWidth = fittedText.get(context.font);
-    if (!byWidth) fittedText.set(context.font, (byWidth = new Map()));
-    let byText = byWidth.get(w);
-    if (!byText) byWidth.set(w, (byText = new Map()));
-    let fitted = byText.get(text);
-    if (fitted === undefined) {
-      if (++cached > 8000) {
-        fittedText.clear();
-        widths.clear();
-        cached = 0;
-      }
-      fitted = measureFit(context, text, width);
-      byText.set(text, fitted);
-    }
-    return fitted;
-  }
-
-  function textWidth(context: CanvasRenderingContext2D, text: string): number {
-    let byText = widths.get(context.font);
-    if (!byText) widths.set(context.font, (byText = new Map()));
-    let width = byText.get(text);
-    if (width === undefined) {
-      cached += 1;
-      width = context.measureText(text).width;
-      byText.set(text, width);
-    }
-    return width;
-  }
-
-  function measureFit(context: CanvasRenderingContext2D, text: string, width: number): string {
-    if (context.measureText(text).width <= width) return text;
-    let lo = 0;
-    let hi = text.length;
-    while (lo < hi) {
-      const mid = Math.ceil((lo + hi) / 2);
-      if (context.measureText(`${text.slice(0, mid)}…`).width <= width) lo = mid;
-      else hi = mid - 1;
-    }
-    return `${text.slice(0, Math.max(1, lo))}…`;
-  }
-
-  function drawBucketNodeContent(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    bounds: ReturnType<typeof nodeBounds>,
-    style: {
-      palette: TopologyCanvasPalette;
-      stroke: string;
-      fill: string;
-      titleColor: string;
-      subColor: string;
-      hovered: boolean;
-      focused: boolean;
-      time: number;
+  function drawDetailCard(
+    ctx: CanvasRenderingContext2D, node: ConnectionNode, b: Bounds, style: NodeStyle,
+    opts: {
+      titleTrim: [number, number];
+      badge?: string;
+      panelAlpha: number;
+      chip?: { text: string; height: number };
+      rows: Array<[string, string]>;
+      rowTopOffset: number;
+      rowGap: number;
+      labelAlpha?: number;
+      footer?: string;
     },
   ) {
-    const bucket = node.bucket;
-    if (!bucket) return;
+    const large = node.size === "large";
+    const padX = large ? 18 : 14;
+    const headerY = b.top + (large ? 24 : 18);
+    const panelTop = headerY + 14;
+    const panelW = b.right - b.left - padX * 2;
+    const panelH = b.bottom - panelTop - padX;
 
-    const previewObjects = bucket.previewObjects ?? [];
-    const paddingX = node.size === "large" ? 18 : 14;
-    const headerY = bounds.top + (node.size === "large" ? 24 : 18);
-    const titleWidth = bounds.right - bounds.left - paddingX * 2 - 74;
+    clipCard(ctx, b);
+    drawText(ctx, trimText(node.label, panelW - opts.titleTrim[0], opts.titleTrim[1]), b.left + padX, headerY, style.titleColor, focusOpacity(palette.isDark ? 1 : 0.95, style.focused), `${large ? 13 : 12}px ${MONO}`);
+    if (opts.badge) {
+      drawText(ctx, opts.badge, b.right - padX, headerY, style.stroke, focusOpacity(0.86, style.focused), `${large ? 10 : 9}px ${MONO}`, "right");
+    }
+    fillBox(ctx, b.left + padX, panelTop, panelW, panelH, 10, style.stroke, focusOpacity(opts.panelAlpha, style.focused));
+    if (opts.chip) {
+      fillBox(ctx, b.left + padX + 10, panelTop + 10, panelW - 20, opts.chip.height, 9, style.stroke, focusOpacity(0.14, style.focused));
+      drawText(ctx, opts.chip.text, b.left + padX + 18, panelTop + 10 + opts.chip.height / 2, style.stroke, focusOpacity(0.92, style.focused), `${large ? 11 : 10}px ${MONO}`);
+    }
+    drawKeyValueRows(ctx, opts.rows, b, padX, panelTop + opts.rowTopOffset, opts.rowGap, large ? 10 : 9, style, opts.labelAlpha);
+    if (opts.footer) {
+      drawText(ctx, trimText(opts.footer, panelW - 20, 34), b.left + padX + 10, b.bottom - padX - 10, style.subColor, focusOpacity(0.78, style.focused), `9px ${MONO}`);
+    }
+    ctx.restore();
+  }
 
-    context.save();
-    roundRect(
-      context,
-      bounds.left + 1,
-      bounds.top + 1,
-      bounds.right - bounds.left - 2,
-      bounds.bottom - bounds.top - 2,
-      7,
-    );
-    context.clip();
+  function drawEventBridgeContent(ctx: CanvasRenderingContext2D, node: ConnectionNode, b: Bounds, style: NodeStyle, rule: EventBridgeRuleSummary) {
+    const large = node.size === "large";
+    const panelW = b.right - b.left - (large ? 36 : 28);
+    drawDetailCard(ctx, node, b, style, {
+      titleTrim: [34, large ? 34 : 30],
+      badge: rule.state === "ENABLED" ? "Live" : "Paused",
+      panelAlpha: 0.1,
+      rowTopOffset: large ? 18 : 16,
+      rowGap: large ? 24 : 19,
+      rows: [
+        ["Schedule", trimText(rule.scheduleExpression, panelW - (large ? 74 : 70), large ? 34 : 32)],
+        ["State", rule.state],
+        ["Targets", `${rule.targets?.length ?? 0}`],
+        ["Next", compactTimestamp(rule.nextRunAt, "pending")],
+        ["Previous", compactTimestamp(rule.lastRunAt, "pending")],
+      ],
+    });
+  }
 
-    context.textBaseline = "middle";
-    context.textAlign = "left";
-    context.fillStyle = style.titleColor;
-    context.globalAlpha = focusOpacity(
-      style.palette.isDark ? 1 : 0.95,
-      style.focused,
-      style.palette,
-    );
-    context.font = `${node.size === "large" ? 13 : 12}px ${MONO_FONT}`;
-    context.fillText(
-      trimCanvasText(node.label, titleWidth, node.size === "large" ? 22 : 18),
-      bounds.left + paddingX,
-      headerY,
-    );
+  function drawFunctionContent(ctx: CanvasRenderingContext2D, node: ConnectionNode, b: Bounds, style: NodeStyle, fn: FunctionSummary) {
+    const large = node.size === "large";
+    const panelW = b.right - b.left - (large ? 36 : 28);
+    const chipH = large ? 24 : 22;
+    const rows: Array<[string, string]> = [
+      ["Memory", `${fn.memoryMB} MB`], ["Timeout", `${fn.timeoutSec}s`], ["Layers", `${fn.layers}`],
+      ...(large ? [["Code", formatBytes(fn.codeSize)] as [string, string], ["Version", fn.version || "$LATEST"] as [string, string]] : []),
+    ];
+    drawDetailCard(ctx, node, b, style, {
+      titleTrim: [8, large ? 30 : 22],
+      panelAlpha: 0.12,
+      chip: { text: trimText(fn.runtime, panelW - 28, large ? 34 : 24), height: chipH },
+      rows,
+      rowTopOffset: chipH + 28,
+      rowGap: large ? 24 : 22,
+      labelAlpha: 0.84,
+      footer: large ? `Updated ${compactTimestamp(fn.lastModified)}` : undefined,
+    });
+  }
 
-    context.textAlign = "right";
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.82, style.focused, style.palette);
-    context.font = `${node.size === "large" ? 10 : 9}px ${MONO_FONT}`;
-    context.fillText(
-      formatBytes(bucket.totalSize),
-      bounds.right - paddingX,
-      headerY,
-    );
+  function drawExternalContent(ctx: CanvasRenderingContext2D, node: ConnectionNode, b: Bounds, style: NodeStyle, probe: InfraProbe) {
+    const large = node.size === "large";
+    const panelW = b.right - b.left - (large ? 36 : 28);
+    const rows: Array<[string, string]> = [
+      ["Host", trimText(probe.host, panelW - 84, large ? 26 : 22)],
+      ["Port", `${probe.port}`],
+      ["State", probe.status],
+      ...(large ? [
+        ["Latency", probe.latencyMs > 0 ? `${probe.latencyMs.toFixed(0)}ms` : "n/a"] as [string, string],
+        ["Version", probe.version || "unknown"] as [string, string],
+      ] : []),
+    ];
+    drawDetailCard(ctx, node, b, style, {
+      titleTrim: [72, large ? 26 : 20],
+      badge: INFRA_LABEL[probe.kind?.toLowerCase()] ?? (probe.kind || "External"),
+      panelAlpha: 0.1,
+      rowTopOffset: 18,
+      rowGap: large ? 24 : 22,
+      rows,
+    });
+  }
 
-    context.textAlign = "left";
-    context.fillStyle = style.subColor;
-    context.globalAlpha = focusOpacity(
-      style.palette.isDark ? 0.88 : 0.82,
-      style.focused,
-      style.palette,
-    );
-    context.font = `${node.size === "large" ? 10 : 9}px ${MONO_FONT}`;
-    context.fillText(
-      `${bucket.objects} object${bucket.objects === 1 ? "" : "s"}`,
-      bounds.left + paddingX,
-      headerY + 18,
-    );
+  function drawBucketContent(ctx: CanvasRenderingContext2D, node: ConnectionNode, b: Bounds, style: NodeStyle) {
+    const bucket = node.bucket!;
+    const large = node.size === "large";
+    const padX = large ? 18 : 14;
+    const headerY = b.top + (large ? 24 : 18);
+    const panelW = b.right - b.left - padX * 2;
+    const previews = bucket.previewObjects ?? [];
+    const startY = headerY + 34;
+
+    clipCard(ctx, b);
+    drawText(ctx, trimText(node.label, panelW - 74, large ? 22 : 18), b.left + padX, headerY, style.titleColor, focusOpacity(palette.isDark ? 1 : 0.95, style.focused), `${large ? 13 : 12}px ${MONO}`);
+    drawText(ctx, formatBytes(bucket.totalSize), b.right - padX, headerY, style.stroke, focusOpacity(0.82, style.focused), `${large ? 10 : 9}px ${MONO}`, "right");
+    drawText(ctx, `${bucket.objects} object${bucket.objects === 1 ? "" : "s"}`, b.left + padX, headerY + 18, style.subColor, focusOpacity(palette.isDark ? 0.88 : 0.82, style.focused), `${large ? 10 : 9}px ${MONO}`);
 
     if (node.view === "recent-artifacts") {
-      drawBucketRecentArtifacts(
-        context,
-        node,
-        bounds,
-        style,
-        previewObjects,
-        paddingX,
-        headerY + 34,
-      );
-      context.restore();
-      return;
+      const rows = previews.slice(0, large ? 4 : 3);
+      const rowH = large ? 26 : 22;
+      if (!rows.length) {
+        drawText(ctx, "No recent artifacts available for this bucket yet.", b.left + padX, startY + 10, style.subColor, focusOpacity(0.88, style.focused), `10px ${MONO}`);
+      } else {
+        rows.forEach((obj, i) => {
+          const y = startY + i * (rowH + 7);
+          fillBox(ctx, b.left + padX, y, panelW, rowH, 9, style.stroke, focusOpacity(0.08, style.focused));
+          drawText(ctx, trimText(bucketObjectLabel(obj.key), panelW - 78, large ? 24 : 18), b.left + padX + 10, y + rowH / 2, style.titleColor, focusOpacity(0.94, style.focused), `${large ? 10 : 9}px ${MONO}`);
+          drawText(ctx, formatBytes(obj.size), b.right - padX - 10, y + rowH / 2, style.subColor, focusOpacity(0.82, style.focused), `${large ? 10 : 9}px ${MONO}`, "right");
+        });
+      }
+    } else if (node.view === "artifact-grid") {
+      const cols = large ? 6 : 5;
+      const rows = large ? 5 : 4;
+      const gap = large ? 8 : 7;
+      const gH = b.bottom - padX - startY;
+      const cellW = Math.max(14, (panelW - gap * (cols - 1)) / cols);
+      const cellH = Math.max(14, (gH - gap * (rows - 1)) / rows);
+      const filled = Math.min(previews.length, cols * rows);
+      fillBox(ctx, b.left + padX - 4, startY - 4, panelW + 8, gH + 8, 12, style.stroke, focusOpacity(0.06, style.focused));
+      for (let i = 0; i < cols * rows; i += 1) {
+        const x = b.left + padX + (i % cols) * (cellW + gap);
+        const y = startY + Math.floor(i / cols) * (cellH + gap);
+        const isFilled = i < filled;
+        ctx.save();
+        ctx.fillStyle = isFilled ? bucketArtifactColor(previews[i]?.contentType ?? "", palette) : palette.mutedForeground;
+        ctx.globalAlpha = isFilled ? 0.88 : 0.14;
+        ctx.beginPath();
+        ctx.roundRect(x, y, cellW, cellH, Math.min(8, Math.min(cellW, cellH) * 0.22));
+        ctx.fill();
+        if (isFilled) { ctx.strokeStyle = style.fill; ctx.globalAlpha = 0.22; ctx.lineWidth = 1; ctx.stroke(); }
+        ctx.restore();
+      }
+    } else {
+      const rows = previews.slice(0, large ? 4 : 3);
+      const panelTop = startY - 7;
+      const panelH = Math.max(large ? 108 : 100, b.bottom - panelTop - padX);
+      const slots = Math.max(rows.length, large ? 4 : 3);
+      const itemsTop = panelTop + (large ? 42 : 46);
+      const bandH = Math.max(large ? 24 : 22, (panelTop + panelH - 12 - itemsTop) / Math.max(1, slots));
+      const rowH = Math.min(large ? 28 : 24, Math.max(large ? 22 : 20, bandH - 8));
+      fillBox(ctx, b.left + padX, panelTop, panelW, panelH, 10, style.stroke, focusOpacity(0.08, style.focused));
+      drawText(ctx, "Preview dataset", b.left + padX + 10, panelTop + 15, style.subColor, focusOpacity(0.9, style.focused), `${large ? 11 : 10}px ${MONO}`);
+      drawText(ctx, `${rows.length} recent`, b.right - padX - 10, panelTop + 15, style.stroke, focusOpacity(0.86, style.focused), `${large ? 11 : 10}px ${MONO}`, "right");
+      if (rows.length) {
+        rows.forEach((obj, i) => {
+          const midY = itemsTop + bandH * i + bandH / 2;
+          fillBox(ctx, b.left + padX + 8, midY - rowH / 2, panelW - 16, rowH, 8, style.stroke, focusOpacity(0.08, style.focused));
+          drawText(ctx, `${i + 1}. ${trimText(bucketObjectLabel(obj.key), panelW - 84, large ? 30 : 22)}`, b.left + padX + 10, midY, style.titleColor, focusOpacity(0.92, style.focused), `${large ? 10 : 9}px ${MONO}`);
+          drawText(ctx, formatBytes(obj.size), b.right - padX - 10, midY, style.subColor, focusOpacity(0.8, style.focused), `${large ? 10 : 9}px ${MONO}`, "right");
+        });
+      } else {
+        splitTextLines("Switch to the recent artifacts or artifact grid view for a richer bucket preview.", panelW - 20, large ? 4 : 3, large ? 34 : 28).forEach((line, i) => {
+          drawText(ctx, line, b.left + padX + 10, itemsTop + 10 + i * 16, style.titleColor, focusOpacity(0.92, style.focused), `${large ? 10 : 9}px ${MONO}`);
+        });
+      }
     }
-
-    if (node.view === "artifact-grid") {
-      drawBucketArtifactGrid(
-        context,
-        node,
-        bounds,
-        style,
-        previewObjects,
-        paddingX,
-        headerY + 34,
-      );
-      context.restore();
-      return;
-    }
-
-    drawBucketStandardSummary(
-      context,
-      node,
-      bounds,
-      style,
-      previewObjects,
-      paddingX,
-      headerY + 34,
-    );
-    context.restore();
+    ctx.restore();
   }
 
-  function drawEventBridgeNodeContent(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    bounds: ReturnType<typeof nodeBounds>,
-    style: {
-      palette: TopologyCanvasPalette;
-      stroke: string;
-      fill: string;
-      titleColor: string;
-      subColor: string;
-      hovered: boolean;
-      focused: boolean;
-      time: number;
-    },
-    rule: EventBridgeRuleSummary,
-  ) {
-    const paddingX = node.size === "large" ? 18 : 14;
-    const headerY = bounds.top + (node.size === "large" ? 24 : 18);
-    const panelTop = headerY + 14;
-    const panelWidth = bounds.right - bounds.left - paddingX * 2;
-    const panelHeight = bounds.bottom - panelTop - paddingX;
-    const targetCount = rule.targets?.length ?? 0;
-    const detailRows =
-      node.size === "large"
-        ? [
-            ["Schedule", trimCanvasText(rule.scheduleExpression, panelWidth - 74, 34)],
-            ["State", rule.state],
-            ["Targets", `${targetCount}`],
-            ["Next", compactScheduleTime(rule.nextRunAt)],
-            ["Previous", compactScheduleTime(rule.lastRunAt)],
-          ]
-        : [
-            ["Schedule", trimCanvasText(rule.scheduleExpression, panelWidth - 70, 32)],
-            ["State", rule.state],
-            ["Targets", `${targetCount}`],
-            ["Next", compactScheduleTime(rule.nextRunAt)],
-            ["Previous", compactScheduleTime(rule.lastRunAt)],
-          ];
-
-    context.save();
-    roundRect(
-      context,
-      bounds.left + 1,
-      bounds.top + 1,
-      bounds.right - bounds.left - 2,
-      bounds.bottom - bounds.top - 2,
-      7,
-    );
-    context.clip();
-
-    context.textBaseline = "middle";
-    context.textAlign = "left";
-    context.fillStyle = style.titleColor;
-    context.globalAlpha = focusOpacity(
-      style.palette.isDark ? 1 : 0.95,
-      style.focused,
-      style.palette,
-    );
-    context.font = `${node.size === "large" ? 13 : 12}px ${MONO_FONT}`;
-    context.fillText(
-      trimCanvasText(node.label, panelWidth - 34, node.size === "large" ? 34 : 30),
-      bounds.left + paddingX,
-      headerY,
-    );
-
-    context.textAlign = "right";
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.86, style.focused, style.palette);
-    context.font = `${node.size === "large" ? 10 : 9}px ${MONO_FONT}`;
-    context.fillText(
-      rule.state === "ENABLED" ? "Live" : "Paused",
-      bounds.right - paddingX,
-      headerY,
-    );
-
-    context.save();
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.1, style.focused, style.palette);
-    roundRect(
-      context,
-      bounds.left + paddingX,
-      panelTop,
-      panelWidth,
-      panelHeight,
-      10,
-    );
-    context.fill();
-    context.restore();
-
-    const rowTop = panelTop + (node.size === "large" ? 18 : 16);
-    const rowGap = node.size === "large" ? 24 : 19;
-    detailRows.forEach(([label, value], index) => {
-      const y = rowTop + index * rowGap;
-      context.textAlign = "left";
-      context.fillStyle = style.subColor;
-      context.globalAlpha = focusOpacity(0.82, style.focused, style.palette);
-      context.font = `${node.size === "large" ? 10 : 9}px ${MONO_FONT}`;
-      context.fillText(label, bounds.left + paddingX + 10, y);
-
-      context.textAlign = "right";
-      context.fillStyle = style.titleColor;
-      context.globalAlpha = focusOpacity(0.94, style.focused, style.palette);
-      context.fillText(value, bounds.right - paddingX - 10, y);
-    });
-
-    context.restore();
-  }
-
-  function drawFunctionNodeContent(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    bounds: ReturnType<typeof nodeBounds>,
-    style: {
-      palette: TopologyCanvasPalette;
-      stroke: string;
-      fill: string;
-      titleColor: string;
-      subColor: string;
-      hovered: boolean;
-      focused: boolean;
-      time: number;
-    },
-    fn: FunctionSummary,
-  ) {
-    const paddingX = node.size === "large" ? 18 : 14;
-    const headerY = bounds.top + (node.size === "large" ? 24 : 18);
-    const panelTop = headerY + 14;
-    const panelWidth = bounds.right - bounds.left - paddingX * 2;
-    const panelHeight = bounds.bottom - panelTop - paddingX;
-    const chipHeight = node.size === "large" ? 24 : 22;
-    const runtimeLabel = trimCanvasText(fn.runtime, panelWidth - 28, node.size === "large" ? 34 : 24);
-    const detailRows =
-      node.size === "large"
-        ? [
-            ["Memory", `${fn.memoryMB} MB`],
-            ["Timeout", `${fn.timeoutSec}s`],
-            ["Layers", `${fn.layers}`],
-            ["Code", formatBytes(fn.codeSize)],
-            ["Version", fn.version || "$LATEST"],
-          ]
-        : [
-            ["Memory", `${fn.memoryMB} MB`],
-            ["Timeout", `${fn.timeoutSec}s`],
-            ["Layers", `${fn.layers}`],
-          ];
-
-    context.save();
-    roundRect(
-      context,
-      bounds.left + 1,
-      bounds.top + 1,
-      bounds.right - bounds.left - 2,
-      bounds.bottom - bounds.top - 2,
-      7,
-    );
-    context.clip();
-
-    context.textBaseline = "middle";
-    context.textAlign = "left";
-    context.fillStyle = style.titleColor;
-    context.globalAlpha = focusOpacity(
-      style.palette.isDark ? 1 : 0.95,
-      style.focused,
-      style.palette,
-    );
-    context.font = `${node.size === "large" ? 13 : 12}px ${MONO_FONT}`;
-    context.fillText(
-      trimCanvasText(node.label, panelWidth - 8, node.size === "large" ? 30 : 22),
-      bounds.left + paddingX,
-      headerY,
-    );
-
-    context.save();
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.12, style.focused, style.palette);
-    roundRect(
-      context,
-      bounds.left + paddingX,
-      panelTop,
-      panelWidth,
-      panelHeight,
-      10,
-    );
-    context.fill();
-    context.restore();
-
-    context.save();
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.14, style.focused, style.palette);
-    roundRect(
-      context,
-      bounds.left + paddingX + 10,
-      panelTop + 10,
-      panelWidth - 20,
-      chipHeight,
-      9,
-    );
-    context.fill();
-    context.restore();
-
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.92, style.focused, style.palette);
-    context.font = `${node.size === "large" ? 11 : 10}px ${MONO_FONT}`;
-    context.fillText(
-      runtimeLabel,
-      bounds.left + paddingX + 18,
-      panelTop + 10 + chipHeight / 2,
-    );
-
-    const rowTop = panelTop + chipHeight + 28;
-    const rowGap = node.size === "large" ? 24 : 22;
-    detailRows.forEach(([label, value], index) => {
-      const y = rowTop + index * rowGap;
-      context.fillStyle = style.subColor;
-      context.globalAlpha = focusOpacity(0.84, style.focused, style.palette);
-      context.font = `${node.size === "large" ? 10 : 9}px ${MONO_FONT}`;
-      context.fillText(label, bounds.left + paddingX + 10, y);
-
-      context.textAlign = "right";
-      context.fillStyle = style.titleColor;
-      context.globalAlpha = focusOpacity(0.94, style.focused, style.palette);
-      context.fillText(value, bounds.right - paddingX - 10, y);
-      context.textAlign = "left";
-    });
-
-    if (node.size === "large") {
-      const footerY = bounds.bottom - paddingX - 10;
-      context.fillStyle = style.subColor;
-      context.globalAlpha = focusOpacity(0.78, style.focused, style.palette);
-      context.font = `9px ${MONO_FONT}`;
-      context.fillText(
-        trimCanvasText(
-          `Updated ${compactTimestamp(fn.lastModified)}`,
-          panelWidth - 20,
-          34,
-        ),
-        bounds.left + paddingX + 10,
-        footerY,
-      );
-    }
-
-    context.restore();
-  }
-
-  function drawExternalNodeContent(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    bounds: ReturnType<typeof nodeBounds>,
-    style: {
-      palette: TopologyCanvasPalette;
-      stroke: string;
-      fill: string;
-      titleColor: string;
-      subColor: string;
-      hovered: boolean;
-      focused: boolean;
-      time: number;
-    },
-    probe: InfraProbe,
-  ) {
-    const paddingX = node.size === "large" ? 18 : 14;
-    const headerY = bounds.top + (node.size === "large" ? 24 : 18);
-    const panelTop = headerY + 14;
-    const panelWidth = bounds.right - bounds.left - paddingX * 2;
-    const panelHeight = bounds.bottom - panelTop - paddingX;
-    const details =
-      node.size === "large"
-        ? [
-            ["Host", trimCanvasText(probe.host, panelWidth - 84, 26)],
-            ["Port", `${probe.port}`],
-            ["State", probe.status],
-            ["Latency", probe.latencyMs > 0 ? `${probe.latencyMs.toFixed(0)}ms` : "n/a"],
-            ["Version", probe.version || "unknown"],
-          ]
-        : [
-            ["Host", trimCanvasText(probe.host, panelWidth - 84, 22)],
-            ["Port", `${probe.port}`],
-            ["State", probe.status],
-          ];
-
-    context.save();
-    roundRect(
-      context,
-      bounds.left + 1,
-      bounds.top + 1,
-      bounds.right - bounds.left - 2,
-      bounds.bottom - bounds.top - 2,
-      7,
-    );
-    context.clip();
-
-    context.textBaseline = "middle";
-    context.textAlign = "left";
-    context.fillStyle = style.titleColor;
-    context.globalAlpha = focusOpacity(
-      style.palette.isDark ? 1 : 0.95,
-      style.focused,
-      style.palette,
-    );
-    context.font = `${node.size === "large" ? 13 : 12}px ${MONO_FONT}`;
-    context.fillText(
-      trimCanvasText(node.label, panelWidth - 72, node.size === "large" ? 26 : 20),
-      bounds.left + paddingX,
-      headerY,
-    );
-
-    context.textAlign = "right";
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.86, style.focused, style.palette);
-    context.font = `${node.size === "large" ? 10 : 9}px ${MONO_FONT}`;
-    context.fillText(
-      normalizeExternalKindLabel(probe.kind),
-      bounds.right - paddingX,
-      headerY,
-    );
-
-    context.save();
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.1, style.focused, style.palette);
-    roundRect(
-      context,
-      bounds.left + paddingX,
-      panelTop,
-      panelWidth,
-      panelHeight,
-      10,
-    );
-    context.fill();
-    context.restore();
-
-    const rowTop = panelTop + 18;
-    const rowGap = node.size === "large" ? 24 : 22;
-    details.forEach(([label, value], index) => {
-      const y = rowTop + index * rowGap;
-      context.fillStyle = style.subColor;
-      context.globalAlpha = focusOpacity(0.82, style.focused, style.palette);
-      context.font = `${node.size === "large" ? 10 : 9}px ${MONO_FONT}`;
-      context.textAlign = "left";
-      context.fillText(label, bounds.left + paddingX + 10, y);
-
-      context.textAlign = "right";
-      context.fillStyle = style.titleColor;
-      context.globalAlpha = focusOpacity(0.94, style.focused, style.palette);
-      context.fillText(value, bounds.right - paddingX - 10, y);
-    });
-
-    context.restore();
-  }
-
-  function drawCacheExtensionNodeContent(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    bounds: ReturnType<typeof nodeBounds>,
-    style: {
-      palette: TopologyCanvasPalette;
-      stroke: string;
-      fill: string;
-      titleColor: string;
-      subColor: string;
-      hovered: boolean;
-      focused: boolean;
-      time: number;
-    },
-  ) {
-    const paddingX = 14;
-    const headerY = bounds.top + 18;
+  function drawCacheExtensionContent(ctx: CanvasRenderingContext2D, node: ConnectionNode, b: Bounds, style: NodeStyle) {
+    const padX = 14;
+    const headerY = b.top + 18;
     const panelTop = headerY + 16;
-    const panelWidth = bounds.right - bounds.left - paddingX * 2;
-    const panelHeight = bounds.bottom - panelTop - paddingX;
-    const lambdaEdges = model.edges.functionToCache
-      .filter((edge) => edge.to.id === node.id)
-      .sort((a, b) => a.from.y - b.from.y);
-    const secretEdges = model.edges.cacheToSecret
-      .filter((edge) => edge.from.id === node.id)
-      .sort((a, b) => a.to.y - b.to.y);
-    const lambdaNames = [...new Set(lambdaEdges.map((edge) => edge.from.id))];
-    const secretNames = [...new Set(secretEdges.map((edge) => edge.to.id))];
-    const visibleLambdaNames = lambdaNames.slice(0, 4);
-    const visibleSecretNames = secretNames.slice(0, 4);
-    const lambdaColor = kindColor("function", style.palette);
-    const secretColor = kindColor("secret", style.palette);
-    const cacheColor = kindColor("extension", style.palette);
-    const footerHeight = 40;
-    const footerTop = bounds.bottom - paddingX - footerHeight;
+    const panelW = b.right - b.left - padX * 2;
+    const panelH = b.bottom - panelTop - padX;
+    const lambdaEdges = model.edges.functionToCache.filter((e) => e.to.id === node.id).sort((a, c) => a.from.y - c.from.y);
+    const secretEdges = model.edges.cacheToSecret.filter((e) => e.from.id === node.id).sort((a, c) => a.to.y - c.to.y);
+    const lambdaNames = [...new Set(lambdaEdges.map((e) => e.from.id))];
+    const secretNames = [...new Set(secretEdges.map((e) => e.to.id))];
+    const fnColor = kindColor("function", palette);
+    const secColor = kindColor("secret", palette);
+    const extColor = kindColor("extension", palette);
+    const footerH = 40;
+    const footerTop = b.bottom - padX - footerH;
     const bodyTop = panelTop + 14;
-    const bodyBottom = footerTop - 10;
-    const bodyHeight = Math.max(92, bodyBottom - bodyTop);
-    const columnHeaderY = bodyTop + 10;
+    const bodyH = Math.max(92, footerTop - 10 - bodyTop);
     const slotsTop = bodyTop + 30;
-    const slotsBottom = bodyBottom - 8;
-    const slotCount = Math.max(visibleLambdaNames.length, visibleSecretNames.length, 3);
-    const slotGap =
-      slotCount <= 1 ? 0 : (slotsBottom - slotsTop) / Math.max(1, slotCount - 1);
-    const chipHeight = 18;
-    const chipWidth = Math.min(58, panelWidth * 0.27);
-    const leftX = bounds.left + paddingX + 8;
-    const rightX = bounds.right - paddingX - 8 - chipWidth;
-    const cacheWidth = 46;
-    const cacheHeight = Math.min(96, Math.max(80, bodyHeight - 18));
-    const cacheX = bounds.left + (bounds.right - bounds.left - cacheWidth) / 2;
-    const cacheY = bodyTop + (bodyHeight - cacheHeight) / 2;
-    const cacheCenterX = cacheX + cacheWidth / 2;
-    const readsCount = model.traces.cacheActivity?.count ?? lambdaEdges.length;
+    const slotsBottom = footerTop - 18;
+    const slotCount = Math.max(Math.min(lambdaNames.length, 4), Math.min(secretNames.length, 4), 3);
+    const slotGap = slotCount <= 1 ? 0 : (slotsBottom - slotsTop) / Math.max(1, slotCount - 1);
+    const chipW = Math.min(58, panelW * 0.27);
+    const leftX = b.left + padX + 8;
+    const rightX = b.right - padX - 8 - chipW;
+    const cacheW = 46;
+    const cacheH = Math.min(96, Math.max(80, bodyH - 18));
+    const cacheX = b.left + (b.right - b.left - cacheW) / 2;
+    const cacheY = bodyTop + (bodyH - cacheH) / 2;
+    const cacheCX = cacheX + cacheW / 2;
 
-    context.save();
-    roundRect(
-      context,
-      bounds.left + 1,
-      bounds.top + 1,
-      bounds.right - bounds.left - 2,
-      bounds.bottom - bounds.top - 2,
-      9,
-    );
-    context.clip();
+    clipCard(ctx, b, 9);
+    drawText(ctx, trimText(node.label, panelW - 52, 26), b.left + padX, headerY, style.titleColor, focusOpacity(palette.isDark ? 1 : 0.95, style.focused), `12px ${MONO}`);
+    drawText(ctx, trimText(node.sub, 74, 14), b.right - padX, headerY, style.subColor, focusOpacity(0.82, style.focused), `9px ${MONO}`, "right");
+    fillBox(ctx, b.left + padX, panelTop, panelW, panelH, 10, style.stroke, focusOpacity(0.08, style.focused));
+    drawText(ctx, "callers", leftX, bodyTop + 10, fnColor, focusOpacity(0.82, style.focused), `8px ${MONO}`);
+    drawText(ctx, "secrets", rightX + chipW, bodyTop + 10, secColor, focusOpacity(0.82, style.focused), `8px ${MONO}`, "right");
 
-    context.textBaseline = "middle";
-    context.textAlign = "left";
-    context.fillStyle = style.titleColor;
-    context.globalAlpha = focusOpacity(
-      style.palette.isDark ? 1 : 0.95,
-      style.focused,
-      style.palette,
-    );
-    context.font = `12px ${MONO_FONT}`;
-    context.fillText(
-      trimCanvasText(node.label, panelWidth - 52, 26),
-      bounds.left + paddingX,
-      headerY,
-    );
+    fillBox(ctx, cacheX, cacheY, cacheW, cacheH, 12, extColor, focusOpacity(0.12, style.focused));
+    ctx.strokeStyle = extColor;
+    ctx.globalAlpha = focusOpacity(0.36, style.focused);
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(cacheCX, cacheY + 12);
+    ctx.lineTo(cacheCX, cacheY + cacheH - 12);
+    ctx.stroke();
+    for (let i = 0; i < 3; i += 1) fillBox(ctx, cacheX + 10, cacheY + 16 + i * 18, cacheW - 20, 8, 4, extColor, focusOpacity(0.8, style.focused));
+    drawText(ctx, "cache", cacheCX, cacheY + cacheH - 12, style.titleColor, focusOpacity(0.92, style.focused), `9px ${MONO}`, "center");
 
-    context.textAlign = "right";
-    context.fillStyle = style.subColor;
-    context.globalAlpha = focusOpacity(0.82, style.focused, style.palette);
-    context.font = `9px ${MONO_FONT}`;
-    context.fillText(
-      trimCanvasText(node.sub, 74, 14),
-      bounds.right - paddingX,
-      headerY,
-    );
-
-    context.save();
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.08, style.focused, style.palette);
-    roundRect(
-      context,
-      bounds.left + paddingX,
-      panelTop,
-      panelWidth,
-      panelHeight,
-      10,
-    );
-    context.fill();
-    context.restore();
-
-    context.textBaseline = "middle";
-    context.font = `8px ${MONO_FONT}`;
-    context.textAlign = "left";
-    context.fillStyle = lambdaColor;
-    context.globalAlpha = focusOpacity(0.82, style.focused, style.palette);
-    context.fillText("callers", leftX, columnHeaderY);
-
-    context.textAlign = "right";
-    context.fillStyle = secretColor;
-    context.fillText("secrets", rightX + chipWidth, columnHeaderY);
-
-    context.save();
-    context.fillStyle = cacheColor;
-    context.globalAlpha = focusOpacity(0.12, style.focused, style.palette);
-    roundRect(context, cacheX, cacheY, cacheWidth, cacheHeight, 12);
-    context.fill();
-    context.restore();
-
-    context.strokeStyle = cacheColor;
-    context.globalAlpha = focusOpacity(0.36, style.focused, style.palette);
-    context.lineWidth = 1.2;
-    context.beginPath();
-    context.moveTo(cacheCenterX, cacheY + 12);
-    context.lineTo(cacheCenterX, cacheY + cacheHeight - 12);
-    context.stroke();
-
-    context.fillStyle = cacheColor;
-    context.globalAlpha = focusOpacity(0.8, style.focused, style.palette);
-    for (let i = 0; i < 3; i += 1) {
-      roundRect(
-        context,
-        cacheX + 10,
-        cacheY + 16 + i * 18,
-        cacheWidth - 20,
-        8,
-        4,
-      );
-      context.fill();
-    }
-
-    context.textAlign = "center";
-    context.fillStyle = style.titleColor;
-    context.globalAlpha = focusOpacity(0.92, style.focused, style.palette);
-    context.font = `9px ${MONO_FONT}`;
-    context.fillText("cache", cacheCenterX, cacheY + cacheHeight - 12);
-
-    const drawRelationChip = (
-      labels: string[],
-      side: "left" | "right",
-      color: string,
-      total: number,
-    ) => {
-      labels.forEach((label, index) => {
-        const y = slotsTop + slotGap * index;
-        const chipX = side === "left" ? leftX : rightX;
-        const textX = side === "left" ? chipX + 8 : chipX + chipWidth - 8;
-        const lineStartX = side === "left" ? chipX + chipWidth + 4 : cacheX + cacheWidth + 2;
-        const lineEndX = side === "left" ? cacheX - 2 : chipX - 4;
-        const lineMidX = side === "left" ? cacheX - 12 : cacheX + cacheWidth + 12;
-
-        context.save();
-        context.fillStyle = color;
-        context.globalAlpha = focusOpacity(0.12, style.focused, style.palette);
-        roundRect(context, chipX, y - chipHeight / 2, chipWidth, chipHeight, 7);
-        context.fill();
-        context.restore();
-
-        context.strokeStyle = color;
-        context.globalAlpha = focusOpacity(0.34, style.focused, style.palette);
-        context.lineWidth = 1.1;
-        context.beginPath();
-        context.moveTo(lineStartX, y);
-        context.lineTo(lineMidX, y);
-        context.lineTo(lineEndX, y);
-        context.stroke();
-
-        context.textAlign = side === "left" ? "left" : "right";
-        context.fillStyle = style.titleColor;
-        context.globalAlpha = focusOpacity(0.92, style.focused, style.palette);
-        context.font = `9px ${MONO_FONT}`;
-        context.fillText(
-          trimCanvasText(label, chipWidth - 16, 10),
-          textX,
-          y + 0.5,
-        );
+    const drawChips = (names: string[], side: "left" | "right", color: string) => {
+      const visible = names.slice(0, 3);
+      visible.forEach((label, i) => {
+        const y = slotsTop + slotGap * i;
+        const x = side === "left" ? leftX : rightX;
+        fillBox(ctx, x, y - 9, chipW, 18, 7, color, focusOpacity(0.12, style.focused));
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = focusOpacity(0.34, style.focused);
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(side === "left" ? x + chipW + 4 : cacheX + cacheW + 2, y);
+        ctx.lineTo(side === "left" ? cacheX - 2 : x - 4, y);
+        ctx.stroke();
+        drawText(ctx, trimText(label, chipW - 16, 10), side === "left" ? x + 8 : x + chipW - 8, y + 0.5, style.titleColor, focusOpacity(0.92, style.focused), `9px ${MONO}`, side);
       });
-
-      if (total > labels.length) {
-        const y = Math.min(slotsBottom + 10, footerTop - 8);
-        context.textAlign = side === "left" ? "left" : "right";
-        context.fillStyle = style.subColor;
-        context.globalAlpha = focusOpacity(0.76, style.focused, style.palette);
-        context.font = `8px ${MONO_FONT}`;
-        context.fillText(
-          `+${total - labels.length} more`,
-          side === "left" ? leftX + 4 : rightX + chipWidth - 4,
-          y,
-        );
+      if (names.length > visible.length) {
+        drawText(ctx, `+${names.length - visible.length} more`, side === "left" ? leftX + 4 : rightX + chipW - 4, Math.min(slotsBottom + 10, footerTop - 8), style.subColor, focusOpacity(0.76, style.focused), `8px ${MONO}`, side);
       }
     };
+    drawChips(lambdaNames, "left", fnColor);
+    drawChips(secretNames, "right", secColor);
 
-    drawRelationChip(visibleLambdaNames.slice(0, 3), "left", lambdaColor, lambdaNames.length);
-    drawRelationChip(visibleSecretNames.slice(0, 3), "right", secretColor, secretNames.length);
-
-    const metricWidth = Math.floor((panelWidth - 12) / 3);
+    const metricW = Math.floor((panelW - 12) / 3);
     const metricY = footerTop + 8;
-    const metrics = [
-      { color: lambdaColor, value: `${lambdaNames.length}`, label: "callers" },
-      { color: cacheColor, value: `${readsCount}`, label: "reads" },
-      { color: secretColor, value: `${secretNames.length}`, label: "secrets" },
-    ];
-
-    metrics.forEach((metric, index) => {
-      const cardX = bounds.left + paddingX + index * (metricWidth + 6);
-
-      context.save();
-      context.fillStyle = metric.color;
-      context.globalAlpha = focusOpacity(0.1, style.focused, style.palette);
-      roundRect(context, cardX, metricY, metricWidth, footerHeight - 8, 8);
-      context.fill();
-      context.restore();
-
-      context.textAlign = "center";
-      context.fillStyle = metric.color;
-      context.globalAlpha = focusOpacity(0.94, style.focused, style.palette);
-      context.font = `11px ${MONO_FONT}`;
-      context.fillText(metric.value, cardX + metricWidth / 2, metricY + 11);
-
-      context.fillStyle = style.subColor;
-      context.globalAlpha = focusOpacity(0.76, style.focused, style.palette);
-      context.font = `8px ${MONO_FONT}`;
-      context.fillText(metric.label, cardX + metricWidth / 2, metricY + 24);
+    [
+      { color: fnColor, value: `${lambdaNames.length}`, label: "callers" },
+      { color: extColor, value: `${model.traces.cacheActivity?.count ?? lambdaEdges.length}`, label: "reads" },
+      { color: secColor, value: `${secretNames.length}`, label: "secrets" },
+    ].forEach((m, i) => {
+      const x = b.left + padX + i * (metricW + 6);
+      fillBox(ctx, x, metricY, metricW, footerH - 8, 8, m.color, focusOpacity(0.1, style.focused));
+      drawText(ctx, m.value, x + metricW / 2, metricY + 11, m.color, focusOpacity(0.94, style.focused), `11px ${MONO}`, "center");
+      drawText(ctx, m.label, x + metricW / 2, metricY + 24, style.subColor, focusOpacity(0.76, style.focused), `8px ${MONO}`, "center");
     });
-
-    context.restore();
+    ctx.restore();
   }
 
-  function drawBucketStandardSummary(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    bounds: ReturnType<typeof nodeBounds>,
-    style: {
-      palette: TopologyCanvasPalette;
-      stroke: string;
-      fill: string;
-      titleColor: string;
-      subColor: string;
-      hovered: boolean;
-      focused: boolean;
-      time: number;
-    },
-    previewObjects: NonNullable<ConnectionNode["bucket"]>["previewObjects"],
-    paddingX: number,
-    startY: number,
-  ) {
-    const previewRows = (previewObjects ?? []).slice(0, node.size === "large" ? 4 : 3);
-    const panelTop = startY - 7;
-    const panelHeight = Math.max(
-      node.size === "large" ? 108 : 100,
-      bounds.bottom - panelTop - paddingX,
-    );
-    const panelWidth = bounds.right - bounds.left - paddingX * 2;
-    const headerY = panelTop + 15;
-    const itemSlots = Math.max(previewRows.length, node.size === "large" ? 4 : 3);
-    const itemsTop = panelTop + (node.size === "large" ? 42 : 46);
-    const itemsBottom = panelTop + panelHeight - 12;
-    const rowBandHeight = Math.max(
-      node.size === "large" ? 24 : 22,
-      (itemsBottom - itemsTop) / Math.max(1, itemSlots),
-    );
-    const rowHeight = Math.min(
-      node.size === "large" ? 28 : 24,
-      Math.max(node.size === "large" ? 22 : 20, rowBandHeight - 8),
-    );
-
-    context.save();
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.08, style.focused, style.palette);
-    roundRect(
-      context,
-      bounds.left + paddingX,
-      panelTop,
-      panelWidth,
-      panelHeight,
-      10,
-    );
-    context.fill();
-    context.restore();
-
-    context.textAlign = "left";
-    context.textBaseline = "middle";
-    context.fillStyle = style.subColor;
-    context.globalAlpha = focusOpacity(0.9, style.focused, style.palette);
-    context.font = `${node.size === "large" ? 11 : 10}px ${MONO_FONT}`;
-    context.fillText(
-      "Preview dataset",
-      bounds.left + paddingX + 10,
-      headerY,
-    );
-
-    context.textAlign = "right";
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.86, style.focused, style.palette);
-    context.fillText(
-      `${previewRows.length} recent`,
-      bounds.right - paddingX - 10,
-      headerY,
-    );
-
-    context.textAlign = "left";
-    context.fillStyle = style.titleColor;
-    context.globalAlpha = focusOpacity(0.92, style.focused, style.palette);
-    context.font = `${node.size === "large" ? 10 : 9}px ${MONO_FONT}`;
-    if (previewRows.length > 0) {
-      previewRows.forEach((object, index) => {
-        const itemTop = itemsTop + rowBandHeight * index + rowBandHeight / 2;
-
-        context.save();
-        context.fillStyle = style.stroke;
-        context.globalAlpha = focusOpacity(0.08, style.focused, style.palette);
-        roundRect(
-          context,
-          bounds.left + paddingX + 8,
-          itemTop - rowHeight / 2,
-          panelWidth - 16,
-          rowHeight,
-          8,
-        );
-        context.fill();
-        context.restore();
-
-        context.fillStyle = style.titleColor;
-        context.globalAlpha = focusOpacity(0.92, style.focused, style.palette);
-        context.fillText(
-          `${index + 1}. ${trimCanvasText(
-            bucketObjectLabel(object.key),
-            panelWidth - 84,
-            node.size === "large" ? 30 : 22,
-          )}`,
-          bounds.left + paddingX + 10,
-          itemTop,
-        );
-
-        context.textAlign = "right";
-        context.fillStyle = style.subColor;
-        context.globalAlpha = focusOpacity(0.8, style.focused, style.palette);
-        context.fillText(
-          formatBytes(object.size),
-          bounds.right - paddingX - 10,
-          itemTop,
-        );
-        context.textAlign = "left";
-      });
-      return;
-    }
-
-    const messageLines = splitCanvasTextLines(
-      "Switch to the recent artifacts or artifact grid view for a richer bucket preview.",
-      panelWidth - 20,
-      node.size === "large" ? 4 : 3,
-      node.size === "large" ? 34 : 28,
-    );
-    messageLines.forEach((line, index) => {
-      context.fillText(
-        line,
-        bounds.left + paddingX + 10,
-        itemsTop + 10 + index * 16,
-      );
-    });
-  }
-
-  function drawBucketRecentArtifacts(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    bounds: ReturnType<typeof nodeBounds>,
-    style: {
-      palette: TopologyCanvasPalette;
-      stroke: string;
-      fill: string;
-      titleColor: string;
-      subColor: string;
-      hovered: boolean;
-      focused: boolean;
-      time: number;
-    },
-    previewObjects: NonNullable<ConnectionNode["bucket"]>["previewObjects"],
-    paddingX: number,
-    startY: number,
-  ) {
-    const rows = (previewObjects ?? []).slice(0, node.size === "large" ? 4 : 3);
-    const rowHeight = node.size === "large" ? 26 : 22;
-    const rowWidth = bounds.right - bounds.left - paddingX * 2;
-
-    if (rows.length === 0) {
-      context.textAlign = "left";
-      context.textBaseline = "middle";
-      context.fillStyle = style.subColor;
-      context.globalAlpha = focusOpacity(0.88, style.focused, style.palette);
-      context.font = `10px ${MONO_FONT}`;
-      context.fillText(
-        "No recent artifacts available for this bucket yet.",
-        bounds.left + paddingX,
-        startY + 10,
-      );
-      return;
-    }
-
-    rows.forEach((object, index) => {
-      const rowTop = startY + index * (rowHeight + 7);
-
-      context.save();
-      context.fillStyle = style.stroke;
-      context.globalAlpha = focusOpacity(0.08, style.focused, style.palette);
-      roundRect(context, bounds.left + paddingX, rowTop, rowWidth, rowHeight, 9);
-      context.fill();
-      context.restore();
-
-      context.textBaseline = "middle";
-      context.textAlign = "left";
-      context.fillStyle = style.titleColor;
-      context.globalAlpha = focusOpacity(0.94, style.focused, style.palette);
-      context.font = `${node.size === "large" ? 10 : 9}px ${MONO_FONT}`;
-      context.fillText(
-        trimCanvasText(
-          bucketObjectLabel(object.key),
-          rowWidth - 78,
-          node.size === "large" ? 24 : 18,
-        ),
-        bounds.left + paddingX + 10,
-        rowTop + rowHeight / 2,
-      );
-
-      context.textAlign = "right";
-      context.fillStyle = style.subColor;
-      context.globalAlpha = focusOpacity(0.82, style.focused, style.palette);
-      context.fillText(
-        formatBytes(object.size),
-        bounds.right - paddingX - 10,
-        rowTop + rowHeight / 2,
-      );
-    });
-  }
-
-  function drawBucketArtifactGrid(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    bounds: ReturnType<typeof nodeBounds>,
-    style: {
-      palette: TopologyCanvasPalette;
-      stroke: string;
-      fill: string;
-      titleColor: string;
-      subColor: string;
-      hovered: boolean;
-      focused: boolean;
-      time: number;
-    },
-    previewObjects: NonNullable<ConnectionNode["bucket"]>["previewObjects"],
-    paddingX: number,
-    startY: number,
-  ) {
-    const gridTop = startY;
-    const gridBottom = bounds.bottom - paddingX;
-    const gridLeft = bounds.left + paddingX;
-    const gridRight = bounds.right - paddingX;
-    const gridWidth = gridRight - gridLeft;
-    const gridHeight = gridBottom - gridTop;
-    const columns = node.size === "large" ? 6 : 5;
-    const rows = node.size === "large" ? 5 : 4;
-    const slots = columns * rows;
-    const gap = node.size === "large" ? 8 : 7;
-    const cellWidth = Math.max(
-      14,
-      (gridWidth - gap * (columns - 1)) / columns,
-    );
-    const cellHeight = Math.max(
-      14,
-      (gridHeight - gap * (rows - 1)) / rows,
-    );
-    const filledCount = Math.min(previewObjects?.length ?? 0, slots);
-
-    context.save();
-    context.fillStyle = style.stroke;
-    context.globalAlpha = focusOpacity(0.06, style.focused, style.palette);
-    roundRect(
-      context,
-      gridLeft - 4,
-      gridTop - 4,
-      gridWidth + 8,
-      gridHeight + 8,
-      12,
-    );
-    context.fill();
-    context.restore();
-
-    for (let index = 0; index < slots; index += 1) {
-      const object = (previewObjects ?? [])[index];
-      const col = index % columns;
-      const row = Math.floor(index / columns);
-      const x = gridLeft + col * (cellWidth + gap);
-      const y = gridTop + row * (cellHeight + gap);
-      const isFilled = index < filledCount;
-
-      context.save();
-      context.fillStyle = isFilled
-        ? bucketArtifactColor(object?.contentType ?? "", style.palette)
-        : style.palette.mutedForeground;
-      context.globalAlpha = isFilled ? 0.88 : 0.14;
-      roundRect(
-        context,
-        x,
-        y,
-        cellWidth,
-        cellHeight,
-        Math.min(8, Math.min(cellWidth, cellHeight) * 0.22),
-      );
-      context.fill();
-
-      if (isFilled) {
-        context.strokeStyle = style.fill;
-        context.globalAlpha = 0.22;
-        context.lineWidth = 1;
-        context.stroke();
-      }
-      context.restore();
-    }
-  }
-
-  function bucketObjectLabel(key: string): string {
-    const segments = key.split("/").filter(Boolean);
-    return segments[segments.length - 1] ?? key;
-  }
-
-  function compactTimestamp(value: string): string {
-    const normalized = value?.trim();
-    if (!normalized) return "recently";
-    const [datePart, timePartRaw = ""] = normalized.replace("Z", "").split("T");
-    const timePart = timePartRaw.slice(0, 5);
-    return timePart ? `${datePart} ${timePart}` : datePart;
-  }
-
-  function compactScheduleTime(value?: string): string {
-    if (!value) return "pending";
-    return compactTimestamp(value);
-  }
-
-  function normalizeExternalKindLabel(kind: string): string {
-    switch (kind?.toLowerCase()) {
-      case "postgres":
-      case "postgresql":
-        return "PostgreSQL";
-      case "mysql":
-        return "MySQL";
-      case "redis":
-        return "Redis";
-      case "mongodb":
-      case "mongo":
-        return "MongoDB";
-      case "http":
-      case "https":
-        return "HTTP";
-      case "docker":
-        return "Docker";
-      default:
-        return kind || "External";
-    }
-  }
-
-  function trimCanvasText(text: string, width: number, approxChars: number): string {
-    const maxChars = Math.max(6, Math.min(approxChars, Math.floor(width / 6.5)));
-    return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
-  }
-
-  function splitCanvasTextLines(
-    text: string,
-    width: number,
-    maxLines: number,
-    approxChars: number,
-  ): string[] {
-    const maxChars = Math.max(10, Math.min(approxChars, Math.floor(width / 6.5)));
-    const words = text.split(/\s+/).filter(Boolean);
-    const lines: string[] = [];
-    let currentLine = "";
-
-    for (const word of words) {
-      const nextLine = currentLine ? `${currentLine} ${word}` : word;
-      if (nextLine.length <= maxChars) {
-        currentLine = nextLine;
-        continue;
-      }
-
-      if (currentLine) {
-        lines.push(currentLine);
-      } else {
-        lines.push(trimCanvasText(word, width, maxChars));
-      }
-
-      currentLine = word;
-      if (lines.length === maxLines - 1) break;
-    }
-
-    if (lines.length < maxLines && currentLine) {
-      lines.push(currentLine);
-    }
-
-    if (lines.length > maxLines) {
-      return lines.slice(0, maxLines);
-    }
-
-    if (words.length > 0 && lines.length === maxLines) {
-      lines[maxLines - 1] = trimCanvasText(lines[maxLines - 1], width, maxChars);
-    }
-
-    return lines;
-  }
-
-  function bucketArtifactColor(
-    contentType: string,
-    palette: TopologyCanvasPalette,
-  ): string {
-    if (contentType.startsWith("image/")) return palette.chart4;
-    if (contentType.includes("json")) return palette.chart5;
-    if (contentType.startsWith("text/")) return palette.primary;
-    if (contentType.includes("pdf") || contentType.includes("zip")) return palette.warning;
-    return palette.chart2;
-  }
-
-  function drawPlacementConfirmation(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    palette: TopologyCanvasPalette,
-    time: number,
-  ) {
+  function drawPlacementConfirmation(ctx: CanvasRenderingContext2D, node: ConnectionNode, time: number) {
     if (!placementConfirmation) return;
-
-    const now = typeof performance !== "undefined" ? performance.now() : time;
-    const elapsed = now - placementConfirmation.startedAt;
+    const elapsed = (typeof performance !== "undefined" ? performance.now() : time) - placementConfirmation.startedAt;
     if (elapsed < 0 || elapsed > placementConfirmation.durationMs) return;
-
-    const flashDuration =
-      placementConfirmation.durationMs / placementConfirmation.flashes;
-    const cycleProgress = (elapsed % flashDuration) / flashDuration;
-    const pulseWindow = 0.56;
-    if (cycleProgress > pulseWindow) return;
-
-    const pulse = Math.sin((cycleProgress / pulseWindow) * Math.PI);
-    const bounds = nodeBounds(node);
+    const cycle = (elapsed % (placementConfirmation.durationMs / placementConfirmation.flashes)) / (placementConfirmation.durationMs / placementConfirmation.flashes);
+    if (cycle > 0.56) return;
+    const pulse = Math.sin((cycle / 0.56) * Math.PI);
+    const b = nodeBounds(node);
     const inset = 3 + pulse * 2;
-
-    context.save();
-    context.strokeStyle = palette.warning;
-    context.globalAlpha = 0.18 + pulse * 0.38;
-    context.lineWidth = 1.4 + pulse * 0.8;
-    context.shadowColor = palette.warning;
-    context.shadowBlur = 5 + pulse * 5;
-    roundRect(
-      context,
-      bounds.left - inset,
-      bounds.top - inset,
-      bounds.right - bounds.left + inset * 2,
-      bounds.bottom - bounds.top + inset * 2,
-      node.kind === "extension" ? 11 : 10,
-    );
-    context.stroke();
-    context.restore();
+    ctx.save();
+    ctx.strokeStyle = palette.warning;
+    ctx.globalAlpha = 0.18 + pulse * 0.38;
+    ctx.lineWidth = 1.4 + pulse * 0.8;
+    ctx.shadowColor = palette.warning;
+    ctx.shadowBlur = 5 + pulse * 5;
+    ctx.beginPath();
+    ctx.roundRect(b.left - inset, b.top - inset, b.right - b.left + inset * 2, b.bottom - b.top + inset * 2, node.kind === "extension" ? 11 : 10);
+    ctx.stroke();
+    ctx.restore();
   }
 
-  function drawActiveDragBorder(
-    context: CanvasRenderingContext2D,
-    node: ConnectionNode,
-    palette: TopologyCanvasPalette,
-    now: number,
-  ) {
-    const bounds = nodeBounds(node);
-    const pulseAlpha = palette.isDark
-      ? 0.42 + 0.12 * (0.5 + 0.5 * Math.sin(now / 520))
-      : 0.58 + 0.1 * (0.5 + 0.5 * Math.sin(now / 520));
-    const stroke =
-      node.kind === "infra"
-        ? palette.warning
-        : kindColor(node.kind, palette);
-
-    context.save();
-    context.strokeStyle = stroke;
-    context.globalAlpha = pulseAlpha;
-    context.lineWidth = 1.5;
-    context.setLineDash([7, 5]);
-    context.lineDashOffset = -(now / 95);
-    roundRect(
-      context,
-      bounds.left - 5,
-      bounds.top - 5,
-      bounds.right - bounds.left + 10,
-      bounds.bottom - bounds.top + 10,
-      10,
-    );
-    context.stroke();
-    context.restore();
-  }
-
-  function roundRect(
-    context: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    radius: number,
-  ) {
-    context.beginPath();
-    context.moveTo(x + radius, y);
-    context.lineTo(x + width - radius, y);
-    context.quadraticCurveTo(x + width, y, x + width, y + radius);
-    context.lineTo(x + width, y + height - radius);
-    context.quadraticCurveTo(x + width, y + height, x + width - radius, y + height);
-    context.lineTo(x + radius, y + height);
-    context.quadraticCurveTo(x, y + height, x, y + height - radius);
-    context.lineTo(x, y + radius);
-    context.quadraticCurveTo(x, y, x + radius, y);
-    context.closePath();
+  function drawActiveDragBorder(ctx: CanvasRenderingContext2D, node: ConnectionNode, now: number) {
+    const b = nodeBounds(node);
+    const wave = 0.5 + 0.5 * Math.sin(now / 520);
+    ctx.save();
+    ctx.strokeStyle = node.kind === "infra" ? palette.warning : kindColor(node.kind, palette);
+    ctx.globalAlpha = palette.isDark ? 0.42 + 0.12 * wave : 0.58 + 0.1 * wave;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([7, 5]);
+    ctx.lineDashOffset = -(now / 95);
+    ctx.beginPath();
+    ctx.roundRect(b.left - 5, b.top - 5, b.right - b.left + 10, b.bottom - b.top + 10, 10);
+    ctx.stroke();
+    ctx.restore();
   }
 </script>
 

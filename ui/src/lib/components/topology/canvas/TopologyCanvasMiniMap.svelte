@@ -1,28 +1,15 @@
 <script lang="ts">
-  import {
-    nodeBounds,
-    type TopologyGraphModel,
-    type ViewportTransform,
-  } from "../topology-connection-model";
-  import {
-    infraKindColor,
-    kindColor,
-    type TopologyCanvasPalette,
-  } from "../topology-canvas-theme";
+  import { nodeBounds, type TopologyGraphModel, type ViewportTransform } from "../topology-connection-model";
+  import { infraKindColor, kindColor, type TopologyCanvasPalette } from "../topology-canvas-theme";
   import type { ConnectionNode } from "../types";
 
-  const MINI_MAP_WIDTH = 220;
-  const MINI_MAP_HEIGHT = 132;
-  const MINI_MAP_PADDING = 10;
+  const W = 220;
+  const H = 132;
+  const PAD = 10;
+  const PLOT_W = W - PAD * 2;
+  const PLOT_H = H - PAD * 2;
 
-  let {
-    model,
-    palette,
-    viewportTransform,
-    viewportWidth,
-    viewportHeight,
-    onFocusCanvas = (_x: number, _y: number) => {},
-  }: {
+  let { model, palette, viewportTransform, viewportWidth, viewportHeight, onFocusCanvas = (_x: number, _y: number) => {} }: {
     model: TopologyGraphModel;
     palette: TopologyCanvasPalette;
     viewportTransform: ViewportTransform;
@@ -31,10 +18,10 @@
     onFocusCanvas?: (x: number, y: number) => void;
   } = $props();
 
-  const plotWidth = MINI_MAP_WIDTH - MINI_MAP_PADDING * 2;
-  const plotHeight = MINI_MAP_HEIGHT - MINI_MAP_PADDING * 2;
-
   let miniMapElement = $state<HTMLDivElement | null>(null);
+  const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+  const mx = (x: number) => PAD + (x / model.canvasSize.width) * PLOT_W;
+  const my = (y: number) => PAD + (y / model.canvasSize.height) * PLOT_H;
 
   const allNodes = $derived(
     model.allNodes.map((node) => ({
@@ -49,68 +36,42 @@
   );
 
   const allEdges = $derived(
-    model.allEdges.map((edge, index) => ({
+    model.allEdges.map((edge, i) => ({
       edge,
-      miniMapKey: `${edge.from.kind}:${edge.from.id}→${edge.to.kind}:${edge.to.id}:${index}`,
+      key: `${edge.from.kind}:${edge.from.id}→${edge.to.kind}:${edge.to.id}:${i}`,
     })),
   );
 
   const visibleRect = $derived.by(() => {
-    const cw = model.canvasSize.width;
-    const ch = model.canvasSize.height;
-    const left = clamp((0 - viewportTransform.offsetX) / viewportTransform.scale, 0, cw);
-    const top = clamp((0 - viewportTransform.offsetY) / viewportTransform.scale, 0, ch);
-    const right = clamp(
-      (viewportWidth - viewportTransform.offsetX) / viewportTransform.scale,
-      0,
-      cw,
-    );
-    const bottom = clamp(
-      (viewportHeight - viewportTransform.offsetY) / viewportTransform.scale,
-      0,
-      ch,
-    );
-    return { left, top, right, bottom };
+    const { width: cw, height: ch } = model.canvasSize;
+    const { scale, offsetX, offsetY } = viewportTransform;
+    return {
+      left: clamp(-offsetX / scale, 0, cw),
+      top: clamp(-offsetY / scale, 0, ch),
+      right: clamp((viewportWidth - offsetX) / scale, 0, cw),
+      bottom: clamp((viewportHeight - offsetY) / scale, 0, ch),
+    };
   });
 
   const showMiniMap = $derived(
     model.hasData &&
-      (visibleRect.left > 1 ||
-        visibleRect.top > 1 ||
-        visibleRect.right < model.canvasSize.width - 1 ||
-        visibleRect.bottom < model.canvasSize.height - 1),
+      (visibleRect.left > 1 || visibleRect.top > 1 ||
+        visibleRect.right < model.canvasSize.width - 1 || visibleRect.bottom < model.canvasSize.height - 1),
   );
-
-  function minimapX(x: number): number {
-    return MINI_MAP_PADDING + (x / model.canvasSize.width) * plotWidth;
-  }
-
-  function minimapY(y: number): number {
-    return MINI_MAP_PADDING + (y / model.canvasSize.height) * plotHeight;
-  }
 
   function handlePointerDown(event: PointerEvent) {
     if (!miniMapElement) return;
     const rect = miniMapElement.getBoundingClientRect();
-    const localX = clamp(event.clientX - rect.left, MINI_MAP_PADDING, MINI_MAP_PADDING + plotWidth);
-    const localY = clamp(event.clientY - rect.top, MINI_MAP_PADDING, MINI_MAP_PADDING + plotHeight);
-    onFocusCanvas(
-      ((localX - MINI_MAP_PADDING) / plotWidth) * model.canvasSize.width,
-      ((localY - MINI_MAP_PADDING) / plotHeight) * model.canvasSize.height,
-    );
-  }
-
-  function clamp(value: number, min: number, max: number): number {
-    return Math.min(max, Math.max(min, value));
+    const lx = clamp(event.clientX - rect.left, PAD, PAD + PLOT_W);
+    const ly = clamp(event.clientY - rect.top, PAD, PAD + PLOT_H);
+    onFocusCanvas(((lx - PAD) / PLOT_W) * model.canvasSize.width, ((ly - PAD) / PLOT_H) * model.canvasSize.height);
   }
 
   function minimapNodeRect(node: ConnectionNode) {
-    const bounds = nodeBounds(node);
-    const x = minimapX(bounds.left);
-    const y = minimapY(bounds.top);
-    const width = Math.max(4, minimapX(bounds.right) - minimapX(bounds.left));
-    const height = Math.max(3, minimapY(bounds.bottom) - minimapY(bounds.top));
-    return { x, y, width, height };
+    const b = nodeBounds(node);
+    const x = mx(b.left);
+    const y = my(b.top);
+    return { x, y, width: Math.max(4, mx(b.right) - x), height: Math.max(3, my(b.bottom) - y) };
   }
 </script>
 
@@ -123,67 +84,23 @@
     aria-label="Mini-map"
     onpointerdown={handlePointerDown}
   >
-    <svg
-      width={MINI_MAP_WIDTH}
-      height={MINI_MAP_HEIGHT}
-      viewBox={`0 0 ${MINI_MAP_WIDTH} ${MINI_MAP_HEIGHT}`}
-      class="block"
-    >
-      <rect
-        x={0.5}
-        y={0.5}
-        width={MINI_MAP_WIDTH - 1}
-        height={MINI_MAP_HEIGHT - 1}
-        rx={16}
-        fill={palette.popover}
-        fill-opacity={0.82}
-        stroke={palette.border}
-      />
-
-      {#each allEdges as { edge, miniMapKey } (miniMapKey)}
+    <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} class="block">
+      <rect x={0.5} y={0.5} width={W - 1} height={H - 1} rx={16} fill={palette.popover} fill-opacity={0.82} stroke={palette.border} />
+      {#each allEdges as { edge, key } (key)}
         <line
-          x1={minimapX(edge.from.x)}
-          y1={minimapY(edge.from.y)}
-          x2={minimapX(edge.to.x)}
-          y2={minimapY(edge.to.y)}
-          stroke={palette.mutedForeground}
-          stroke-opacity={palette.isDark ? 0.26 : 0.18}
-          stroke-width={1}
-          stroke-linecap="round"
+          x1={mx(edge.from.x)} y1={my(edge.from.y)} x2={mx(edge.to.x)} y2={my(edge.to.y)}
+          stroke={palette.mutedForeground} stroke-opacity={palette.isDark ? 0.26 : 0.18} stroke-width={1} stroke-linecap="round"
         />
       {/each}
-
       {#each allNodes as { node, stroke } (`${node.kind}:${node.id}`)}
-        {@const rect = minimapNodeRect(node)}
-        <rect
-          x={rect.x}
-          y={rect.y}
-          width={rect.width}
-          height={rect.height}
-          rx={3}
-          fill={palette.background}
-          fill-opacity={0.95}
-          stroke={stroke}
-          stroke-width={1.2}
-        />
+        {@const r = minimapNodeRect(node)}
+        <rect x={r.x} y={r.y} width={r.width} height={r.height} rx={3} fill={palette.background} fill-opacity={0.95} {stroke} stroke-width={1.2} />
       {/each}
-
       <rect
-        x={minimapX(visibleRect.left)}
-        y={minimapY(visibleRect.top)}
-        width={Math.max(
-          14,
-          minimapX(visibleRect.right) - minimapX(visibleRect.left),
-        )}
-        height={Math.max(
-          10,
-          minimapY(visibleRect.bottom) - minimapY(visibleRect.top),
-        )}
-        rx={8}
-        fill={palette.warning}
-        fill-opacity={0.08}
-        stroke={palette.warning}
-        stroke-width={1.3}
+        x={mx(visibleRect.left)} y={my(visibleRect.top)}
+        width={Math.max(14, mx(visibleRect.right) - mx(visibleRect.left))}
+        height={Math.max(10, my(visibleRect.bottom) - my(visibleRect.top))}
+        rx={8} fill={palette.warning} fill-opacity={0.08} stroke={palette.warning} stroke-width={1.3}
       />
     </svg>
   </div>

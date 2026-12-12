@@ -12,22 +12,11 @@
   let error = $state("");
 
   async function toggle() {
-    if (visible) {
-      visible = false;
-      variables = null;
-      return;
-    }
-    loading = true;
-    error = "";
-    try {
-      const result = await fetchFunctionEnvironment(name);
-      variables = result.variables;
-      visible = true;
-    } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to load environment variables";
-    } finally {
-      loading = false;
-    }
+    if (visible) { visible = false; variables = null; return; }
+    loading = true; error = "";
+    try { variables = (await fetchFunctionEnvironment(name)).variables; visible = true; }
+    catch (err) { error = err instanceof Error ? err.message : "Failed to load environment variables"; }
+    finally { loading = false; }
   }
 </script>
 
@@ -41,20 +30,14 @@
   {/snippet}
 
   {#if error}<p class="error" role="alert">{error}</p>{/if}
-  {#if keys.length === 0}
+  {#if !keys.length}
     <p class="empty">No environment variables configured.</p>
   {:else}
     <dl class="variables">
       {#each keys as key (key)}
         <div class="row">
           <dt>{key}</dt>
-          <dd>
-            {#if visible && variables}
-              <code>{variables[key] === "" ? "(empty)" : (variables[key] ?? "(removed)")}</code>
-            {:else}
-              <span class="masked" aria-label="Value hidden">••••••••</span>
-            {/if}
-          </dd>
+          <dd>{#if visible && variables}<code>{variables[key] === "" ? "(empty)" : (variables[key] ?? "(removed)")}</code>{:else}<span class="masked" aria-label="Value hidden">••••••••</span>{/if}</dd>
         </div>
       {/each}
     </dl>

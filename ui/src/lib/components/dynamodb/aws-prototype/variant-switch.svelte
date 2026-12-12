@@ -1,5 +1,4 @@
 <script lang="ts">
-  // Variant A: one place at a time. The whole section becomes AWS.
   import SectionHeader from "#lib/components/sections/section-header.svelte";
   import RcListRow from "#lib/components/rack/rc-list-row.svelte";
   import AwsBar from "./aws-bar.svelte";
@@ -95,11 +94,7 @@
   .tabs button:hover, .seg button:hover { color: var(--text-primary); }
   .tabs [aria-pressed="true"] { color: var(--text-primary); background: var(--bg-element); border-color: var(--border-default); }
   .seg { position: relative; display: grid; grid-template-columns: 64px 64px; padding: 2px; border: 1px solid var(--border-default); border-radius: 8px; }
-  .seg::before {
-    content: ""; position: absolute; inset: 2px auto 2px 2px; width: 64px; border-radius: 6px;
-    background: color-mix(in srgb, var(--accent-green) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent-green) 45%, transparent);
-    transition: transform 240ms var(--ease-snappy);
-  }
+  .seg::before { content: ""; position: absolute; inset: 2px auto 2px 2px; width: 64px; border-radius: 6px; background: color-mix(in srgb, var(--accent-green) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent-green) 45%, transparent); transition: transform 240ms var(--ease-snappy); }
   .seg[data-side="aws"]::before { transform: translateX(64px); }
   .seg button { position: relative; padding: 0; }
   .seg [aria-pressed="true"] { color: var(--accent-green); }

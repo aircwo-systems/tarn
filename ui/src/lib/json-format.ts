@@ -1,27 +1,4 @@
-function formatJSONOrNull(value: string): string | null {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-
-  try {
-    return JSON.stringify(JSON.parse(trimmed), null, 2);
-  } catch {
-    return null;
-  }
-}
-
-export function isJSONContentType(contentType: string): boolean {
-  const normalized = contentType.toLowerCase();
-  return normalized.includes("/json") || normalized.includes("+json");
-}
-
-export function escapeHTML(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-export interface SyntaxToken {
-  text: string;
-  style?: string;
-}
+export interface SyntaxToken { text: string; style?: string }
 
 export const H = {
   key: "color:var(--lh-key)",
@@ -32,298 +9,144 @@ export const H = {
   str: "color:var(--lh-str-json)",
 };
 
-const PUNCT_CHARS = new Set([
-  ":", ";", ",", "{", "}", "[", "]", "(", ")", "\"", "'", "`",
-  "=", "<", ">", "&", "|", "/", "\\", "+", "-", "*",
-]);
+const PUNCT_CHARS = new Set([":", ";", ",", "{", "}", "[", "]", "(", ")", '"', "'", "`", "=", "<", ">", "&", "|", "/", "\\", "+", "-", "*"]);
+const TERM_RE = /(?:(?:(?:"(?:[^"\\]|\\.)*")|[^\s:=]+)\s*[:=]\s*(?:(?:"(?:[^"\\]|\\.)*")|\S+))|(?:"(?:[^"\\]|\\.)*")|\S+/g;
 
-const TERM_RE =
-  /(?:(?:(?:"(?:[^"\\]|\\.)*")|[^\s:=]+)\s*[:=]\s*(?:(?:"(?:[^"\\]|\\.)*")|\S+))|(?:"(?:[^"\\]|\\.)*")|\S+/g;
+export const isJSONContentType = (ct: string) => {
+  const n = ct.toLowerCase();
+  return n.includes("/json") || n.includes("+json");
+};
 
-/**
- * Splits a filter pattern into individual terms, respecting quotes and key-value constructs.
- */
-export function splitFilterTerms(pattern: string): string[] {
-  if (!pattern || !pattern.trim()) return [];
-  const matches = pattern.match(TERM_RE);
-  return matches ? matches.map((s) => s.trim()).filter(Boolean) : [];
-}
+export const escapeHTML = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-/**
- * Formats selected text appropriately for appending to a filter pattern.
- * If text contains spaces and is not already quoted or a key-value pair, it is quoted.
- */
+export const splitFilterTerms = (pattern: string) =>
+  pattern.trim() ? (pattern.match(TERM_RE)?.map((s) => s.trim()).filter(Boolean) ?? []) : [];
+
 export function formatFilterTerm(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed) return "";
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
-  ) {
-    return trimmed;
-  }
-  if (/[:=]/.test(trimmed)) {
-    return trimmed;
-  }
-  if (/\s/.test(trimmed)) {
-    return `"${trimmed.replace(/"/g, '\\"')}"`;
-  }
-  return trimmed;
+  const t = text.trim();
+  if (!t) return "";
+  if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) return t;
+  if (/[:=]/.test(t)) return t;
+  return /\s/.test(t) ? `"${t.replace(/"/g, '\\"')}"` : t;
 }
 
 function compileTermRegexSource(term: string): string | null {
   const p = term.trim();
   if (!p) return null;
-
-  let inner = p;
-  let hasOuterQuotes = false;
-  if (
-    inner.startsWith('"') &&
-    inner.endsWith('"') &&
-    inner.length >= 2 &&
-    !inner.slice(1, -1).includes('"')
-  ) {
-    inner = inner.slice(1, -1);
-    hasOuterQuotes = true;
-  }
-
-  const rawTokens = inner.split(/(\s+)/);
-  const regexParts: string[] = [];
-
-  for (let i = 0; i < rawTokens.length; i++) {
-    const tok = rawTokens[i];
-    if (/^\s+$/.test(tok)) {
-      const prevTok = i > 0 ? rawTokens[i - 1] : "";
-      const nextTok = i + 1 < rawTokens.length ? rawTokens[i + 1] : "";
-      const prevPunct = prevTok.length > 0 && PUNCT_CHARS.has(prevTok[prevTok.length - 1]);
-      const nextPunct = nextTok.length > 0 && PUNCT_CHARS.has(nextTok[0]);
-      if (prevPunct || nextPunct) {
-        regexParts.push("\\s*");
-      } else {
-        regexParts.push("\\s+");
+  const quoted = p.startsWith('"') && p.endsWith('"') && p.length >= 2 && !p.slice(1, -1).includes('"');
+  const rawTokens = (quoted ? p.slice(1, -1) : p).split(/(\s+)/);
+  const body = rawTokens
+    .map((tok, i) => {
+      if (/^\s+$/.test(tok)) {
+        const prev = rawTokens[i - 1] ?? "";
+        const next = rawTokens[i + 1] ?? "";
+        return (prev && PUNCT_CHARS.has(prev.at(-1)!)) || (next && PUNCT_CHARS.has(next[0])) ? "\\s*" : "\\s+";
       }
-    } else {
-      let escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      escaped = escaped.replace(/([:=,])/g, "\\s*$1\\s*");
-      regexParts.push(escaped);
-    }
-  }
-
-  const body = regexParts.join("");
-  return hasOuterQuotes ? `"?${body}"?` : body;
+      return tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/([:=,])/g, "\\s*$1\\s*");
+    })
+    .join("");
+  return quoted ? `"?${body}"?` : body;
 }
 
-/**
- * Builds a RegExp from a search pattern that matches case-insensitively and
- * tolerates whitespace variations, supporting multiple terms with OR matching
- * for syntax highlighting across tokens.
- */
 export function buildFlexiblePatternRegex(pattern: string): RegExp | null {
-  const terms = splitFilterTerms(pattern);
-  if (terms.length === 0) return null;
-
-  const sources = terms
-    .map(compileTermRegexSource)
-    .filter((s): s is string => Boolean(s));
-  if (sources.length === 0) return null;
-
+  const sources = splitFilterTerms(pattern).map(compileTermRegexSource).filter((s): s is string => Boolean(s));
+  if (!sources.length) return null;
   try {
-    if (sources.length === 1) {
-      return new RegExp(sources[0], "gi");
-    }
-    return new RegExp(`(?:${sources.join("|")})`, "gi");
+    return new RegExp(sources.length === 1 ? sources[0] : `(?:${sources.join("|")})`, "gi");
   } catch {
     return null;
   }
 }
 
-/**
- * Escape HTML and wrap all case-insensitive occurrences of pattern in <mark class="log-search-match">,
- * tolerating whitespace differences and highlighting multiple search terms.
- */
 export function highlightSearchText(text: string, pattern?: string): string {
-  if (!pattern || !pattern.trim()) return escapeHTML(text);
-  const rx = buildFlexiblePatternRegex(pattern);
+  const rx = pattern?.trim() ? buildFlexiblePatternRegex(pattern) : null;
   if (!rx) return escapeHTML(text);
-
-  let result = "";
-  let lastIdx = 0;
-  let m: RegExpExecArray | null;
-
-  while ((m = rx.exec(text)) !== null) {
-    if (m.index > lastIdx) {
-      result += escapeHTML(text.slice(lastIdx, m.index));
-    }
-    result += `<mark class="log-search-match">${escapeHTML(m[0])}</mark>`;
-    lastIdx = m.index + m[0].length;
-    if (m[0].length === 0) {
-      rx.lastIndex++;
-    }
+  let out = "";
+  let last = 0;
+  for (let m: RegExpExecArray | null; (m = rx.exec(text)) !== null; ) {
+    if (m.index > last) out += escapeHTML(text.slice(last, m.index));
+    out += `<mark class="log-search-match">${escapeHTML(m[0])}</mark>`;
+    last = m.index + m[0].length;
+    if (!m[0].length) rx.lastIndex++;
   }
-  if (lastIdx < text.length) {
-    result += escapeHTML(text.slice(lastIdx));
-  }
-  return result;
+  return last < text.length ? out + escapeHTML(text.slice(last)) : out;
 }
 
-/**
- * Render a line's syntax tokens to HTML, preserving syntax styles while
- * highlighting search pattern matches across or within tokens.
- */
-export function renderTokensWithHighlight(
-  tokens: SyntaxToken[],
-  pattern?: string,
-): string {
-  if (!pattern || !pattern.trim()) {
-    let out = "";
-    for (const token of tokens) {
-      if (!token.text) continue;
-      const escaped = escapeHTML(token.text);
-      out += token.style ? `<span style="${token.style}">${escaped}</span>` : escaped;
-    }
-    return out;
-  }
+const renderPlainTokens = (tokens: SyntaxToken[]) =>
+  tokens.map((t) => (!t.text ? "" : t.style ? `<span style="${t.style}">${escapeHTML(t.text)}</span>` : escapeHTML(t.text))).join("");
 
+export function renderTokensWithHighlight(tokens: SyntaxToken[], pattern?: string): string {
+  const rx = pattern?.trim() ? buildFlexiblePatternRegex(pattern) : null;
+  if (!rx) return renderPlainTokens(tokens);
   const fullLine = tokens.map((t) => t.text).join("");
-  const rx = buildFlexiblePatternRegex(pattern);
-  if (!rx) {
-    let out = "";
-    for (const token of tokens) {
-      if (!token.text) continue;
-      const escaped = escapeHTML(token.text);
-      out += token.style ? `<span style="${token.style}">${escaped}</span>` : escaped;
-    }
-    return out;
+  const ranges: [number, number][] = [];
+  for (let m: RegExpExecArray | null; (m = rx.exec(fullLine)) !== null; ) {
+    ranges.push([m.index, m.index + m[0].length]);
+    if (!m[0].length) rx.lastIndex++;
   }
-
-  const matchRanges: [number, number][] = [];
-  let m: RegExpExecArray | null;
-  while ((m = rx.exec(fullLine)) !== null) {
-    matchRanges.push([m.index, m.index + m[0].length]);
-    if (m[0].length === 0) {
-      rx.lastIndex++;
-    }
-  }
-
-  if (matchRanges.length === 0) {
-    let out = "";
-    for (const token of tokens) {
-      if (!token.text) continue;
-      const escaped = escapeHTML(token.text);
-      out += token.style ? `<span style="${token.style}">${escaped}</span>` : escaped;
-    }
-    return out;
-  }
+  if (!ranges.length) return renderPlainTokens(tokens);
 
   let out = "";
-  let linePos = 0;
-
+  let pos = 0;
   for (const token of tokens) {
     if (!token.text) continue;
-    const tokenStart = linePos;
-    const tokenEnd = linePos + token.text.length;
-    linePos = tokenEnd;
-
-    let tokenHtml = "";
+    const start = pos;
+    const end = (pos += token.text.length);
+    let html = "";
     let offset = 0;
-
-    for (const [mStart, mEnd] of matchRanges) {
-      if (mEnd <= tokenStart || mStart >= tokenEnd) continue;
-      const startInToken = Math.max(0, mStart - tokenStart);
-      const endInToken = Math.min(token.text.length, mEnd - tokenStart);
-
-      if (startInToken > offset) {
-        tokenHtml += escapeHTML(token.text.slice(offset, startInToken));
-      }
-      tokenHtml += `<mark class="log-search-match">${escapeHTML(token.text.slice(startInToken, endInToken))}</mark>`;
-      offset = endInToken;
+    for (const [mStart, mEnd] of ranges) {
+      if (mEnd <= start || mStart >= end) continue;
+      const s = Math.max(0, mStart - start);
+      const e = Math.min(token.text.length, mEnd - start);
+      if (s > offset) html += escapeHTML(token.text.slice(offset, s));
+      html += `<mark class="log-search-match">${escapeHTML(token.text.slice(s, e))}</mark>`;
+      offset = e;
     }
-
-    if (offset < token.text.length) {
-      tokenHtml += escapeHTML(token.text.slice(offset));
-    }
-
-    out += token.style ? `<span style="${token.style}">${tokenHtml}</span>` : tokenHtml;
+    if (offset < token.text.length) html += escapeHTML(token.text.slice(offset));
+    out += token.style ? `<span style="${token.style}">${html}</span>` : html;
   }
-
   return out;
 }
 
-function tokenizeJSONValue(
-  raw: string,
-  tokens: SyntaxToken[],
-): void {
+function tokenizeJSONValue(raw: string, tokens: SyntaxToken[]) {
   const hasComma = raw.endsWith(",");
-  const value = hasComma ? raw.slice(0, -1) : raw;
-
-  if (value === "null") {
-    tokens.push({ text: value, style: H.null_ });
-  } else if (value === "true" || value === "false") {
-    tokens.push({ text: value, style: H.bool });
-  } else if (/^-?\d+(\.\d+)?([Ee][+-]?\d+)?$/.test(value)) {
-    tokens.push({ text: value, style: H.num });
-  } else if (value === "{" || value === "[") {
-    tokens.push({ text: value, style: H.punct });
-  } else if (value.startsWith('"') && value.endsWith('"')) {
-    tokens.push({ text: value, style: H.str });
-  } else {
-    tokens.push({ text: value });
-  }
-
-  if (hasComma) {
-    tokens.push({ text: ",", style: H.punct });
-  }
+  const v = hasComma ? raw.slice(0, -1) : raw;
+  const style =
+    v === "null" ? H.null_
+    : v === "true" || v === "false" ? H.bool
+    : /^-?\d+(\.\d+)?([Ee][+-]?\d+)?$/.test(v) ? H.num
+    : v === "{" || v === "[" ? H.punct
+    : v.startsWith('"') && v.endsWith('"') ? H.str
+    : undefined;
+  tokens.push(style ? { text: v, style } : { text: v });
+  if (hasComma) tokens.push({ text: ",", style: H.punct });
 }
 
 function tokenizeJSONLine(line: string): SyntaxToken[] {
-  const match = line.match(/^(\s*)([\s\S]*)$/);
-  const indent = match?.[1] ?? "";
-  const content = match?.[2] ?? "";
-
-  const tokens: SyntaxToken[] = [];
-  if (indent) {
-    tokens.push({ text: indent });
-  }
-  if (!content) {
+  const [, indent = "", content = ""] = line.match(/^(\s*)([\s\S]*)$/) ?? [];
+  const tokens: SyntaxToken[] = indent ? [{ text: indent }] : [];
+  if (!content) return tokens;
+  if (/^[{}\[\]],?$/.test(content)) return [...tokens, { text: content, style: H.punct }];
+  const kv = content.match(/^("(?:[^"\\]|\\.)*")(\s*:\s*)([\s\S]*)$/);
+  if (kv) {
+    tokens.push({ text: kv[1], style: H.key }, { text: kv[2], style: H.punct });
+    tokenizeJSONValue(kv[3], tokens);
     return tokens;
   }
-
-  if (/^[{}\[\]],?$/.test(content)) {
-    tokens.push({ text: content, style: H.punct });
-    return tokens;
-  }
-
-  const keyValue = content.match(/^("(?:[^"\\]|\\.)*")(\s*:\s*)([\s\S]*)$/);
-  if (keyValue) {
-    tokens.push({ text: keyValue[1], style: H.key });
-    tokens.push({ text: keyValue[2], style: H.punct });
-    tokenizeJSONValue(keyValue[3], tokens);
-    return tokens;
-  }
-
   tokenizeJSONValue(content, tokens);
   return tokens;
 }
 
-export function highlightJSON(text: string, searchPattern?: string): string {
-  return text
-    .split("\n")
-    .map((line) => {
-      const tokens = tokenizeJSONLine(line);
-      return renderTokensWithHighlight(tokens, searchPattern);
-    })
-    .join("\n");
-}
+export const highlightJSON = (text: string, searchPattern?: string) =>
+  text.split("\n").map((line) => renderTokensWithHighlight(tokenizeJSONLine(line), searchPattern)).join("\n");
 
-export function formatJSONForViewer(
-  value: string,
-  searchPattern?: string,
-): { formatted: string; formattedHtml: string } | null {
-  const formatted = formatJSONOrNull(value);
-  if (formatted === null) return null;
-
-  return {
-    formatted,
-    formattedHtml: highlightJSON(formatted, searchPattern),
-  };
+export function formatJSONForViewer(value: string, searchPattern?: string): { formatted: string; formattedHtml: string } | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const formatted = JSON.stringify(JSON.parse(trimmed), null, 2);
+    return { formatted, formattedHtml: highlightJSON(formatted, searchPattern) };
+  } catch {
+    return null;
+  }
 }

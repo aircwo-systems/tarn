@@ -1,126 +1,52 @@
 <script lang="ts">
   import {
-    SquaresFourIcon,
-    GlobeHemisphereWestIcon,
-    LightningIcon,
-    ChatCircleIcon,
-    BellIcon,
-    KeyIcon,
-    LockKeyIcon,
-    HardDriveIcon,
-    ArrowsClockwiseIcon,
-    ShieldWarningIcon,
-    BridgeIcon,
-    ScrollIcon,
-    DetectiveIcon,
-    StackIcon,
-    DatabaseIcon,
-    FlowArrowIcon,
-    CubeIcon,
-    PlugsConnectedIcon,
-    FingerprintIcon,
+    SquaresFourIcon, GlobeHemisphereWestIcon, LightningIcon, ChatCircleIcon, BellIcon,
+    KeyIcon, LockKeyIcon, HardDriveIcon, ArrowsClockwiseIcon, ShieldWarningIcon, BridgeIcon,
+    ScrollIcon, DetectiveIcon, StackIcon, DatabaseIcon, FlowArrowIcon, CubeIcon,
+    PlugsConnectedIcon, FingerprintIcon,
   } from "phosphor-svelte";
   import { onMount, type Component } from "svelte";
   import { unlockAWSOwnerFromLocation } from "#lib/aws-connections";
-
   import AppSidebar, { type NavSection } from "#lib/components/layout/app-sidebar.svelte";
   import CommandPalette from "#lib/components/layout/command-palette.svelte";
   import { getLogPulse, startLogPulse } from "#lib/log-pulse.svelte";
   import { page } from "$app/state";
   import HomeView from "#lib/components/home/home-view.svelte";
-  import {
-    normalizeTopologyInfraKind,
-  } from "#lib/components/topology/topology-canvas-theme";
-
-  import {
-    getDashboard,
-    getDashboardFilters,
-    getUISettings,
-    getAccountSettings,
-    getVisibleInfra,
-  } from "#lib/state.svelte";
-
-  import {
-    matchesResourceFilter,
-    matchesResourceType,
-    matchesInfrastructureFilter,
-  } from "#lib/filter-utils";
+  import { normalizeTopologyInfraKind } from "#lib/components/topology/topology-canvas-theme";
+  import { getDashboard, getDashboardFilters, getUISettings, getAccountSettings, getVisibleInfra } from "#lib/state.svelte";
+  import { matchesResourceFilter, matchesResourceType, matchesInfrastructureFilter, type ResourceFilterKind } from "#lib/filter-utils";
   import { countECSResources, countRunningECSTasks } from "#lib/ecs";
   import { isRedisProbeKind } from "#lib/redis";
-  import {
-    TabNavigationHistory,
-    logStateFromLocation,
-    tabFromHash,
-    type DashboardTab,
-    type LogSortOrder,
-  } from "#lib/navigation-history";
+  import { TabNavigationHistory, logStateFromLocation, tabFromHash, type DashboardTab, type LogSortOrder } from "#lib/navigation-history";
 
-  const dashboard = getDashboard();
-  const filters = getDashboardFilters();
-  const uiSettings = getUISettings();
-  const accountSettings = getAccountSettings();
-
-  // ── Routing ──────────────────────────────────────────────────────────
+  const dashboard = getDashboard(), filters = getDashboardFilters(), uiSettings = getUISettings(), accountSettings = getAccountSettings();
   const tabHistory = new TabNavigationHistory();
   const isDynamoPopout = $derived(page.url.searchParams.get("popout") === "dynamodb");
   const isRedisPopout = $derived(page.url.searchParams.get("popout") === "redis");
   const isPopout = $derived(isDynamoPopout || isRedisPopout);
+  const EMPTY_LOGS = { group: "", timestamp: "", levels: [] as string[], pattern: "", stream: "", order: "desc" as LogSortOrder };
+
   let activeTab = $state<DashboardTab>("home");
-  let logsInitialGroup = $state("");
-  let logsInitialTimestamp = $state("");
-  let logsInitialLevels = $state<string[]>([]);
-  let logsInitialPattern = $state("");
-  let logsInitialStream = $state("");
-  let logsInitialOrder = $state<LogSortOrder>("desc");
-  let xrayInitialTraceId = $state("");
-  let commandPaletteOpen = $state(false);
-  let homeSection = $state("");
+  let logsInitial = $state({ ...EMPTY_LOGS });
+  let xrayInitialTraceId = $state(""), homeSection = $state("");
+  let commandPaletteOpen = $state(false), sidebarCollapsed = $state(false);
 
   function readHash() {
     void unlockAWSOwnerFromLocation();
-    if (isDynamoPopout) {
-      activeTab = "dynamodb";
-      if (!window.location.hash.startsWith("#dynamodb")) {
-        window.history.replaceState(null, "", "#dynamodb");
-      }
+    const popoutTab: DashboardTab | null = isDynamoPopout ? "dynamodb" : isRedisPopout ? "redis" : null;
+    if (popoutTab) {
+      activeTab = popoutTab;
+      if (!window.location.hash.startsWith(`#${popoutTab}`)) window.history.replaceState(null, "", `#${popoutTab}`);
       return;
     }
-    if (isRedisPopout) {
-      activeTab = "redis";
-      if (!window.location.hash.startsWith("#redis")) {
-        window.history.replaceState(null, "", "#redis");
-      }
-      return;
-    }
-    if (window.location.hash.split("?", 1)[0] === "#overview") {
-      window.history.replaceState(null, "", "#home?section=topology");
-    }
-    const raw = window.location.hash.replace("#", "");
-    const [tab, qs] = raw.split("?");
+    if (window.location.hash.split("?", 1)[0] === "#overview") window.history.replaceState(null, "", "#home?section=topology");
+    const [tab, qs] = window.location.hash.replace("#", "").split("?");
     homeSection = new URLSearchParams(qs ?? "").get("section") ?? "";
     const nextTab = tabFromHash(window.location.hash);
     if (nextTab) activeTab = nextTab;
     tabHistory.remember(window.location.hash);
-    logsInitialGroup = "";
-    logsInitialTimestamp = "";
-    logsInitialLevels = [];
-    logsInitialPattern = "";
-    logsInitialStream = "";
-    logsInitialOrder = "desc";
-    xrayInitialTraceId = "";
-    if (tab === "logs") {
-      const logState = logStateFromLocation(window.location.hash);
-      logsInitialGroup = logState.group;
-      logsInitialTimestamp = logState.timestamp;
-      logsInitialLevels = logState.levels;
-      logsInitialPattern = logState.pattern;
-      logsInitialStream = logState.stream;
-      logsInitialOrder = logState.order;
-    }
-    if (tab === "xray" && qs) {
-      const params = new URLSearchParams(qs);
-      xrayInitialTraceId = params.get("trace") ?? "";
-    }
+    logsInitial = tab === "logs" ? logStateFromLocation(window.location.hash) : { ...EMPTY_LOGS };
+    xrayInitialTraceId = tab === "xray" && qs ? (new URLSearchParams(qs).get("trace") ?? "") : "";
   }
 
   function setTab(tab: string) {
@@ -128,404 +54,173 @@
     if (!nextTab) return;
     tabHistory.remember(window.location.hash);
     activeTab = nextTab;
-    // A caller can pass "settings?section=infra" to deep link inside the tab.
     const qs = tab.replace(/^#/, "").split("?").slice(1).join("?");
     window.location.hash = qs ? `#${nextTab}?${qs}` : tabHistory.destination(nextTab);
   }
 
   function navigateFromPopout(target: string) {
     const clean = target.replace(/^#/, "");
-    if (clean.startsWith("dynamodb") || clean.startsWith("redis")) {
-      window.location.href = `${window.location.pathname}?account=${encodeURIComponent(accountSettings.activeAccountId)}#${clean}`;
-      return;
-    }
+    const url = `${window.location.pathname}?account=${encodeURIComponent(accountSettings.activeAccountId)}#${clean}`;
+    if (clean.startsWith("dynamodb") || clean.startsWith("redis")) { window.location.href = url; return; }
     try {
       if (window.opener && !window.opener.closed && window.opener.location.origin === window.location.origin) {
-        window.opener.location.hash = `#${clean}`;
-        window.opener.focus();
-        return;
+        window.opener.location.hash = `#${clean}`; window.opener.focus(); return;
       }
-    } catch {
-      // Fall through to opening a new dashboard tab.
-    }
-    window.open(
-      `${window.location.pathname}?account=${encodeURIComponent(accountSettings.activeAccountId)}#${clean}`,
-      "_blank",
-    );
+    } catch { /* fall through */ }
+    window.open(url, "_blank");
   }
 
   function openTrace(traceId: string) {
-    activeTab = "xray";
-    xrayInitialTraceId = traceId;
+    activeTab = "xray"; xrayInitialTraceId = traceId;
     window.location.hash = `xray?trace=${encodeURIComponent(traceId)}`;
   }
 
-  // ── Lazy sections ───────────────────────────────────────────────
-  // Each tab ships as its own chunk so first load only pays for home.
-  type SectionModule = { default: Component<any> };
-  const sectionLoaders: Partial<Record<DashboardTab, () => Promise<SectionModule>>> = {
-    gateways: () => import("#lib/components/sections/api-gateways-section.svelte"),
-    functions: () => import("#lib/components/sections/functions-section.svelte"),
-    ecs: () => import("#lib/components/sections/ecs-section.svelte"),
-    logs: () => import("#lib/components/sections/logs-section.svelte"),
-    queues: () => import("#lib/components/sections/queues-section.svelte"),
-    dynamodb: () =>
-      import.meta.env.DEV && page.url.searchParams.get("aws-poc") === "1"
-        ? import("#lib/components/dynamodb/aws-prototype/aws-prototype.svelte")
-        : import("#lib/components/sections/dynamodb-section.svelte"),
-    redis: () => import("#lib/components/sections/redis-section.svelte"),
-    sns: () => import("#lib/components/sections/sns-section.svelte"),
-    secrets: () => import("#lib/components/sections/secrets-section.svelte"),
-    kms: () => import("#lib/components/sections/kms-section.svelte"),
-    cognito: () => import("#lib/components/sections/cognito-section.svelte"),
-    triggers: () => import("#lib/components/sections/triggers-section.svelte"),
-    eventbridge: () => import("#lib/components/sections/eventbridge-section.svelte"),
-    stepfunctions: () => import("#lib/components/sections/stepfunctions-section.svelte"),
-    storage: () => import("#lib/components/sections/storage-section.svelte"),
-    services: () => import("#lib/components/sections/services-section.svelte"),
-    xray: () => import("#lib/components/sections/xray-section.svelte"),
-    stack: () => import("#lib/components/sections/stack-section.svelte"),
-    settings: () => import("#lib/components/sections/settings-section.svelte"),
-    chaos: () => import("#lib/components/sections/chaos-section.svelte"),
+  type SectionComponent = Component<Record<string, unknown>>;
+  const lazy = <T,>(load: () => Promise<{ default: T }>) => () => load().then((m) => m.default as unknown as SectionComponent);
+  const sectionLoaders: Partial<Record<DashboardTab, () => Promise<SectionComponent>>> = {
+    gateways: lazy(() => import("#lib/components/sections/api-gateways-section.svelte")),
+    functions: lazy(() => import("#lib/components/sections/functions-section.svelte")),
+    ecs: lazy(() => import("#lib/components/sections/ecs-section.svelte")),
+    logs: lazy(() => import("#lib/components/sections/logs-section.svelte")),
+    queues: lazy(() => import("#lib/components/sections/queues-section.svelte")),
+    dynamodb: () => (import.meta.env.DEV && page.url.searchParams.get("aws-poc") === "1"
+      ? import("#lib/components/dynamodb/aws-prototype/aws-prototype.svelte")
+      : import("#lib/components/sections/dynamodb-section.svelte")
+    ).then((m) => m.default as unknown as SectionComponent),
+    redis: lazy(() => import("#lib/components/sections/redis-section.svelte")),
+    sns: lazy(() => import("#lib/components/sections/sns-section.svelte")),
+    secrets: lazy(() => import("#lib/components/sections/secrets-section.svelte")),
+    kms: lazy(() => import("#lib/components/sections/kms-section.svelte")),
+    cognito: lazy(() => import("#lib/components/sections/cognito-section.svelte")),
+    triggers: lazy(() => import("#lib/components/sections/triggers-section.svelte")),
+    eventbridge: lazy(() => import("#lib/components/sections/eventbridge-section.svelte")),
+    stepfunctions: lazy(() => import("#lib/components/sections/stepfunctions-section.svelte")),
+    storage: lazy(() => import("#lib/components/sections/storage-section.svelte")),
+    services: lazy(() => import("#lib/components/sections/services-section.svelte")),
+    xray: lazy(() => import("#lib/components/sections/xray-section.svelte")),
+    stack: lazy(() => import("#lib/components/sections/stack-section.svelte")),
+    settings: lazy(() => import("#lib/components/sections/settings-section.svelte")),
+    chaos: lazy(() => import("#lib/components/sections/chaos-section.svelte")),
   };
-  let loadedSections = $state.raw<Partial<Record<DashboardTab, Component<any>>>>({});
+  let loadedSections = $state.raw<Partial<Record<DashboardTab, SectionComponent>>>({});
   let sectionLoadError = $state("");
   const ActiveSection = $derived(loadedSections[activeTab]);
 
   $effect(() => {
-    const tab = activeTab;
-    const load = sectionLoaders[tab];
+    const tab = activeTab, load = sectionLoaders[tab];
     if (!load || loadedSections[tab]) return;
     sectionLoadError = "";
     load().then(
-      (mod) => (loadedSections = { ...loadedSections, [tab]: mod.default }),
+      (comp) => (loadedSections = { ...loadedSections, [tab]: comp }),
       (err) => (sectionLoadError = err instanceof Error ? err.message : String(err)),
     );
   });
 
   const logPulse = $derived(getLogPulse());
+  const toggleSidebar = () => (sidebarCollapsed = !sidebarCollapsed);
+
+  const sectionProps = $derived.by<Record<string, unknown>>(() => {
+    const base: Record<string, unknown> = { sidebarCollapsed, onToggleSidebar: toggleSidebar };
+    if (activeTab === "logs") return { ...base, initialGroup: logsInitial.group || (import.meta.env.DEV && page.url.searchParams.get("logs-poc") === "1" ? "__all__" : ""), initialTimestamp: logsInitial.timestamp, initialLevels: logsInitial.levels, initialPattern: logsInitial.pattern, initialStream: logsInitial.stream, initialOrder: logsInitial.order };
+    if (activeTab === "dynamodb") return { ...base, popout: isDynamoPopout, onNavigate: isDynamoPopout ? navigateFromPopout : setTab };
+    if (activeTab === "redis") return { ...base, popout: isRedisPopout, onNavigate: isRedisPopout ? navigateFromPopout : setTab };
+    if (activeTab === "xray") return { ...base, initialTraceId: xrayInitialTraceId, onNavigate: setTab };
+    if (activeTab === "settings") return { ...base, instanceInfo: dashboard.data?.config ?? null, onNavigate: setTab };
+    if (activeTab === "chaos") return { ...base, gateways: dashboard.data?.gateways ?? [] };
+    if (activeTab === "kms" || activeTab === "services" || activeTab === "stack") return { ...base, onNavigate: setTab };
+    return base;
+  });
 
   onMount(() => {
     const stopLogPulse = startLogPulse();
     readHash();
-    const handleHashChange = (event: HashChangeEvent) => {
-      tabHistory.remember(new URL(event.oldURL).hash);
-      readHash();
-    };
-    const handleGlobalKeydown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        commandPaletteOpen = !commandPaletteOpen;
-      }
-    };
-    window.addEventListener("hashchange", handleHashChange);
-    window.addEventListener("keydown", handleGlobalKeydown);
-    return () => {
-      window.removeEventListener("hashchange", handleHashChange);
-      window.removeEventListener("keydown", handleGlobalKeydown);
-      stopLogPulse();
-    };
+    const onHashChange = (e: HashChangeEvent) => { tabHistory.remember(new URL(e.oldURL).hash); readHash(); };
+    const onKeydown = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); commandPaletteOpen = !commandPaletteOpen; } };
+    window.addEventListener("hashchange", onHashChange);
+    window.addEventListener("keydown", onKeydown);
+    return () => { window.removeEventListener("hashchange", onHashChange); window.removeEventListener("keydown", onKeydown); stopLogPulse(); };
   });
 
-  let sidebarCollapsed = $state(false);
-
-
-  // ── Filter-derived counts ──────────────────────────────────────
-
-  const countGateways    = $derived((dashboard.data?.gateways ?? []).filter(g => matchesResourceFilter("gateway", filters.tagFilter, g.tags)).length);
-  const visibleFunctions = $derived((dashboard.data?.functions ?? []).filter(f => matchesResourceFilter("function", filters.tagFilter, f.tags)));
-  const countFunctions   = $derived(visibleFunctions.length);
-  const visibleECS = $derived(matchesResourceType("ecs", filters.tagFilter) ? dashboard.data?.ecs : undefined);
-  const countECS = $derived(countECSResources(visibleECS));
-  const runningECSTasks = $derived(countRunningECSTasks(visibleECS));
-  const visibleQueues = $derived((dashboard.data?.queues ?? []).filter(q => matchesResourceFilter("queue", filters.tagFilter, q.tags)));
-  const countQueues      = $derived(visibleQueues.length);
-  const countTopics      = $derived((dashboard.data?.topics ?? []).filter(t => matchesResourceFilter("topic", filters.tagFilter, t.tags)).length);
-  const countDynamoTables = $derived((dashboard.data?.dynamodbTables ?? []).filter(() => matchesResourceFilter("dynamodb", filters.tagFilter)).length);
-  const countSecrets     = $derived((dashboard.data?.secrets ?? []).filter(s => matchesResourceFilter("secret", filters.tagFilter, s.tags)).length);
-  const countKMSKeys     = $derived((dashboard.data?.kmsKeys ?? []).filter(k => matchesResourceFilter("kmskey", filters.tagFilter, k.tags)).length);
-  const visiblePools     = $derived((dashboard.data?.cognitoPools ?? []).filter(p => matchesResourceFilter("userpool", filters.tagFilter, p.tags)));
-  const countPools       = $derived(visiblePools.length);
-  const countBuckets     = $derived((dashboard.data?.buckets ?? []).filter(() => matchesResourceFilter("bucket", filters.tagFilter)).length);
-  const countEventBridge = $derived((dashboard.data?.eventBridgeRules ?? []).filter(() => matchesResourceFilter("eventbridge", filters.tagFilter)).length);
-  const countStateMachines = $derived(!matchesResourceType("stepfunctions", filters.tagFilter) ? 0 : (dashboard.data?.stateMachines ?? []).length);
-  const countTriggers    = $derived(!matchesResourceType("trigger", filters.tagFilter) ? 0 : (dashboard.data?.eventSourceMappings ?? []).length);
-
-  const recentTraces = $derived(dashboard.data?.recentTraces ?? []);
-  const visibleInfra = $derived(
-    getVisibleInfra(dashboard.data?.infrastructure ?? []).filter(p => matchesInfrastructureFilter(normalizeTopologyInfraKind(p.kind), filters.tagFilter)),
-  );
-  const redisViewerEnabled = $derived(dashboard.data?.config?.redisViewerEnabled ?? false);
-  const countRedis = $derived(visibleInfra.filter((p) => isRedisProbeKind(p.kind)).length);
-  const activeServiceCount = $derived(visibleInfra.length);
-  const sidebarServices = $derived(visibleInfra.map((probe) => {
-    const id = `${probe.kind}-${probe.host}-${probe.port}`;
-    return {
-      id,
-      name: probe.name,
-      kind: probe.kind,
-      status: probe.status,
-      latencyMs: probe.latencyMs,
-      linkedFunctions: new Set((dashboard.data?.connections ?? [])
-        .filter((connection) => connection.targetId === id)
-        .map((connection) => connection.sourceFunction)).size,
+  const navSections = $derived.by<NavSection[]>(() => {
+    const d = dashboard.data, tf = filters.tagFilter;
+    const tagged = <T extends { tags?: Record<string, string> }>(list: T[] | undefined, type: ResourceFilterKind) => (list ?? []).filter((x) => matchesResourceFilter(type, tf, x.tags));
+    const untagged = (list: unknown[] | undefined, type: ResourceFilterKind) => (list ?? []).filter(() => matchesResourceFilter(type, tf)).length;
+    const fns = tagged(d?.functions, "function"), qs = tagged(d?.queues, "queue"), ecs = matchesResourceType("ecs", tf) ? d?.ecs : undefined;
+    const c = {
+      gateways: tagged(d?.gateways, "gateway").length, functions: fns.length, ecs: countECSResources(ecs), ecsRunning: countRunningECSTasks(ecs),
+      queues: qs.length, topics: tagged(d?.topics, "topic").length, dynamodb: untagged(d?.dynamodbTables, "dynamodb"),
+      secrets: tagged(d?.secrets, "secret").length, kms: tagged(d?.kmsKeys, "kmskey").length, pools: tagged(d?.cognitoPools, "userpool").length,
+      buckets: untagged(d?.buckets, "bucket"), eventBridge: untagged(d?.eventBridgeRules, "eventbridge"),
+      stateMachines: matchesResourceType("stepfunctions", tf) ? (d?.stateMachines ?? []).length : 0,
+      triggers: matchesResourceType("trigger", tf) ? (d?.eventSourceMappings ?? []).length : 0,
     };
-  }));
+    const traces = d?.recentTraces ?? [], conns = d?.connections ?? [];
+    const infra = getVisibleInfra(d?.infrastructure ?? []).filter((p) => matchesInfrastructureFilter(normalizeTopologyInfraKind(p.kind), tf));
+    const services = infra.map((p) => { const id = `${p.kind}-${p.host}-${p.port}`; return { id, name: p.name, kind: p.kind, status: p.status, latencyMs: p.latencyMs, linkedFunctions: new Set(conns.filter((cn) => cn.targetId === id).map((cn) => cn.sourceFunction)).size }; });
+    const staleNote = dashboard.error ? "Refresh failed · showing last known data" : undefined;
+    const totalAws = c.gateways + c.functions + c.ecs + c.queues + c.topics + c.dynamodb + c.secrets + c.pools + c.buckets + c.eventBridge + c.stateMachines + c.triggers;
+    const errTraces = traces.filter((t) => t.status >= 500).length;
 
-  // ── Navigation config ──────────────────────────────────────────
-  const navSections = $derived<NavSection[]>([
-    {
-      id: "home",
-      label: "Home",
-      items: [
-        {
-          id: "home", label: "Home", icon: SquaresFourIcon, count: null,
-          widget: {
-            kind: "summary",
-            rows: [
-              { label: "AWS resources", value: countGateways + countFunctions + countECS + countQueues + countTopics + countDynamoTables + countSecrets + countPools + countBuckets + countEventBridge + countStateMachines + countTriggers },
-              { label: "Last sync", value: dashboard.lastRefresh || "Waiting" },
-              { label: "Services", value: `${visibleInfra.filter((probe) => probe.status === "connected").length} / ${activeServiceCount} reachable`, minWidth: 340 },
-            ],
-            note: dashboard.error ? "Refresh failed · showing last known data" : undefined,
-          },
-        },
-      ],
-    },
-    {
-      id: "infra",
-      label: "Infra",
-      items: [
-        { id: "gateways",     label: "Gateways",       icon: GlobeHemisphereWestIcon, count: countGateways      },
-        {
-          id: "functions", label: "Functions", icon: LightningIcon, count: countFunctions,
-          widget: {
-            kind: "summary",
-            rows: [
-              {
-                label: "Active", value: `${visibleFunctions.filter((fn) => fn.state.toLowerCase() === "active").length} / ${countFunctions}`,
-                blocks: visibleFunctions.map((fn) => {
-                  const state = fn.state.toLowerCase();
-                  return {
-                    id: fn.name,
-                    title: `${fn.name} · ${state} · ${fn.invocations === undefined ? "invocations unavailable" : `${fn.invocations} invocations`}`,
-                    color: state === "failed" ? "var(--accent-red)" : state === "active" ? "var(--accent-green)" : "var(--accent-amber)",
-                    dimmed: state !== "active" && state !== "failed",
-                  };
-                }),
-              },
-              { label: "Invocations", value: visibleFunctions.some((fn) => fn.invocations !== undefined) ? visibleFunctions.reduce((sum, fn) => sum + (fn.invocations ?? 0), 0) : "--" },
-            ],
-            note: dashboard.error ? "Refresh failed · showing last known data" : undefined,
-          },
-        },
-        { id: "ecs",          label: "ECS",            icon: CubeIcon,                 count: runningECSTasks    },
-        {
-          id: "queues", label: "Queues", icon: ChatCircleIcon, count: countQueues,
-          widget: {
-            kind: "summary",
-            rows: [
-              {
-                label: "Waiting", value: `≈ ${visibleQueues.reduce((sum, queue) => sum + queue.approxVisible, 0)}`,
-                blocks: visibleQueues.map((queue) => ({
-                  id: queue.name,
-                  title: `${queue.name} · ≈ ${queue.approxVisible} waiting · ≈ ${queue.approxInFlight} in flight${queue.approxDelayed > 0 ? ` · ≈ ${queue.approxDelayed} delayed` : ""}${queue.approxStale > 0 ? ` · ≈ ${queue.approxStale} stale` : ""}${queue.disruptEnabled ? " · disruptor armed" : ""}`,
-                  color: queue.disruptEnabled || queue.approxStale > 0 ? "var(--accent-red)" : "var(--accent-amber)",
-                  dimmed: !queue.disruptEnabled && !(queue.approxStale > 0 || queue.approxVisible > 0 || queue.approxInFlight > 0 || queue.approxDelayed > 0),
-                })),
-              },
-              { label: "In flight", value: `≈ ${visibleQueues.reduce((sum, queue) => sum + queue.approxInFlight, 0)}` },
-            ],
-            note: dashboard.error ? "Refresh failed · showing last known data" : undefined,
-          },
-        },
-        { id: "dynamodb",     label: "DynamoDB",       icon: DatabaseIcon,             count: countDynamoTables  },
-        ...(redisViewerEnabled ? [{ id: "redis", label: "Redis", icon: DatabaseIcon, count: countRedis }] : []),
-        { id: "sns",          label: "SNS",            icon: BellIcon,                 count: countTopics        },
-        { id: "secrets",      label: "Secrets",        icon: KeyIcon,                  count: countSecrets       },
-        { id: "kms",          label: "KMS",            icon: LockKeyIcon,              count: countKMSKeys       },
-        { id: "cognito",      label: "Cognito",        icon: FingerprintIcon,  count: countPools         },
-        { id: "triggers",     label: "Triggers",       icon: ArrowsClockwiseIcon,      count: countTriggers      },
-        { id: "eventbridge",  label: "EventBridge",    icon: BridgeIcon,               count: countEventBridge   },
-        { id: "stepfunctions", label: "Step Functions", icon: FlowArrowIcon,           count: countStateMachines },
-        { id: "storage",      label: "Storage",        icon: HardDriveIcon,            count: countBuckets       },
-        {
-          id: "services", label: "Services", icon: PlugsConnectedIcon, count: activeServiceCount,
-          widget: { kind: "services", services: sidebarServices, stale: !!dashboard.error },
-        },
-      ],
-    },
-    {
-      id: "observability",
-      label: "Observability",
-      items: [
-        {
-          id: "logs", label: "Logs", icon: ScrollIcon, count: null, pulse: logPulse,
-          widget: { kind: "logs", pulse: logPulse, groups: dashboard.data?.counts.logGroups ?? 0 },
-        },
-        {
-          id: "xray", label: "Traces", icon: DetectiveIcon, count: null,
-          widget: {
-            kind: "summary",
-            rows: [
-              { label: "Requests", value: recentTraces.length },
-              { label: "5xx responses", value: recentTraces.filter((trace) => trace.status >= 500).length, tone: recentTraces.some((trace) => trace.status >= 500) ? "error" : undefined },
-            ],
-            note: "Recent request sample",
-          },
-        },
+    return [
+      { id: "home", label: "Home", items: [{ id: "home", label: "Home", icon: SquaresFourIcon, count: null, widget: { kind: "summary", note: staleNote, rows: [
+        { label: "AWS resources", value: totalAws }, { label: "Last sync", value: dashboard.lastRefresh || "Waiting" },
+        { label: "Services", value: `${infra.filter((p) => p.status === "connected").length} / ${infra.length} reachable`, minWidth: 340 },
+      ] } }] },
+      { id: "infra", label: "Infra", items: [
+        { id: "gateways", label: "Gateways", icon: GlobeHemisphereWestIcon, count: c.gateways },
+        { id: "functions", label: "Functions", icon: LightningIcon, count: c.functions, widget: { kind: "summary", note: staleNote, rows: [
+          { label: "Active", value: `${fns.filter((fn) => fn.state.toLowerCase() === "active").length} / ${c.functions}`, blocks: fns.map((fn) => { const s = fn.state.toLowerCase(); return { id: fn.name, title: `${fn.name} · ${s} · ${fn.invocations === undefined ? "invocations unavailable" : `${fn.invocations} invocations`}`, color: s === "failed" ? "var(--accent-red)" : s === "active" ? "var(--accent-green)" : "var(--accent-amber)", dimmed: s !== "active" && s !== "failed" }; }) },
+          { label: "Invocations", value: fns.some((fn) => fn.invocations !== undefined) ? fns.reduce((s, fn) => s + (fn.invocations ?? 0), 0) : "--" },
+        ] } },
+        { id: "ecs", label: "ECS", icon: CubeIcon, count: c.ecsRunning },
+        { id: "queues", label: "Queues", icon: ChatCircleIcon, count: c.queues, widget: { kind: "summary", note: staleNote, rows: [
+          { label: "Waiting", value: `≈ ${qs.reduce((s, q) => s + q.approxVisible, 0)}`, blocks: qs.map((q) => ({ id: q.name, title: `${q.name} · ≈ ${q.approxVisible} waiting · ≈ ${q.approxInFlight} in flight${q.approxDelayed > 0 ? ` · ≈ ${q.approxDelayed} delayed` : ""}${q.approxStale > 0 ? ` · ≈ ${q.approxStale} stale` : ""}${q.disruptEnabled ? " · disruptor armed" : ""}`, color: q.disruptEnabled || q.approxStale > 0 ? "var(--accent-red)" : "var(--accent-amber)", dimmed: !q.disruptEnabled && !(q.approxStale > 0 || q.approxVisible > 0 || q.approxInFlight > 0 || q.approxDelayed > 0) })) },
+          { label: "In flight", value: `≈ ${qs.reduce((s, q) => s + q.approxInFlight, 0)}` },
+        ] } },
+        { id: "dynamodb", label: "DynamoDB", icon: DatabaseIcon, count: c.dynamodb },
+        ...(d?.config?.redisViewerEnabled ? [{ id: "redis", label: "Redis", icon: DatabaseIcon, count: infra.filter((p) => isRedisProbeKind(p.kind)).length }] : []),
+        { id: "sns", label: "SNS", icon: BellIcon, count: c.topics },
+        { id: "secrets", label: "Secrets", icon: KeyIcon, count: c.secrets },
+        { id: "kms", label: "KMS", icon: LockKeyIcon, count: c.kms },
+        { id: "cognito", label: "Cognito", icon: FingerprintIcon, count: c.pools },
+        { id: "triggers", label: "Triggers", icon: ArrowsClockwiseIcon, count: c.triggers },
+        { id: "eventbridge", label: "EventBridge", icon: BridgeIcon, count: c.eventBridge },
+        { id: "stepfunctions", label: "Step Functions", icon: FlowArrowIcon, count: c.stateMachines },
+        { id: "storage", label: "Storage", icon: HardDriveIcon, count: c.buckets },
+        { id: "services", label: "Services", icon: PlugsConnectedIcon, count: infra.length, widget: { kind: "services", services, stale: !!dashboard.error } },
+      ] },
+      { id: "observability", label: "Observability", items: [
+        { id: "logs", label: "Logs", icon: ScrollIcon, count: null, pulse: logPulse, widget: { kind: "logs", pulse: logPulse, groups: d?.counts.logGroups ?? 0 } },
+        { id: "xray", label: "Traces", icon: DetectiveIcon, count: null, widget: { kind: "summary", note: "Recent request sample", rows: [{ label: "Requests", value: traces.length }, { label: "5xx responses", value: errTraces, tone: errTraces > 0 ? "error" : undefined }] } },
         { id: "stack", label: "Stack", icon: StackIcon, count: null },
-      ],
-    },
-    {
-      id: "tools",
-      label: "Tools",
-      items: [{ id: "chaos", label: "Chaos", icon: ShieldWarningIcon, count: null }],
-    },
-  ]);
+      ] },
+      { id: "tools", label: "Tools", items: [{ id: "chaos", label: "Chaos", icon: ShieldWarningIcon, count: null }] },
+    ];
+  });
 </script>
 
 <div class="flex h-svh overflow-hidden bg-[var(--bg-app)] font-sans text-foreground">
-  <a
-    href="#main-stage-content"
-    class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-1.5 focus:bg-primary focus:text-primary-foreground focus:rounded-md focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-ring font-medium text-xs"
-  >
-    Skip to main content
-  </a>
-  <!-- ══════════════════════════════════════════════════ SIDEBAR ══ -->
+  <a href="#main-stage-content" class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-1.5 focus:bg-primary focus:text-primary-foreground focus:rounded-md focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-ring font-medium text-xs">Skip to main content</a>
   {#if !isPopout}
-    <AppSidebar
-      {navSections}
-      {activeTab}
-      bind:sidebarCollapsed
-      collapsedSidebarMode={uiSettings.collapsedSidebarMode}
-      pollingIntervalSeconds={uiSettings.pollingIntervalSeconds}
-      activeAccountId={accountSettings.activeAccountId}
-      activeAccountLabel={accountSettings.knownAccounts.find((account) => account.id === accountSettings.activeAccountId)?.label}
-      onSetTab={setTab}
-      onOpenSettings={() => setTab("settings")}
-      onOpenCommandPalette={() => (commandPaletteOpen = true)}
-      hideSearch={activeTab === "home"}
-    />
+    <AppSidebar {navSections} {activeTab} bind:sidebarCollapsed collapsedSidebarMode={uiSettings.collapsedSidebarMode} pollingIntervalSeconds={uiSettings.pollingIntervalSeconds} activeAccountId={accountSettings.activeAccountId} activeAccountLabel={accountSettings.knownAccounts.find((a) => a.id === accountSettings.activeAccountId)?.label} onSetTab={setTab} onOpenSettings={() => setTab("settings")} onOpenCommandPalette={() => (commandPaletteOpen = true)} hideSearch={activeTab === "home"} />
   {/if}
 
-  <!-- ══════════════════════════════════════════════════════ MAIN ══ -->
   {#key `${accountSettings.activeAccountId}:${activeTab}`}
-    {#if activeTab === "home"}
-    <main id="main-stage-content" tabindex="-1" class="tab-content-view main-stage min-w-0 flex-1 overflow-y-auto outline-none" class:sidebar-collapsed={sidebarCollapsed && uiSettings.collapsedSidebarMode === "hidden"}>
-      <HomeView
-        topologyRequested={homeSection === "topology"}
-        {sidebarCollapsed}
-        onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)}
-        onNavigate={setTab}
-        onOpenTrace={openTrace}
-        onOpenPalette={() => (commandPaletteOpen = true)}
-      />
-    </main>
-    {:else}
-    <main id="main-stage-content" tabindex="-1" class="tab-content-view main-stage min-w-0 flex-1 px-6 py-5 outline-none {activeTab === 'logs' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto'}" class:sidebar-collapsed={sidebarCollapsed && uiSettings.collapsedSidebarMode === "hidden"}>
-      {#if sectionLoadError}
+    <main id="main-stage-content" tabindex="-1" class="tab-content-view main-stage min-w-0 flex-1 outline-none {activeTab === 'home' ? 'overflow-y-auto' : activeTab === 'logs' ? 'px-6 py-5 flex flex-col overflow-hidden' : 'px-6 py-5 overflow-y-auto'}" class:sidebar-collapsed={sidebarCollapsed && uiSettings.collapsedSidebarMode === "hidden"}>
+      {#if activeTab === "home"}
+        <HomeView topologyRequested={homeSection === "topology"} {sidebarCollapsed} onToggleSidebar={toggleSidebar} onNavigate={setTab} onOpenTrace={openTrace} onOpenPalette={() => (commandPaletteOpen = true)} />
+      {:else if sectionLoadError}
         <p class="text-sm text-[var(--accent-red)]">Failed to load section: {sectionLoadError}</p>
-      {:else if !ActiveSection}
-        <!-- section chunk loading -->
-      {:else if activeTab === "gateways"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "functions"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "ecs"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "logs"}
-        <ActiveSection
-          initialGroup={logsInitialGroup || (import.meta.env.DEV && page.url.searchParams.get("logs-poc") === "1" ? "__all__" : "")}
-          initialTimestamp={logsInitialTimestamp}
-          initialLevels={logsInitialLevels}
-          initialPattern={logsInitialPattern}
-          initialStream={logsInitialStream}
-          initialOrder={logsInitialOrder}
-          {sidebarCollapsed}
-          onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)}
-        />
-      {:else if activeTab === "queues"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "dynamodb"}
-        <ActiveSection
-          {sidebarCollapsed}
-          popout={isDynamoPopout}
-          onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)}
-          onNavigate={isDynamoPopout ? navigateFromPopout : setTab}
-        />
-      {:else if activeTab === "redis"}
-        <ActiveSection
-          {sidebarCollapsed}
-          popout={isRedisPopout}
-          onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)}
-          onNavigate={isRedisPopout ? navigateFromPopout : setTab}
-        />
-      {:else if activeTab === "sns"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "secrets"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "kms"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} onNavigate={setTab} />
-      {:else if activeTab === "cognito"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "triggers"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "eventbridge"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "stepfunctions"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "storage"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} />
-      {:else if activeTab === "services"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} onNavigate={setTab} />
-      {:else if activeTab === "xray"}
-        <ActiveSection
-          initialTraceId={xrayInitialTraceId}
-          {sidebarCollapsed}
-          onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)}
-          onNavigate={setTab}
-        />
-      {:else if activeTab === "stack"}
-        <ActiveSection {sidebarCollapsed} onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)} onNavigate={setTab} />
-      {:else if activeTab === "settings"}
-        <ActiveSection
-          instanceInfo={dashboard.data?.config ?? null}
-          onNavigate={setTab}
-          {sidebarCollapsed}
-          onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)}
-        />
-      {:else if activeTab === "chaos"}
-        <ActiveSection
-          gateways={dashboard.data?.gateways ?? []}
-          {sidebarCollapsed}
-          onToggleSidebar={() => (sidebarCollapsed = !sidebarCollapsed)}
-        />
+      {:else if ActiveSection}
+        <ActiveSection {...sectionProps} />
       {/if}
     </main>
-    {/if}
   {/key}
 
-  <CommandPalette
-    bind:open={commandPaletteOpen}
-    onNavigate={(tab) => setTab(tab)}
-  />
+  <CommandPalette bind:open={commandPaletteOpen} onNavigate={(tab) => setTab(tab)} />
 </div>
 
-
 <style>
-  :global(.tab-content-view) {
-    animation: tabFadeIn 140ms cubic-bezier(0.16, 1, 0.3, 1);
-  }
-
-  @keyframes tabFadeIn {
-    from {
-      opacity: 0.85;
-      transform: translateY(2px);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0);
-    }
-  }
+  :global(.tab-content-view) { animation: tabFadeIn 140ms cubic-bezier(0.16, 1, 0.3, 1); }
+  @keyframes tabFadeIn { from { opacity: 0.85; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }
 </style>

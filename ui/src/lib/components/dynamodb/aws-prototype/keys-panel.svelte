@@ -4,16 +4,8 @@
 
   let text = $state("");
   const expired = $derived(proto.keys === "expired");
-
-  async function submit(value = text) {
-    text = "";
-    await proto.paste(value);
-  }
-  function onpaste(event: ClipboardEvent) {
-    const value = event.clipboardData?.getData("text") ?? "";
-    event.preventDefault();
-    void submit(value);
-  }
+  async function submit(value = text) { text = ""; await proto.paste(value); }
+  function onpaste(event: ClipboardEvent) { event.preventDefault(); void submit(event.clipboardData?.getData("text") ?? ""); }
 </script>
 
 {#if proto.keys === "none" || expired}
@@ -31,29 +23,12 @@
       </div>
     {:else}
       <h2>{expired ? "Session expired, paste new keys" : "Paste your AWS portal keys"}</h2>
-      <p>
-        {#if expired}
-          Showing {proto.account?.label} as of {clock(proto.asOf)}. Copy a fresh set from the portal and you'll carry on from here.
-        {:else}
-          Copy the block with all three values. Tarn opens the account read-only.
-        {/if}
-      </p>
+      <p>{expired ? `Showing ${proto.account?.label} as of ${clock(proto.asOf)}. Copy a fresh set from the portal and you'll carry on from here.` : "Copy the block with all three values. Tarn opens the account read-only."}</p>
       <!-- svelte-ignore a11y_autofocus -->
-      <textarea
-        bind:value={text}
-        {onpaste}
-        autofocus
-        rows="3"
-        spellcheck="false"
-        autocomplete="off"
-        aria-label="AWS keys"
-        placeholder={'export AWS_ACCESS_KEY_ID="…"\nexport AWS_SECRET_ACCESS_KEY="…"\nexport AWS_SESSION_TOKEN="…"'}
-      ></textarea>
+      <textarea bind:value={text} {onpaste} autofocus rows="3" spellcheck="false" autocomplete="off" aria-label="AWS keys" placeholder={'export AWS_ACCESS_KEY_ID="…"\nexport AWS_SECRET_ACCESS_KEY="…"\nexport AWS_SESSION_TOKEN="…"'}></textarea>
       {#if proto.pasteError}<p class="error">{proto.pasteError}</p>{/if}
       <div class="row">
-        <RcButton variant="primary" disabled={!!proto.busy} onclick={() => submit(FAKE_KEYS)}>
-          {proto.busy || "Use fake keys"}
-        </RcButton>
+        <RcButton variant="primary" disabled={!!proto.busy} onclick={() => submit(FAKE_KEYS)}>{proto.busy || "Use fake keys"}</RcButton>
         <span class="hint">Prototype: use the fake keys. Nothing pasted here is stored or sent.</span>
       </div>
     {/if}
@@ -65,11 +40,7 @@
   h2 { font-size: 13px; font-weight: 600; color: var(--text-primary); }
   p { margin-top: 3px; font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
   b { font-weight: 500; color: var(--text-primary); }
-  textarea {
-    display: block; width: 100%; margin-top: 12px; padding: 9px 11px; border-radius: 8px; resize: none;
-    border: 1px solid var(--border-default); background: var(--code-bg); color: var(--text-primary);
-    font: 11.5px/1.6 var(--font-ui-mono); outline: none;
-  }
+  textarea { display: block; width: 100%; margin-top: 12px; padding: 9px 11px; border-radius: 8px; resize: none; border: 1px solid var(--border-default); background: var(--code-bg); color: var(--text-primary); font: 11.5px/1.6 var(--font-ui-mono); outline: none; }
   textarea:focus { border-color: var(--accent-aws); }
   textarea::placeholder { color: var(--text-tertiary); }
   .error { color: var(--accent-red); }

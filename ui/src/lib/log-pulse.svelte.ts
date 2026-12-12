@@ -1,30 +1,14 @@
 import { fetchAllLogEvents } from "#lib/api";
 import type { LogEvent } from "#lib/types";
 
-/**
- * Lightweight, app-wide pulse of recent log activity. Lives at module level so
- * it survives tab switches (the logs section is re-mounted on every visit) and
- * can feed the sidebar indicator while the logs view is closed.
- */
-
 export const PULSE_WINDOW_MS = 60_000;
 export const PULSE_BUCKETS = 16;
 const ERROR_WINDOW_MS = 5 * 60_000;
-const POLL_MS = 4_000;
-const SAMPLE_LIMIT = 200;
 
 export interface LogPulse {
   status: "loading" | "ready" | "unavailable";
-  sampledAt: number;
-  now: number;
-  /** Event counts per bucket, oldest → newest, spanning PULSE_WINDOW_MS. */
-  bars: number[];
-  /** Highest severity per bucket: 0 none/info, 1 warn, 2 error. */
-  severity: number[];
-  recentErrors: number;
-  recentWarnings: number;
-  lastEventAt: number;
-  lastLevel: string;
+  sampledAt: number; now: number; bars: number[]; severity: number[];
+  recentErrors: number; recentWarnings: number; lastEventAt: number; lastLevel: string;
 }
 
 let sample = $state<LogEvent[]>([]);
@@ -34,66 +18,37 @@ let sampledAt = $state(0);
 let handle: ReturnType<typeof setInterval> | null = null;
 let controller: AbortController | null = null;
 let consumers = 0;
-// Bumped on account switch so a response for the previous account is dropped
-// even if it resolved before its request could be aborted.
 let generation = 0;
 
-function isHidden(): boolean {
-  try {
-    return typeof document !== "undefined" && !!(document as unknown as { hidden?: boolean }).hidden;
-  } catch {
-    return false;
-  }
-}
+const isHidden = () => {
+  try { return typeof document !== "undefined" && !!(document as unknown as { hidden?: boolean }).hidden; }
+  catch { return false; }
+};
 
 function beginPolling() {
   if (handle) return;
-  poll();
-  handle = setInterval(poll, POLL_MS);
+  void poll();
+  handle = setInterval(poll, 4_000);
 }
 
 function haltPolling() {
-  if (handle) {
-    clearInterval(handle);
-    handle = null;
-  }
+  if (handle) { clearInterval(handle); handle = null; }
   controller?.abort();
 }
 
 function handleVisibilityChange() {
-  if (consumers === 0) return;
-  // A hidden tab must not poll: stop the interval and drop the in-flight
-  // request, then refresh once when the tab is visible again.
-  if (isHidden()) haltPolling();
-  else beginPolling();
-}
-
-function listenVisibility() {
-  try {
-    document?.addEventListener?.("visibilitychange", handleVisibilityChange);
-  } catch {
-    /* non-DOM runtime: polling stays unconditional */
-  }
-}
-
-function unlistenVisibility() {
-  try {
-    document?.removeEventListener?.("visibilitychange", handleVisibilityChange);
-  } catch {
-    /* ignore */
-  }
+  if (!consumers) return;
+  if (isHidden()) haltPolling(); else beginPolling();
 }
 
 async function poll() {
-  // Never stack requests: a slow payload aborts rather than piling up.
   controller?.abort();
-  const ctrl = new AbortController();
-  controller = ctrl;
+  const ctrl = (controller = new AbortController());
   const gen = generation;
   try {
-    const result = await fetchAllLogEvents({ limit: SAMPLE_LIMIT, order: "desc" }, ctrl.signal);
+    const res = await fetchAllLogEvents({ limit: 200, order: "desc" }, ctrl.signal);
     if (gen !== generation) return;
-    sample = result.events ?? [];
+    sample = res.events ?? [];
     sampledAt = Date.now();
     status = "ready";
   } catch {
@@ -104,10 +59,6 @@ async function poll() {
   }
 }
 
-/**
- * Drops the sample taken for the previous account and, if anything is
- * watching, samples the newly selected account straight away.
- */
 export function resetLogPulse() {
   generation++;
   controller?.abort();
@@ -116,13 +67,12 @@ export function resetLogPulse() {
   sampledAt = 0;
   status = "loading";
   now = Date.now();
-  if (handle) poll();
+  if (handle) void poll();
 }
 
-/** Ref-counted start; returns an idempotent stop function. */
 export function startLogPulse(): () => void {
   consumers++;
-  if (consumers === 1) listenVisibility();
+  if (consumers === 1) try { document?.addEventListener?.("visibilitychange", handleVisibilityChange); } catch {}
   if (!isHidden()) beginPolling();
   let stopped = false;
   return () => {
@@ -131,33 +81,20 @@ export function startLogPulse(): () => void {
     consumers = Math.max(0, consumers - 1);
     if (consumers === 0) {
       haltPolling();
-      unlistenVisibility();
+      try { document?.removeEventListener?.("visibilitychange", handleVisibilityChange); } catch {}
     }
   };
-}
-
-function severityOf(level: string): number {
-  if (level === "ERROR") return 2;
-  if (level === "WARN") return 1;
-  return 0;
 }
 
 const pulse = $derived.by<LogPulse>(() => {
   const bars = new Array<number>(PULSE_BUCKETS).fill(0);
   const severity = new Array<number>(PULSE_BUCKETS).fill(0);
   const bucketMs = PULSE_WINDOW_MS / PULSE_BUCKETS;
-  let recentErrors = 0;
-  let recentWarnings = 0;
-  let lastEventAt = 0;
-  let lastLevel = "";
-
+  let recentErrors = 0, recentWarnings = 0, lastEventAt = 0, lastLevel = "";
   for (const ev of sample) {
     const ts = Date.parse(ev.timestamp);
     if (Number.isNaN(ts)) continue;
-    if (ts > lastEventAt) {
-      lastEventAt = ts;
-      lastLevel = ev.level;
-    }
+    if (ts > lastEventAt) { lastEventAt = ts; lastLevel = ev.level; }
     const age = now - ts;
     if (age <= ERROR_WINDOW_MS) {
       if (ev.level === "ERROR") recentErrors++;
@@ -166,22 +103,9 @@ const pulse = $derived.by<LogPulse>(() => {
     if (age < 0 || age >= PULSE_WINDOW_MS) continue;
     const idx = PULSE_BUCKETS - 1 - Math.floor(age / bucketMs);
     bars[idx]++;
-    severity[idx] = Math.max(severity[idx], severityOf(ev.level));
+    severity[idx] = Math.max(severity[idx], ev.level === "ERROR" ? 2 : ev.level === "WARN" ? 1 : 0);
   }
-
-  return {
-    bars,
-    severity,
-    recentErrors,
-    recentWarnings,
-    lastEventAt,
-    lastLevel,
-    status,
-    sampledAt,
-    now,
-  };
+  return { bars, severity, recentErrors, recentWarnings, lastEventAt, lastLevel, status, sampledAt, now };
 });
 
-export function getLogPulse(): LogPulse {
-  return pulse;
-}
+export const getLogPulse = (): LogPulse => pulse;

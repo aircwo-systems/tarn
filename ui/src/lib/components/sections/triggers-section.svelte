@@ -1,608 +1,140 @@
 <script lang="ts">
-  import { matchesResourceType } from "#lib/filter-utils";
   import { onMount } from "svelte";
   import { MagnifyingGlassIcon, SidebarSimpleIcon } from "phosphor-svelte";
-  import SectionHeader from "./section-header.svelte";
-  import TriggerList, { type TriggerRow, triggerStateTone } from "#lib/components/triggers/trigger-list.svelte";
-  import TriggerDetail from "#lib/components/triggers/trigger-detail.svelte";
-  import RcResizableAside from "#lib/components/rack/rc-resizable-aside.svelte";
-  import {
-    getDashboard,
-    getDashboardFilters,
-    matchesTagFilter,
-  } from "#lib/state.svelte";
+  import ResourceSection from "./resource-section.svelte";
+  import RcListRow from "#lib/components/rack/rc-list-row.svelte";
+  import RcTonePill from "#lib/components/rack/rc-tone-pill.svelte";
+  import TriggerDetail, { triggerStateTone, type TriggerRow } from "#lib/components/triggers/trigger-detail.svelte";
+  import { matchesResourceType } from "#lib/filter-utils";
+  import { hashParams, replaceHash } from "#lib/section-helpers";
+  import { getDashboard, getDashboardFilters, matchesTagFilter } from "#lib/state.svelte";
 
-  let {
-    sidebarCollapsed = false,
-    onToggleSidebar = () => {},
-  }: {
-    sidebarCollapsed?: boolean;
-    onToggleSidebar?: () => void;
-  } = $props();
+  let { sidebarCollapsed = false, onToggleSidebar = () => {} }: { sidebarCollapsed?: boolean; onToggleSidebar?: () => void } = $props();
 
-  const dashboard = getDashboard();
-  const filters = getDashboardFilters();
+  const dashboard = getDashboard(), filters = getDashboardFilters();
   const data = $derived(matchesResourceType("trigger", filters.tagFilter) ? dashboard.data : null);
+  const tag = $derived(filters.tagFilter);
 
-  const gateways = $derived(
-    (data?.gateways ?? []).filter((gateway) =>
-      matchesTagFilter(gateway.tags, filters.tagFilter),
-    ),
-  );
-  const functions = $derived(
-    (data?.functions ?? []).filter((fn) =>
-      matchesTagFilter(fn.tags, filters.tagFilter),
-    ),
-  );
-  const queues = $derived(
-    (data?.queues ?? []).filter((queue) =>
-      matchesTagFilter(queue.tags, filters.tagFilter),
-    ),
-  );
-  const topics = $derived(
-    (data?.topics ?? []).filter((topic) =>
-      matchesTagFilter(topic.tags, filters.tagFilter),
-    ),
-  );
-  const subscriptions = $derived(data?.subscriptions ?? []);
-  const mappings = $derived(data?.eventSourceMappings ?? []);
-  const eventBridgeRules = $derived(data?.eventBridgeRules ?? []);
-  const connections = $derived(data?.connections ?? []);
+  const fnName = (ep: string) => (ep.includes(":function:") ? ep.split(":function:")[1].split(":")[0] || ep : ep);
+  const qName = (ep: string) => (ep.startsWith("arn:aws:sqs:") ? ep.split(":").at(-1) || ep : ep.slice(ep.lastIndexOf("/") + 1) || ep);
+  const kv = (pairs: Array<[string, string]>) => pairs.map(([label, value]) => ({ label, value }));
 
-  const functionsByName = $derived(
-    new Map(functions.map((fn) => [fn.name, fn])),
-  );
-  const queuesByName = $derived(
-    new Map(queues.map((queue) => [queue.name, queue])),
-  );
-  const topicsByName = $derived(
-    new Map(topics.map((topic) => [topic.name, topic])),
-  );
-  const gatewaysByID = $derived(
-    new Map(gateways.map((gateway) => [gateway.apiId, gateway])),
-  );
+  const triggerRows = $derived.by<TriggerRow[]>(() => {
+    const hasTag = tag.trim().length > 0;
+    const fns = new Map((data?.functions ?? []).filter((f) => matchesTagFilter(f.tags, tag)).map((f) => [f.name, f]));
+    const qs = new Map((data?.queues ?? []).filter((q) => matchesTagFilter(q.tags, tag)).map((q) => [q.name, q]));
+    const topics = new Map((data?.topics ?? []).filter((t) => matchesTagFilter(t.tags, tag)).map((t) => [t.name, t]));
+    const gws = new Map((data?.gateways ?? []).filter((g) => matchesTagFilter(g.tags, tag)).map((g) => [g.apiId, g]));
 
-  const filteredMappings = $derived(
-    mappings.filter((mapping) => {
-      if (!filters.tagFilter.trim()) {
-        return true;
-      }
-      return (
-        functionsByName.has(mapping.functionName) ||
-        queuesByName.has(mapping.queueName) ||
-        (mapping.sourceType === "dynamodb-stream" &&
-          (mapping.sourceName ?? "").length > 0)
-      );
-    }),
-  );
-
-  const sqsTriggers = $derived<TriggerRow[]>(
-    filteredMappings
-      .filter((mapping) => (mapping.sourceType ?? "sqs") !== "dynamodb-stream")
-      .map((mapping) => {
-      const queue = queuesByName.get(mapping.queueName);
-      const fn = functionsByName.get(mapping.functionName);
+    const mappings = (data?.eventSourceMappings ?? []).filter((m) => !hasTag || fns.has(m.functionName) || qs.has(m.queueName) || (m.sourceType === "dynamodb-stream" && !!m.sourceName));
+    const sqs: TriggerRow[] = mappings.filter((m) => (m.sourceType ?? "sqs") !== "dynamodb-stream").map((m) => {
+      const q = qs.get(m.queueName), srcArn = m.eventSourceArn ?? q?.arn ?? q?.url ?? "";
       return {
-        id: mapping.uuid,
-        type: "SQS",
-        sourceName: mapping.queueName,
-        sourceArn: queue?.arn ?? queue?.url ?? mapping.queueName,
-        targetName: mapping.functionName,
-        targetArn: fn?.arn ?? mapping.functionName,
-        state: mapping.state,
-        detail: `Batch ×${mapping.batchSize}`,
-        detailLabel: "sqs",
-        detailFields: [
-          { label: "Source", value: mapping.queueName },
-          { label: "Target", value: mapping.functionName },
-          { label: "State", value: mapping.state },
-          { label: "Batch Size", value: String(mapping.batchSize) },
-          { label: "Mapping UUID", value: mapping.uuid },
-          { label: "Source ARN", value: mapping.eventSourceArn ?? queue?.arn ?? queue?.url ?? "" },
-        ],
-        lastResult: mapping.lastResult,
+        id: m.uuid, type: "SQS", sourceName: m.queueName, sourceArn: q?.arn ?? q?.url ?? m.queueName,
+        targetName: m.functionName, targetArn: fns.get(m.functionName)?.arn ?? m.functionName,
+        state: m.state, detail: `Batch ×${m.batchSize}`, detailLabel: "sqs", lastResult: m.lastResult,
+        detailFields: kv([["Source", m.queueName], ["Target", m.functionName], ["State", m.state], ["Batch Size", String(m.batchSize)], ["Mapping UUID", m.uuid], ["Source ARN", srcArn]]),
       };
-      }),
-  );
-
-  const dynamodbTriggers = $derived<TriggerRow[]>(
-    filteredMappings
-      .filter((mapping) => (mapping.sourceType ?? "") === "dynamodb-stream")
-      .map((mapping) => {
-        const fn = functionsByName.get(mapping.functionName);
-        const sourceName = mapping.sourceName || mapping.queueName || mapping.eventSourceArn || "--";
-        return {
-          id: `dynamodb-${mapping.uuid}`,
-          type: "DYNAMODB",
-          sourceName,
-          sourceArn: mapping.eventSourceArn ?? sourceName,
-          targetName: mapping.functionName,
-          targetArn: fn?.arn ?? mapping.functionName,
-          state: mapping.state,
-          detail: `Stream mapping · Batch ×${mapping.batchSize}`,
-          detailLabel: "stream",
-          detailFields: [
-            { label: "Source", value: sourceName },
-            { label: "Target", value: mapping.functionName },
-            { label: "State", value: mapping.state },
-            { label: "Batch Size", value: String(mapping.batchSize) },
-            { label: "Mapping UUID", value: mapping.uuid },
-            { label: "Stream ARN", value: mapping.eventSourceArn ?? "" },
-          ],
-          lastResult: mapping.lastResult,
-        };
-      }),
-  );
-
-  const filteredSubscriptions = $derived(
-    subscriptions.filter((subscription) => {
-      if (!filters.tagFilter.trim()) {
-        return true;
-      }
-      return topicsByName.has(subscription.topicName);
-    }),
-  );
-
-  const snsTriggers = $derived<TriggerRow[]>(
-    filteredSubscriptions.map((subscription) => {
-      const topic = topicsByName.get(subscription.topicName);
-      const protocol = subscription.protocol.toLowerCase();
-      const targetName =
-        protocol === "lambda"
-          ? lambdaNameFromEndpoint(subscription.endpoint)
-          : protocol === "sqs"
-            ? queueNameFromEndpoint(subscription.endpoint)
-            : subscription.endpoint;
-      const targetArn =
-        protocol === "lambda"
-          ? (functionsByName.get(targetName)?.arn ?? subscription.endpoint)
-          : protocol === "sqs"
-            ? (queuesByName.get(targetName)?.arn ??
-              queuesByName.get(targetName)?.url ??
-              subscription.endpoint)
-            : subscription.endpoint;
-
+    });
+    const ddb: TriggerRow[] = mappings.filter((m) => m.sourceType === "dynamodb-stream").map((m) => {
+      const src = m.sourceName || m.queueName || m.eventSourceArn || "--";
       return {
-        id: `sns-${subscription.subscriptionArn}`,
-        type: "SNS",
-        sourceName: subscription.topicName,
-        sourceArn: topic?.arn ?? subscription.topicArn,
-        targetName,
-        targetArn,
-        state: "Configured",
-        detail: `${subscription.protocol.toUpperCase()} subscription${
-          subscription.filterPolicy ? ` · filter` : ""
-        }`,
-        detailLabel: "sns",
-        detailFields: [
-          { label: "Topic", value: subscription.topicName },
-          { label: "Protocol", value: subscription.protocol.toUpperCase() },
-          { label: "Endpoint", value: subscription.endpoint },
-          { label: "Raw Delivery", value: subscription.rawMessageDelivery ? "true" : "false" },
-          { label: "Filter Scope", value: subscription.filterPolicyScope ?? "" },
-          { label: "Subscription ARN", value: subscription.subscriptionArn },
-        ],
-        lastResult: subscription.filterPolicy,
+        id: `dynamodb-${m.uuid}`, type: "DYNAMODB", sourceName: src, sourceArn: m.eventSourceArn ?? src,
+        targetName: m.functionName, targetArn: fns.get(m.functionName)?.arn ?? m.functionName,
+        state: m.state, detail: `Stream mapping · Batch ×${m.batchSize}`, detailLabel: "stream", lastResult: m.lastResult,
+        detailFields: kv([["Source", src], ["Target", m.functionName], ["State", m.state], ["Batch Size", String(m.batchSize)], ["Mapping UUID", m.uuid], ["Stream ARN", m.eventSourceArn ?? ""]]),
       };
-    }),
-  );
-
-  const apiTriggers = $derived<TriggerRow[]>(
-    connections
-      .filter(
-        (connection) =>
-          connection.targetKind === "apigw-lambda" ||
-          connection.targetKind === "apigw-sqs",
-      )
-      .flatMap((connection) => {
-        const gateway = gatewaysByID.get(connection.sourceFunction);
-        if (!gateway) return [] as TriggerRow[];
-
-        if (connection.targetKind === "apigw-lambda") {
-          const targetName = connection.targetId || connection.targetName;
-          const fn = functionsByName.get(targetName);
-          return [
-            {
-              id: `api-${connection.source}-${targetName}`,
-              type: "API",
-              sourceName: gateway.name,
-              sourceArn:
-                gateway.apiEndpoint || gateway.invokeUrl || gateway.arn,
-              targetName,
-              targetArn: fn?.arn ?? targetName,
-              state: "Configured",
-              detail: `Integration AWS_PROXY · Stage ${gateway.defaultStage}`,
-              detailLabel: "api",
-              detailFields: [
-                { label: "Gateway", value: gateway.name },
-                { label: "Target", value: targetName },
-                { label: "Integration", value: "AWS_PROXY" },
-                { label: "Stage", value: gateway.defaultStage },
-                { label: "Endpoint", value: gateway.apiEndpoint || gateway.invokeUrl || gateway.arn },
-              ],
-            },
-          ];
-        }
-
-        const targetName = connection.targetId || connection.targetName;
-        const queue = queuesByName.get(targetName);
-        return [
-          {
-            id: `api-${connection.source}-${targetName}`,
-            type: "API",
-            sourceName: gateway.name,
-            sourceArn: gateway.apiEndpoint || gateway.invokeUrl || gateway.arn,
-            targetName,
-            targetArn: queue?.arn ?? queue?.url ?? targetName,
-            state: "Configured",
-            detail: `Integration AWS(SQS) · Stage ${gateway.defaultStage}`,
-            detailLabel: "api",
-            detailFields: [
-              { label: "Gateway", value: gateway.name },
-              { label: "Target", value: targetName },
-              { label: "Integration", value: "AWS(SQS)" },
-              { label: "Stage", value: gateway.defaultStage },
-              { label: "Endpoint", value: gateway.apiEndpoint || gateway.invokeUrl || gateway.arn },
-            ],
-          },
-        ];
-      }),
-  );
-
-  const eventBridgeTriggers = $derived<TriggerRow[]>(
-    eventBridgeRules.flatMap((rule) => {
-      const targets = rule.targets ?? [];
-      if (targets.length === 0) return [] as TriggerRow[];
-      if (filters.tagFilter.trim()) {
-        const hasFilteredTarget = targets.some((target) =>
-          functionsByName.has(lambdaNameFromEndpoint(target.arn)),
-        );
-        if (!hasFilteredTarget) return [] as TriggerRow[];
-      }
-      return targets.map((target) => {
-        const targetName = lambdaNameFromEndpoint(target.arn);
-        const fn = functionsByName.get(targetName);
+    });
+    const sns: TriggerRow[] = (data?.subscriptions ?? []).filter((s) => !hasTag || topics.has(s.topicName)).map((s) => {
+      const p = s.protocol.toLowerCase();
+      const targetName = p === "lambda" ? fnName(s.endpoint) : p === "sqs" ? qName(s.endpoint) : s.endpoint;
+      const targetArn = p === "lambda" ? (fns.get(targetName)?.arn ?? s.endpoint) : p === "sqs" ? (qs.get(targetName)?.arn ?? qs.get(targetName)?.url ?? s.endpoint) : s.endpoint;
+      return {
+        id: `sns-${s.subscriptionArn}`, type: "SNS", sourceName: s.topicName, sourceArn: topics.get(s.topicName)?.arn ?? s.topicArn,
+        targetName, targetArn, state: "Configured", detail: `${s.protocol.toUpperCase()} subscription${s.filterPolicy ? " · filter" : ""}`, detailLabel: "sns", lastResult: s.filterPolicy,
+        detailFields: kv([["Topic", s.topicName], ["Protocol", s.protocol.toUpperCase()], ["Endpoint", s.endpoint], ["Raw Delivery", String(!!s.rawMessageDelivery)], ["Filter Scope", s.filterPolicyScope ?? ""], ["Subscription ARN", s.subscriptionArn]]),
+      };
+    });
+    const eb: TriggerRow[] = (data?.eventBridgeRules ?? []).flatMap((r) => {
+      const ts = r.targets ?? [];
+      if (!ts.length || (hasTag && !ts.some((t) => fns.has(fnName(t.arn))))) return [];
+      return ts.map((t) => {
+        const tn = fnName(t.arn);
         return {
-          id: `eventbridge-${rule.name}-${target.id}`,
-          type: "EVENTBRIDGE",
-          sourceName: rule.name,
-          sourceArn: rule.arn,
-          targetName,
-          targetArn: fn?.arn ?? target.arn,
-          state: rule.state,
-          detail: `${rule.scheduleExpression} · target ${target.id}`,
-          detailLabel: "rule",
-          detailFields: [
-            { label: "Rule", value: rule.name },
-            { label: "Target", value: targetName },
-            { label: "State", value: rule.state },
-            { label: "Schedule", value: rule.scheduleExpression },
-            { label: "Target ID", value: target.id },
-            { label: "Rule ARN", value: rule.arn },
-          ],
-          lastResult: target.lastResult ?? rule.lastResult,
+          id: `eventbridge-${r.name}-${t.id}`, type: "EVENTBRIDGE" as const, sourceName: r.name, sourceArn: r.arn,
+          targetName: tn, targetArn: fns.get(tn)?.arn ?? t.arn, state: r.state, detail: `${r.scheduleExpression} · target ${t.id}`, detailLabel: "rule", lastResult: t.lastResult ?? r.lastResult,
+          detailFields: kv([["Rule", r.name], ["Target", tn], ["State", r.state], ["Schedule", r.scheduleExpression], ["Target ID", t.id], ["Rule ARN", r.arn]]),
         };
       });
-    }),
-  );
-
-  const triggerRows = $derived<TriggerRow[]>([
-    ...sqsTriggers,
-    ...dynamodbTriggers,
-    ...snsTriggers,
-    ...eventBridgeTriggers,
-    ...apiTriggers,
-  ]);
-  const sqsCount = $derived(sqsTriggers.length);
-  const snsCount = $derived(snsTriggers.length);
-  const dynamodbCount = $derived(dynamodbTriggers.length);
-  const eventBridgeCount = $derived(eventBridgeTriggers.length);
-  const apiCount = $derived(apiTriggers.length);
+    });
+    const api: TriggerRow[] = (data?.connections ?? []).filter((c) => c.targetKind === "apigw-lambda" || c.targetKind === "apigw-sqs").flatMap((c) => {
+      const gw = gws.get(c.sourceFunction);
+      if (!gw) return [];
+      const tn = c.targetId || c.targetName, isL = c.targetKind === "apigw-lambda", ep = gw.apiEndpoint || gw.invokeUrl || gw.arn, integ = isL ? "AWS_PROXY" : "AWS(SQS)";
+      return [{
+        id: `api-${c.source}-${tn}`, type: "API" as const, sourceName: gw.name, sourceArn: ep, targetName: tn,
+        targetArn: isL ? (fns.get(tn)?.arn ?? tn) : (qs.get(tn)?.arn ?? qs.get(tn)?.url ?? tn),
+        state: "Configured", detail: `Integration ${integ} · Stage ${gw.defaultStage}`, detailLabel: "api",
+        detailFields: kv([["Gateway", gw.name], ["Target", tn], ["Integration", integ], ["Stage", gw.defaultStage], ["Endpoint", ep]]),
+      }];
+    });
+    return [...sqs, ...ddb, ...sns, ...eb, ...api];
+  });
 
   type TypeFilter = "ALL" | TriggerRow["type"];
-  let typeFilter = $state<TypeFilter>("ALL");
-
+  let typeFilter = $state<TypeFilter>("ALL"), query = $state(""), selectedTriggerID = $state<string | null>(null);
+  const cnt = (t: TriggerRow["type"]) => triggerRows.filter((r) => r.type === t).length;
+  const sqsCount = $derived(cnt("SQS")), snsCount = $derived(cnt("SNS")), ddbCount = $derived(cnt("DYNAMODB")), ebCount = $derived(cnt("EVENTBRIDGE")), apiCount = $derived(cnt("API"));
   const typeOptions = $derived<Array<{ id: TypeFilter; label: string; count: number }>>([
-    { id: "ALL", label: "All", count: triggerRows.length },
-    { id: "SQS", label: "SQS", count: sqsCount },
-    { id: "SNS", label: "SNS", count: snsCount },
-    { id: "DYNAMODB", label: "DDB", count: dynamodbCount },
-    { id: "EVENTBRIDGE", label: "EB", count: eventBridgeCount },
-    { id: "API", label: "API", count: apiCount },
+    { id: "ALL", label: "All", count: triggerRows.length }, { id: "SQS", label: "SQS", count: sqsCount }, { id: "SNS", label: "SNS", count: snsCount },
+    { id: "DYNAMODB", label: "DDB", count: ddbCount }, { id: "EVENTBRIDGE", label: "EB", count: ebCount }, { id: "API", label: "API", count: apiCount },
   ]);
 
-  let listCollapsed = $state(false);
-
-  function toggleListCollapse() {
-    listCollapsed = !listCollapsed;
-    try {
-      localStorage.setItem("tarn-triggers-list-collapsed", String(listCollapsed));
-    } catch {}
-  }
-
-  let query = $state("");
-
-  const visibleTriggers = $derived.by(() => {
-    const q = query.trim().toLowerCase();
-    const base = typeFilter === "ALL" ? triggerRows : triggerRows.filter((t) => t.type === typeFilter);
-    if (!q) return base;
-    return base.filter((trigger) =>
-      `${trigger.sourceName} ${trigger.targetName} ${trigger.type} ${trigger.state}`
-        .toLowerCase()
-        .includes(q),
-    );
+  const visible = $derived.by(() => {
+    const q = query.trim().toLowerCase(), base = typeFilter === "ALL" ? triggerRows : triggerRows.filter((t) => t.type === typeFilter);
+    return q ? base.filter((t) => `${t.sourceName} ${t.targetName} ${t.type} ${t.state}`.toLowerCase().includes(q)) : base;
   });
+  const selected = $derived(visible.find((t) => t.id === selectedTriggerID) ?? visible[0] ?? null);
+  const select = (id: string) => { selectedTriggerID = id; replaceHash("triggers", { id }); };
 
-  // Keyed by id: polling replaces the objects, so holding one would freeze the panel.
-  let selectedTriggerID = $state<string | null>(null);
-  const selectedTrigger = $derived(
-    visibleTriggers.find((trigger) => trigger.id === selectedTriggerID) ??
-      visibleTriggers[0] ??
-      null,
-  );
-
-  function lambdaNameFromEndpoint(endpoint: string): string {
-    const marker = ":function:";
-    const index = endpoint.indexOf(marker);
-    if (index < 0) return endpoint;
-    const tail = endpoint.slice(index + marker.length);
-    return tail.split(":")[0] || endpoint;
-  }
-
-  function queueNameFromEndpoint(endpoint: string): string {
-    if (endpoint.startsWith("arn:aws:sqs:")) {
-      const parts = endpoint.split(":");
-      return parts[parts.length - 1] || endpoint;
-    }
-    const slash = endpoint.lastIndexOf("/");
-    if (slash >= 0 && slash + 1 < endpoint.length) {
-      return endpoint.slice(slash + 1);
-    }
-    return endpoint;
-  }
-
-  function select(id: string) {
-    selectedTriggerID = id;
-    history.replaceState(null, "", `#triggers?id=${encodeURIComponent(id)}`);
-  }
-
-  function onKeydown(e: KeyboardEvent) {
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    if (visibleTriggers.length === 0) return;
-    e.preventDefault();
-    const idx = visibleTriggers.findIndex((t) => t.id === selectedTrigger?.id);
-    const forward = e.key === "ArrowDown" || e.key === "ArrowRight";
-    const next = forward ? Math.min(visibleTriggers.length - 1, idx + 1) : Math.max(0, idx - 1);
-    select(visibleTriggers[next].id);
-  }
-
-  onMount(() => {
-    const qs = window.location.hash.split("?")[1];
-    const id = qs ? new URLSearchParams(qs).get("id") : null;
-    if (id) selectedTriggerID = id;
-    try {
-      const saved = localStorage.getItem("tarn-triggers-list-collapsed");
-      if (saved !== null) {
-        listCollapsed = saved === "true";
-      }
-    } catch {}
-  });
+  onMount(() => { const id = hashParams().get("id"); if (id) selectedTriggerID = id; });
 </script>
 
-<div class="triggers">
-  <SectionHeader
-    title="Triggers"
-    description="{triggerRows.length} mappings · {sqsCount} sqs · {snsCount} sns · {dynamodbCount} ddb · {eventBridgeCount} eb · {apiCount} api"
-    {sidebarCollapsed}
-    {onToggleSidebar}
-  >
-    {#snippet actions()}
-      <div class="header-filter">
-        <MagnifyingGlassIcon size={12} />
-        <input
-          placeholder="Filter triggers..."
-          bind:value={query}
-          aria-label="Filter triggers"
-        />
-        {#if query}
-          <button
-            type="button"
-            class="clear-query-btn"
-            onclick={() => (query = "")}
-            aria-label="Clear filter"
-          >
-            &times;
-          </button>
-        {/if}
+<ResourceSection title="Triggers" description="{triggerRows.length} mappings · {sqsCount} sqs · {snsCount} sns · {ddbCount} ddb · {ebCount} eb · {apiCount} api" slug="triggers" {sidebarCollapsed} {onToggleSidebar} items={visible} totalCount={triggerRows.length} empty={!triggerRows.length} selectedId={selected?.id ?? null} getId={(t) => t.id} onSelect={(id) => select(id)} bind:query searchPlaceholder="Filter triggers..." listLabel="Trigger list" overviewLabel="Triggers overview" switcherLabel="Trigger switcher" skeletonCount={6}>
+  {#snippet emptyState()}<h2>No triggers yet</h2><p>Wire a queue, topic, rule or route to a function and the mapping appears here.</p>{/snippet}
+  {#snippet toolbarStats()}
+    {#each [["green", sqsCount, "sqs", "SQS"], ["red", snsCount, "sns", "SNS"], ["purple", ddbCount, "ddb", "DynamoDB"], ["blue", apiCount, "api", "API"]] as const as [dot, n, short, full] (short)}
+      <span class="toolbar-stat" title="{n} {full} triggers"><span class="status-dot {dot}"></span><span>{n} {short}</span></span>
+    {/each}
+  {/snippet}
+  {#snippet chip(t)}
+    {@const tone = triggerStateTone(t.state)}
+    <span class="chip-dot" style:background={tone === "green" ? "var(--accent-green, #10b981)" : tone === "amber" ? "var(--accent-amber, #f59e0b)" : tone === "red" ? "var(--accent-red, #fb7185)" : "var(--text-tertiary)"}></span>
+    <span class="chip-name">{t.sourceName} → {t.targetName}</span><span class="chip-badge">{t.type}</span>
+  {/snippet}
+  {#snippet list({ onKeydown, toggleListCollapse })}
+    <div class="flex gap-1 p-[3px] rounded-lg bg-[var(--bg-element)] border border-[var(--border-subtle)] mb-2" role="group" aria-label="Trigger type filter">
+      {#each typeOptions as opt (opt.id)}
+        <button type="button" class="flex-1 inline-flex items-center justify-center gap-1 h-[26px] rounded-md text-[11px] font-medium cursor-pointer {typeFilter === opt.id ? 'bg-white dark:bg-[var(--bg-surface,#1e1e24)] text-[var(--text-primary)] shadow-xs dark:shadow-none' : 'text-[var(--text-secondary)]'}" onclick={() => (typeFilter = opt.id)} aria-pressed={typeFilter === opt.id}>{opt.label}<span class="text-[10px] tabular-nums opacity-70">{opt.count}</span></button>
+      {/each}
+    </div>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="sec-list" onkeydown={onKeydown}>
+      <div class="search-row">
+        <label class="sec-search"><MagnifyingGlassIcon size={12} /><input placeholder="Filter triggers" bind:value={query} aria-label="Filter triggers" /><span class="count">{visible.length}</span></label>
+        <button type="button" class="collapse-list-btn" onclick={toggleListCollapse} title="Collapse trigger list" aria-label="Collapse trigger list"><SidebarSimpleIcon size={13} /></button>
       </div>
-      {#if filters.tagFilter}
-        <span class="filter" title={filters.tagFilter}>Tag <span>{filters.tagFilter}</span></span>
-      {/if}
-    {/snippet}
-  </SectionHeader>
-
-  {#if dashboard.loading && !dashboard.data}
-    <div class="layout">
-      <div class="skeleton-list">
-        {#each Array(6) as _, i (i)}<span style:--i={i}></span>{/each}
+      <div class="sec-rows">
+        {#each visible as t (t.id)}
+          <RcListRow mono title="{t.sourceName} → {t.targetName}" sub="{t.type} · {t.detail}" selected={t.id === selected?.id} onclick={() => select(t.id)}>
+            {#snippet trailing()}<RcTonePill tone={triggerStateTone(t.state)}>{t.state.toLowerCase()}</RcTonePill>{/snippet}
+          </RcListRow>
+        {:else}<p class="sec-none">No match for “{query}”</p>{/each}
       </div>
     </div>
-  {:else if triggerRows.length === 0}
-    <div class="blank">
-      <h2>No triggers yet</h2>
-      <p>Wire a queue, topic, rule or route to a function and the mapping appears here.</p>
-    </div>
-  {:else}
-    <div class="layout" class:list-collapsed={listCollapsed}>
-      {#if listCollapsed}
-        <div class="list-toolbar" role="toolbar" aria-label="Triggers overview">
-          <div class="toolbar-leading">
-            <button
-              type="button"
-              class="expand-list-btn"
-              onclick={toggleListCollapse}
-              title="Expand trigger list"
-              aria-label="Expand trigger list"
-            >
-              <SidebarSimpleIcon size={13} weight="fill" />
-              <span class="expand-label">Trigger list</span>
-              <span class="count-badge">{triggerRows.length}</span>
-            </button>
-
-            {#if sidebarCollapsed}
-              <span class="toolbar-divider" aria-hidden="true"></span>
-              <div class="toolbar-stats">
-                <span class="toolbar-stat" title="{sqsCount} SQS triggers">
-                  <span class="status-dot green"></span>
-                  <span>{sqsCount} sqs</span>
-                </span>
-                <span class="toolbar-stat" title="{snsCount} SNS triggers">
-                  <span class="status-dot red"></span>
-                  <span>{snsCount} sns</span>
-                </span>
-                <span class="toolbar-stat" title="{dynamodbCount} DynamoDB triggers">
-                  <span class="status-dot purple"></span>
-                  <span>{dynamodbCount} ddb</span>
-                </span>
-                <span class="toolbar-stat" title="{apiCount} API triggers">
-                  <span class="status-dot blue"></span>
-                  <span>{apiCount} api</span>
-                </span>
-              </div>
-            {/if}
-          </div>
-
-          <div class="toolbar-trailing">
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div class="chips-row" role="tablist" tabindex="0" aria-label="Trigger switcher" onkeydown={onKeydown}>
-              {#each visibleTriggers as trigger (trigger.id)}
-                {@const tone = triggerStateTone(trigger.state)}
-                <button
-                  type="button"
-                  role="tab"
-                  class="item-chip"
-                  class:selected={trigger.id === selectedTrigger?.id}
-                  aria-selected={trigger.id === selectedTrigger?.id}
-                  onclick={() => select(trigger.id)}
-                  title="{trigger.sourceName} → {trigger.targetName} ({trigger.type} · {trigger.state})"
-                >
-                  <span
-                    class="chip-dot"
-                    style:background={tone === "green" ? "var(--accent-green, #10b981)" : tone === "amber" ? "var(--accent-amber, #f59e0b)" : tone === "red" ? "var(--accent-red, #fb7185)" : "var(--text-tertiary)"}
-                  ></span>
-                  <span class="chip-name">{trigger.sourceName} → {trigger.targetName}</span>
-                  <span class="chip-badge">{trigger.type}</span>
-                </button>
-              {:else}
-                <span class="chips-none">No match for "{query}"</span>
-              {/each}
-            </div>
-          </div>
-        </div>
-      {/if}
-
-      {#if !listCollapsed}
-        <RcResizableAside
-          storageKey="tarn-triggers-list-width"
-          collapsible={true}
-          onToggleCollapse={toggleListCollapse}
-        >
-          <div class="type-filter" role="group" aria-label="Trigger type filter">
-            {#each typeOptions as option (option.id)}
-              <button
-                type="button"
-                class:active={typeFilter === option.id}
-                onclick={() => (typeFilter = option.id)}
-                aria-pressed={typeFilter === option.id}
-              >
-                {option.label}
-                <span>{option.count}</span>
-              </button>
-            {/each}
-          </div>
-          <TriggerList
-            triggers={visibleTriggers}
-            selectedId={selectedTrigger?.id ?? null}
-            onselect={select}
-            bind:query
-            onToggleCollapse={toggleListCollapse}
-          />
-        </RcResizableAside>
-      {/if}
-
-      {#if selectedTrigger}
-        {#key selectedTrigger.id}
-          <TriggerDetail trigger={selectedTrigger} />
-        {/key}
-      {:else}
-        <div class="blank">
-          <h2>Nothing selected</h2>
-          <p>No {typeFilter === "ALL" ? "" : `${typeFilter.toLowerCase()} `}triggers match. Pick another type.</p>
-        </div>
-      {/if}
-    </div>
-  {/if}
-</div>
-
-<style>
-  .triggers { display: flex; flex-direction: column; min-height: 100%; }
-  .layout {
-    display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 28px; padding: 20px 0 48px;
-    max-width: 1320px; align-items: start;
-  }
-  @media (max-width: 900px) {
-    .layout { grid-template-columns: minmax(0, 1fr); }
-  }
-
-  .filter {
-    display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border-radius: 8px;
-    border: 1px solid var(--border-subtle); font-size: 11px; color: var(--text-tertiary);
-    background: #ffffff;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-  }
-  .filter span { font-family: var(--font-mono, ui-monospace, monospace); color: var(--text-primary); }
-
-  :global(.dark) .filter {
-    background: var(--bg-element);
-    box-shadow: none;
-  }
-
-  .type-filter {
-    display: flex; gap: 4px; padding: 3px; border-radius: 8px;
-    background: var(--bg-element); border: 1px solid var(--border-subtle);
-    margin-bottom: 8px;
-  }
-  .type-filter button {
-    flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-    height: 26px; border: 0; border-radius: 6px; background: transparent;
-    font-size: 11px; font-weight: 500; color: var(--text-secondary); cursor: pointer;
-    transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
-  }
-  .type-filter button.active {
-    background: #ffffff; color: var(--text-primary);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-  }
-  .type-filter button span {
-    font-size: 10px; font-variant-numeric: tabular-nums; opacity: 0.7;
-  }
-
-  :global(.dark) .type-filter button.active {
-    background: var(--bg-surface, #1e1e24);
-    box-shadow: none;
-  }
-
-  .blank { padding: 64px 0; text-align: center; animation: fadeUp 320ms var(--ease-snappy) both; }
-  .blank h2 { font-size: 14px; font-weight: 600; color: var(--text-primary); }
-  .blank p { margin-top: 4px; font-size: 12px; color: var(--text-secondary); }
-
-  .skeleton-list { display: flex; flex-direction: column; gap: 6px; width: 260px; }
-  .skeleton-list span {
-    height: 34px; border-radius: 8px; background: var(--bg-element);
-    animation: pulse 1.4s ease-in-out infinite; animation-delay: calc(var(--i) * 80ms);
-  }
-  @keyframes pulse { 50% { opacity: 0.5; } }
-  @keyframes fadeUp { from { opacity: 0; transform: translateY(6px); } }
-  @media (prefers-reduced-motion: reduce) {
-    .blank, .skeleton-list span { animation: none; }
-  }
-</style>
+  {/snippet}
+  {#snippet detail()}
+    {#if selected}{#key selected.id}<TriggerDetail trigger={selected} />{/key}
+    {:else}<div class="sec-blank"><h2>Nothing selected</h2><p>No {typeFilter === "ALL" ? "" : `${typeFilter.toLowerCase()} `}triggers match. Pick another type.</p></div>{/if}
+  {/snippet}
+</ResourceSection>

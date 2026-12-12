@@ -1,533 +1,247 @@
 <script lang="ts">
-  import {
-    ArrowsInSimpleIcon,
-    ArrowsOutSimpleIcon,
-    CommandIcon,
-  } from "phosphor-svelte";
-
-  const isMac = /mac/i.test(navigator.platform);
+  import { ArrowsInSimpleIcon, ArrowsOutSimpleIcon, CommandIcon } from "phosphor-svelte";
   import GatewayDetailsPanel from "#lib/components/topology/gateway-details-panel.svelte";
-  import {
-    getDashboard,
-    getDashboardFilters,
-    getVisibleInfra,
-  } from "#lib/state.svelte";
+  import { getDashboard, getDashboardFilters, getVisibleInfra } from "#lib/state.svelte";
+  import { resolveDirectPrototypeFilter, matchesResourceFilter, matchesInfrastructureFilter } from "#lib/filter-utils";
   import type { InfraProbe } from "#lib/types";
-  import type {
-    InfraNodePosition,
-    NodeOverride,
-  } from "./topology-connection-model";
-  import type { NodeSide, NodeSize, TopologyArrangement } from "./topology-connection-model";
+  import type { InfraNodePosition, NodeOverride, NodeSide, NodeSize, TopologyArrangement } from "./topology-connection-model";
   import { resolveTopologyNodeSize, resolveTopologyNodeView } from "./registry";
   import { normalizeTopologyExternalKind } from "./topology-canvas-theme";
   import TopologyComponentsView from "./TopologyComponentsView.svelte";
   import TopologyConnectionView from "./TopologyConnectionView.svelte";
   import type { NodeKind } from "./types";
-  import { resolveDirectPrototypeFilter, matchesResourceFilter, matchesInfrastructureFilter } from "#lib/filter-utils";
+
+  const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
+  const STORAGE = {
+    infraOrder: "tarn-ui-topology-infra-order-v1",
+    positions: "tarn-ui-topology-all-positions-v4",
+    arrangement: "tarn-ui-topology-arrangement-v1",
+    overrides: "tarn-ui-topology-node-overrides-v1",
+  } as const;
+  const NODE_KINDS = new Set<string>([
+    "gateway", "eventbridge", "topic", "queue", "dynamodb",
+    "bucket", "function", "secret", "extension", "infra",
+  ]);
+  const VALID_SIDES = new Set(["top", "bottom", "left", "right"]);
+  const VALID_SIZES = new Set(["small", "medium", "large"]);
 
   const dashboard = getDashboard();
   const filters = getDashboardFilters();
-  const directTopologyFilter = $derived(
-    resolveDirectPrototypeFilter(filters.tagFilter),
-  );
-  const gateways = $derived(
-    (dashboard.data?.gateways ?? []).filter((gw) =>
-      matchesResourceFilter("gateway", filters.tagFilter, gw.tags),
-    ),
-  );
-  const functions = $derived(
-    (dashboard.data?.functions ?? []).filter((fn) =>
-      matchesResourceFilter("function", filters.tagFilter, fn.tags),
-    ),
-  );
-  const queues = $derived(
-    (dashboard.data?.queues ?? []).filter((q) =>
-      matchesResourceFilter("queue", filters.tagFilter, q.tags),
-    ),
-  );
-  const dynamodbTables = $derived(
-    (dashboard.data?.dynamodbTables ?? []).filter(() =>
-      matchesResourceFilter("dynamodb", filters.tagFilter),
-    ),
-  );
-  const topics = $derived(
-    (dashboard.data?.topics ?? []).filter((t) =>
-      matchesResourceFilter("topic", filters.tagFilter, t.tags),
-    ),
-  );
-  const secrets = $derived(
-    (dashboard.data?.secrets ?? []).filter((s) =>
-      matchesResourceFilter("secret", filters.tagFilter, s.tags),
-    ),
-  );
-  const buckets = $derived(
-    (dashboard.data?.buckets ?? []).filter((bucket) =>
-      matchesResourceFilter("bucket", filters.tagFilter),
-    ),
-  );
-  const eventSourceMappings = $derived(
-    directTopologyFilter ? [] : (dashboard.data?.eventSourceMappings ?? []),
-  );
-  const eventBridgeRules = $derived(
-    (dashboard.data?.eventBridgeRules ?? []).filter(() => matchesResourceFilter("eventbridge", filters.tagFilter)),
-  );
+  const directTopologyFilter = $derived(resolveDirectPrototypeFilter(filters.tagFilter));
+  const f = <T,>(list: T[] | undefined, kind: Parameters<typeof matchesResourceFilter>[0], getTags?: (x: T) => Record<string, string> | undefined) =>
+    (list ?? []).filter((x) => matchesResourceFilter(kind, filters.tagFilter, getTags?.(x)));
+
+  const gateways = $derived(f(dashboard.data?.gateways, "gateway", (g) => g.tags));
+  const functions = $derived(f(dashboard.data?.functions, "function", (x) => x.tags));
+  const queues = $derived(f(dashboard.data?.queues, "queue", (q) => q.tags));
+  const dynamodbTables = $derived(f(dashboard.data?.dynamodbTables, "dynamodb"));
+  const topics = $derived(f(dashboard.data?.topics, "topic", (t) => t.tags));
+  const secrets = $derived(f(dashboard.data?.secrets, "secret", (s) => s.tags));
+  const buckets = $derived(f(dashboard.data?.buckets, "bucket"));
+  const eventBridgeRules = $derived(f(dashboard.data?.eventBridgeRules, "eventbridge"));
+  const eventSourceMappings = $derived(directTopologyFilter ? [] : (dashboard.data?.eventSourceMappings ?? []));
+  const infraConnections = $derived(directTopologyFilter ? [] : (dashboard.data?.connections ?? []));
   const infra = $derived(
     getVisibleInfra(dashboard.data?.infrastructure ?? []).filter((probe) =>
       matchesInfrastructureFilter(normalizeTopologyExternalKind(probe.kind), filters.tagFilter),
     ),
   );
-  const infraConnections = $derived(
-    directTopologyFilter ? [] : (dashboard.data?.connections ?? []),
-  );
   const recentTraces = $derived(dashboard.data?.recentTraces ?? []);
 
   let {
-    canvasExpanded = false,
-    bare = false,
-    onNavigate = (_tab: string) => {},
-    onExpandedChange = (_expanded: boolean) => {},
+    canvasExpanded = false, bare = false,
+    onNavigate = (_tab: string) => {}, onExpandedChange = (_expanded: boolean) => {},
   }: {
-    canvasExpanded?: boolean;
-    /** no toolbar or frame: the host gives it its edges and controls */
-    bare?: boolean;
-    onNavigate?: (tab: string) => void;
-    onExpandedChange?: (expanded: boolean) => void;
+    canvasExpanded?: boolean; bare?: boolean;
+    onNavigate?: (tab: string) => void; onExpandedChange?: (expanded: boolean) => void;
   } = $props();
 
-  let viewMode = $state<"components" | "connections">("connections");
-  let selectedGatewayId = $state("");
-  let viewportResetToken = $state(0);
-  let infraOrderIds = $state<string[]>([]);
-  let infraOrderHydrated = $state(false);
-  let allNodePositions = $state<Record<string, InfraNodePosition>>({});
-  let allPositionsHydrated = $state(false);
-  let allNodeOverrides = $state<Record<string, NodeOverride>>({});
-  let allOverridesHydrated = $state(false);
+  const readJson = <T,>(key: string, fallback: T): T => {
+    if (typeof window === "undefined") return fallback;
+    try { const raw = localStorage.getItem(key); return raw ? (JSON.parse(raw) as T) : fallback; } catch { return fallback; }
+  };
+  const saveJson = (key: string, value: unknown) => {
+    if (typeof window !== "undefined") localStorage.setItem(key, JSON.stringify(value));
+  };
+  const parseOverrideKind = (key: string): NodeKind | null => {
+    const i = key.indexOf(":");
+    const k = i === -1 ? key : key.slice(0, i);
+    return NODE_KINDS.has(k) ? (k as NodeKind) : null;
+  };
 
-  const INFRA_ORDER_STORAGE_KEY = "tarn-ui-topology-infra-order-v1";
-  // v4: only cards outside any section (the secrets cache) are placed
-  // freely; the rest live in the arrangement, relative to the layout.
-  const ALL_POSITIONS_STORAGE_KEY = "tarn-ui-topology-all-positions-v4";
-  const ARRANGEMENT_STORAGE_KEY = "tarn-ui-topology-arrangement-v1";
-  let arrangement = $state<TopologyArrangement>(readArrangement());
-
-  function readArrangement(): TopologyArrangement {
-    try {
-      const parsed = JSON.parse(localStorage.getItem(ARRANGEMENT_STORAGE_KEY) ?? "{}");
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch {
-      return {};
+  function loadPositions(): Record<string, InfraNodePosition> {
+    const raw = readJson<unknown>(STORAGE.positions, null);
+    if (!raw || typeof raw !== "object") return {};
+    const out: Record<string, InfraNodePosition> = {};
+    for (const [id, pos] of Object.entries(raw as Record<string, unknown>)) {
+      const p = pos as { x?: unknown; y?: unknown } | null;
+      if (p && typeof p === "object" && typeof p.x === "number" && typeof p.y === "number") {
+        out[id] = { x: p.x, y: p.y };
+      }
     }
+    return out;
   }
 
-  function saveArrangement(next: TopologyArrangement) {
-    arrangement = next;
-    localStorage.setItem(ARRANGEMENT_STORAGE_KEY, JSON.stringify(next));
-  }
-  const ALL_OVERRIDES_STORAGE_KEY = "tarn-ui-topology-node-overrides-v1";
-  const TOPOLOGY_NODE_KINDS: NodeKind[] = [
-    "gateway",
-    "eventbridge",
-    "topic",
-    "queue",
-    "dynamodb",
-    "bucket",
-    "function",
-    "secret",
-    "extension",
-    "infra",
-  ];
-
-  function infraNodeId(probe: InfraProbe): string {
-    return `${probe.kind}-${probe.host}-${probe.port}`;
-  }
-
-  function nodePositionStorageKey(kind: NodeKind, id: string): string {
-    return `${kind}:${id}`;
+  function loadOverrides(): Record<string, NodeOverride> {
+    const raw = readJson<unknown>(STORAGE.overrides, null);
+    if (!raw || typeof raw !== "object") return {};
+    const out: Record<string, NodeOverride> = {};
+    for (const [id, ov] of Object.entries(raw as Record<string, unknown>)) {
+      if (!ov || typeof ov !== "object") continue;
+      const c = ov as Record<string, unknown>;
+      const entry: NodeOverride = {};
+      const kind = parseOverrideKind(id);
+      if (VALID_SIDES.has(c.inputSide as string)) entry.inputSide = c.inputSide as NodeSide;
+      if (VALID_SIDES.has(c.outputSide as string)) entry.outputSide = c.outputSide as NodeSide;
+      if (c.expanded === true) entry.expanded = true;
+      if (VALID_SIZES.has(c.size as string)) {
+        entry.size = kind ? resolveTopologyNodeSize(kind, c.size as NodeSize) : (c.size as NodeSize);
+      }
+      if (kind && typeof c.view === "string") {
+        entry.view = resolveTopologyNodeView(kind, c.view, entry.size ?? "small");
+      }
+      if (entry.inputSide || entry.outputSide || entry.size || entry.view || entry.expanded) out[id] = entry;
+    }
+    return out;
   }
 
-  function parseOverrideKind(overrideKey: string): NodeKind | null {
-    const separatorIndex = overrideKey.indexOf(":");
-    const maybeKind =
-      separatorIndex === -1
-        ? overrideKey
-        : overrideKey.slice(0, separatorIndex);
-    return TOPOLOGY_NODE_KINDS.includes(maybeKind as NodeKind)
-      ? (maybeKind as NodeKind)
-      : null;
-  }
+  let viewMode = $state<"components" | "connections">("connections");
+  let selectedGatewayId = $state(""), viewportResetToken = $state(0);
+  let infraOrderIds = $state<string[]>((() => {
+    const raw = readJson<unknown>(STORAGE.infraOrder, []);
+    return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : [];
+  })());
+  let allNodePositions = $state<Record<string, InfraNodePosition>>(loadPositions());
+  let allNodeOverrides = $state<Record<string, NodeOverride>>(loadOverrides());
+  let arrangement = $state<TopologyArrangement>((() => {
+    const raw = readJson<unknown>(STORAGE.arrangement, {});
+    return raw && typeof raw === "object" ? (raw as TopologyArrangement) : {};
+  })());
 
+  const infraNodeId = (p: InfraProbe) => `${p.kind}-${p.host}-${p.port}`;
   const resourceCount = $derived(
-    gateways.length +
-      functions.length +
-      queues.length +
-      dynamodbTables.length +
-      topics.length +
-      buckets.length +
-      secrets.length +
-      infra.length,
+    gateways.length + functions.length + queues.length + dynamodbTables.length +
+      topics.length + buckets.length + secrets.length + infra.length,
   );
-
-  const connectionCount = $derived(
-    infraConnections.length + eventSourceMappings.length,
-  );
+  const connectionCount = $derived(infraConnections.length + eventSourceMappings.length);
   const panEnabled = $derived(canvasExpanded && viewMode === "connections");
-
-  const selectedGateway = $derived(
-    gateways.find((gw) => gw.apiId === selectedGatewayId) ?? null,
-  );
+  const selectedGateway = $derived(gateways.find((gw) => gw.apiId === selectedGatewayId) ?? null);
 
   $effect(() => {
-    if (
-      selectedGatewayId &&
-      !gateways.some((gw) => gw.apiId === selectedGatewayId)
-    ) {
-      selectedGatewayId = "";
-    }
+    if (selectedGatewayId && !gateways.some((gw) => gw.apiId === selectedGatewayId)) selectedGatewayId = "";
   });
 
   $effect(() => {
-    const visibleIds = infra.map((probe) => infraNodeId(probe));
-
-    if (typeof window !== "undefined" && !infraOrderHydrated) {
-      infraOrderHydrated = true;
-      try {
-        const raw = localStorage.getItem(INFRA_ORDER_STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            infraOrderIds = parsed.filter(
-              (v): v is string => typeof v === "string",
-            );
-          }
-        }
-      } catch {
-        infraOrderIds = [];
-      }
-    }
-
+    const visibleIds = infra.map(infraNodeId);
     const normalized = [
       ...infraOrderIds.filter((id) => visibleIds.includes(id)),
       ...visibleIds.filter((id) => !infraOrderIds.includes(id)),
     ];
-
-    if (
-      normalized.length !== infraOrderIds.length ||
-      normalized.some((id, i) => id !== infraOrderIds[i])
-    ) {
+    if (normalized.length !== infraOrderIds.length || normalized.some((id, i) => id !== infraOrderIds[i])) {
       infraOrderIds = normalized;
     }
   });
 
-  $effect(() => {
-    if (typeof window === "undefined" || !infraOrderHydrated) return;
-    localStorage.setItem(
-      INFRA_ORDER_STORAGE_KEY,
-      JSON.stringify(infraOrderIds),
-    );
-  });
+  $effect(() => saveJson(STORAGE.infraOrder, infraOrderIds));
+  $effect(() => saveJson(STORAGE.positions, allNodePositions));
+  $effect(() => saveJson(STORAGE.overrides, allNodeOverrides));
 
-  $effect(() => {
-    if (typeof window !== "undefined" && !allPositionsHydrated) {
-      allPositionsHydrated = true;
-      try {
-        const raw = localStorage.getItem(ALL_POSITIONS_STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === "object") {
-            const next: Record<string, InfraNodePosition> = {};
-            for (const [id, position] of Object.entries(parsed)) {
-              const candidate = position as { x?: unknown; y?: unknown };
-              if (
-                position &&
-                typeof position === "object" &&
-                typeof candidate.x === "number" &&
-                typeof candidate.y === "number"
-              ) {
-                next[id] = { x: candidate.x, y: candidate.y };
-              }
-            }
-            allNodePositions = next;
-          }
-        }
-      } catch {
-        allNodePositions = {};
-      }
-    }
-  });
-
-  $effect(() => {
-    if (typeof window === "undefined" || !allPositionsHydrated) return;
-    localStorage.setItem(
-      ALL_POSITIONS_STORAGE_KEY,
-      JSON.stringify(allNodePositions),
-    );
-  });
-
-  $effect(() => {
-    if (typeof window !== "undefined" && !allOverridesHydrated) {
-      allOverridesHydrated = true;
-      try {
-        const raw = localStorage.getItem(ALL_OVERRIDES_STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === "object") {
-            const validSides = new Set(["top", "bottom", "left", "right"]);
-            const validSizes = new Set(["small", "medium", "large"]);
-            const next: Record<string, NodeOverride> = {};
-            for (const [id, ov] of Object.entries(parsed)) {
-              if (!ov || typeof ov !== "object") continue;
-              const candidate = ov as Record<string, unknown>;
-              const entry: NodeOverride = {};
-              const kind = parseOverrideKind(id);
-              if (validSides.has(candidate.inputSide as string))
-                entry.inputSide = candidate.inputSide as NodeSide;
-              if (validSides.has(candidate.outputSide as string))
-                entry.outputSide = candidate.outputSide as NodeSide;
-              if (candidate.expanded === true) entry.expanded = true;
-              if (kind && validSizes.has(candidate.size as string)) {
-                entry.size = resolveTopologyNodeSize(
-                  kind,
-                  candidate.size as NodeSize,
-                );
-              } else if (validSizes.has(candidate.size as string)) {
-                entry.size = candidate.size as NodeSize;
-              }
-              if (kind && typeof candidate.view === "string") {
-                entry.view = resolveTopologyNodeView(
-                  kind,
-                  candidate.view,
-                  entry.size ?? "small",
-                );
-              }
-              if (
-                entry.inputSide ||
-                entry.outputSide ||
-                entry.size ||
-                entry.view
-              )
-                next[id] = entry;
-            }
-            allNodeOverrides = next;
-          }
-        }
-      } catch {
-        allNodeOverrides = {};
-      }
-    }
-  });
-
-  $effect(() => {
-    if (typeof window === "undefined" || !allOverridesHydrated) return;
-    localStorage.setItem(
-      ALL_OVERRIDES_STORAGE_KEY,
-      JSON.stringify(allNodeOverrides),
-    );
-  });
-
-  function openGateway(apiId: string) {
-    selectedGatewayId = apiId;
+  function saveArrangement(next: TopologyArrangement) {
+    arrangement = next;
+    saveJson(STORAGE.arrangement, next);
   }
 
-  function setNodePosition(
-    id: string,
-    kind: NodeKind,
-    position: InfraNodePosition,
-  ) {
-    allNodePositions = {
-      ...allNodePositions,
-      [nodePositionStorageKey(kind, id)]: position,
-    };
+  function setNodePosition(id: string, kind: NodeKind, position: InfraNodePosition) {
+    allNodePositions = { ...allNodePositions, [`${kind}:${id}`]: position };
   }
 
   function setNodeOverride(id: string, override: NodeOverride) {
     const kind = parseOverrideKind(id);
-    const nextOverride = { ...allNodeOverrides[id], ...override };
+    const next = { ...allNodeOverrides[id], ...override };
     if (kind) {
-      nextOverride.size = resolveTopologyNodeSize(kind, nextOverride.size);
-      nextOverride.view = resolveTopologyNodeView(
-        kind,
-        nextOverride.view,
-        nextOverride.size ?? "small",
-      );
+      next.size = resolveTopologyNodeSize(kind, next.size);
+      next.view = resolveTopologyNodeView(kind, next.view, next.size ?? "small");
     }
-
-    allNodeOverrides = {
-      ...allNodeOverrides,
-      [id]: nextOverride,
-    };
+    allNodeOverrides = { ...allNodeOverrides, [id]: next };
   }
 
-  function resetCanvasViewport() {
-    viewportResetToken += 1;
-  }
-
-  /** Back to the fitted view, for hosts that bring their own controls. */
-  export function recentre() {
-    resetCanvasViewport();
-  }
+  export function recentre() { viewportResetToken += 1; }
 
   function handleShortcutKeydown(event: KeyboardEvent) {
-    if (!canvasExpanded) return;
-    if (!(event.metaKey || event.ctrlKey)) return;
-    if (isEditableTarget(event.target)) return;
-
+    if (!canvasExpanded || !(event.metaKey || event.ctrlKey)) return;
+    const t = event.target;
+    if (t instanceof HTMLElement && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
     const key = event.key.toLowerCase();
-    // Done exploring (and not the browser's bookmark).
-    if (key === "d") {
-      event.preventDefault();
-      onExpandedChange(false);
-      return;
-    }
-    if (viewMode !== "connections") return;
-    if (key === "c") {
-      event.preventDefault();
-      resetCanvasViewport();
-    }
+    if (key === "d") { event.preventDefault(); onExpandedChange(false); }
+    else if (key === "c" && viewMode === "connections") { event.preventDefault(); recentre(); }
   }
-
-  function isEditableTarget(target: EventTarget | null): boolean {
-    return (
-      target instanceof HTMLElement &&
-      (target.isContentEditable ||
-        target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.tagName === "SELECT")
-    );
-  }
-
-  function closeGatewayPanel() {
-    selectedGatewayId = "";
-  }
-
 </script>
 
 <svelte:document onkeydown={handleShortcutKeydown} />
 
 <div class="h-full w-full min-w-0 flex flex-col">
-  <!-- Toolbar — above the bordered canvas area, outside the card -->
   {#if !bare}
-  <div class="flex shrink-0 items-center gap-2 pb-2">
-    <span class="font-mono text-[10px] text-muted-foreground/50">
-      {viewMode === "components"
-        ? `Explore and arrange ${resourceCount} resources of your infra below`
-        : `Explore and arrange ${connectionCount} links of your infra below`}
-    </span>
-    {#if canvasExpanded && viewMode === "connections"}
-      <span class="font-mono text-[10px] text-muted-foreground/40">
-        Shift+Click to multi-select
+    <div class="flex shrink-0 items-center gap-2 pb-2">
+      <span class="font-mono text-[10px] text-muted-foreground/50">
+        {viewMode === "components"
+          ? `Explore and arrange ${resourceCount} resources of your infra below`
+          : `Explore and arrange ${connectionCount} links of your infra below`}
       </span>
-    {/if}
-
-    <div class="ml-auto flex items-center gap-1.5">
       {#if canvasExpanded && viewMode === "connections"}
+        <span class="font-mono text-[10px] text-muted-foreground/40">Shift+Click to multi-select</span>
+      {/if}
+      <div class="ml-auto flex items-center gap-1.5">
+        {#if canvasExpanded && viewMode === "connections"}
+          <button
+            type="button" aria-label="Re-centre canvas" title="Re-centre canvas (Cmd/Ctrl+C)" onclick={recentre}
+            class="flex items-center gap-1 rounded px-2 py-1 font-mono text-[10px] text-muted-foreground/60 hover:bg-muted/60 hover:text-foreground transition-colors"
+          >
+            <CommandIcon size={11} />
+            <span>Re-centre <span class="text-muted-foreground/40">(cmd + c)</span></span>
+          </button>
+        {/if}
         <button
           type="button"
-          class="flex items-center gap-1 rounded px-2 py-1 font-mono text-[10px] text-muted-foreground/60 hover:bg-muted/60 hover:text-foreground transition-colors"
-          aria-label="Re-centre canvas"
-          title="Re-centre canvas (Cmd/Ctrl+C)"
-          onclick={resetCanvasViewport}
+          class="relative flex items-center justify-center rounded text-muted-foreground/60 hover:bg-muted/60 hover:text-foreground transition-colors {canvasExpanded ? 'min-w-6 h-6 px-1.5 gap-2' : 'group h-6 w-6'}"
+          aria-label={canvasExpanded ? "Collapse canvas" : "Expand canvas"}
+          title={canvasExpanded ? "Done (⌘D)" : "Expand canvas"}
+          onclick={() => onExpandedChange(!canvasExpanded)}
         >
-          <CommandIcon size={11} />
-          <span
-            >Re-centre <span class="text-muted-foreground/40">(cmd + c)</span
-            ></span
-          >
+          {#if !canvasExpanded}
+            <span class="absolute inset-0 rounded animate-[expand-ping_2.5s_ease-in-out_infinite] bg-primary/10"></span>
+            <ArrowsOutSimpleIcon size={13} class="relative" />
+          {:else}
+            <ArrowsInSimpleIcon size={13} />
+            <span class="font-mono text-[10px] leading-none rounded px-[5px] py-px border border-[color-mix(in_srgb,currentColor_30%,transparent)] opacity-70" aria-hidden="true">{isMac ? "⌘D" : "Ctrl D"}</span>
+          {/if}
         </button>
-      {/if}
-
-      <button
-        type="button"
-        class="relative flex items-center justify-center rounded text-muted-foreground/60 hover:bg-muted/60 hover:text-foreground transition-colors {canvasExpanded
-          ? 'min-w-6 h-6 px-1.5 gap-2'
-          : 'group h-6 w-6'}"
-        aria-label={canvasExpanded ? "Collapse canvas" : "Expand canvas"}
-        title={canvasExpanded ? "Done (⌘D)" : "Expand canvas"}
-        onclick={() => onExpandedChange(!canvasExpanded)}
-      >
-        {#if !canvasExpanded}
-          <span
-            class="absolute inset-0 rounded animate-[expand-ping_2.5s_ease-in-out_infinite] bg-primary/10"
-          ></span>
-        {/if}
-        {#if canvasExpanded}
-          <ArrowsInSimpleIcon size={13} />
-          <span class="font-mono text-[10px] leading-none rounded px-[5px] py-px border border-[color-mix(in_srgb,currentColor_30%,transparent)] opacity-70 aria-hidden" aria-hidden="true">{isMac ? "⌘D" : "Ctrl D"}</span>
-        {:else}
-          <ArrowsOutSimpleIcon size={13} class="relative" />
-        {/if}
-      </button>
+      </div>
     </div>
-  </div>
-
   {/if}
 
-  <!-- Canvas area -->
   <div class="flex-1 min-h-0 overflow-hidden {bare ? '' : 'rounded-md'}">
     <div class="flex flex-col lg:flex-row h-full min-h-0">
-      <div
-        class={`relative min-w-0 flex-1 ${
-          viewMode === "connections"
-            ? "overflow-hidden"
-            : "overflow-auto overscroll-contain"
-        }`}
-      >
+      <div class="relative min-w-0 flex-1 {viewMode === 'connections' ? 'overflow-hidden' : 'overflow-auto overscroll-contain'}">
         {#if viewMode === "components"}
-          <TopologyComponentsView
-            {gateways}
-            {functions}
-            {queues}
-            {dynamodbTables}
-            {topics}
-            {secrets}
-            {buckets}
-            {infra}
-            {canvasExpanded}
-            // onGatewayClick={openGateway}
-            {onNavigate}
-          />
+          <TopologyComponentsView {gateways} {functions} {queues} {dynamodbTables} {topics} {secrets} {buckets} {infra} {canvasExpanded} {onNavigate} />
         {:else}
           <TopologyConnectionView
-            {gateways}
-            {functions}
-            {queues}
-            {dynamodbTables}
-            {topics}
-            {secrets}
-            {buckets}
-            {infra}
-            {allNodePositions}
-            {allNodeOverrides}
-            {eventSourceMappings}
-            {infraConnections}
-            {eventBridgeRules}
-            {infraOrderIds}
-            {recentTraces}
-            {canvasExpanded}
-            {panEnabled}
-            {bare}
-            {viewportResetToken}
-            onGatewayClick={openGateway}
-            {arrangement}
+            {gateways} {functions} {queues} {dynamodbTables} {topics} {secrets} {buckets} {infra}
+            {allNodePositions} {allNodeOverrides} {eventSourceMappings} {infraConnections} {eventBridgeRules}
+            {infraOrderIds} {recentTraces} {canvasExpanded} {panEnabled} {bare} {viewportResetToken}
+            {arrangement} {onNavigate}
+            onGatewayClick={(id) => { selectedGatewayId = id; }}
             onNodePositionChange={setNodePosition}
             onNodeOverrideChange={setNodeOverride}
-            onSectionOrderChange={(id, keys) =>
-              saveArrangement({ ...arrangement, order: { ...arrangement.order, [id]: keys } })}
-            onSectionMove={(id, offset) =>
-              saveArrangement({ ...arrangement, offsets: { ...arrangement.offsets, [id]: offset } })}
-            {onNavigate}
+            onSectionOrderChange={(id, keys) => saveArrangement({ ...arrangement, order: { ...arrangement.order, [id]: keys } })}
+            onSectionMove={(id, offset) => saveArrangement({ ...arrangement, offsets: { ...arrangement.offsets, [id]: offset } })}
           />
         {/if}
       </div>
 
       {#if selectedGateway}
-        <div
-          class="w-full border-t border-border bg-muted/40 p-3 lg:w-[22rem] lg:border-l lg:border-t-0"
-        >
-          <GatewayDetailsPanel
-            gateway={selectedGateway}
-            onClose={closeGatewayPanel}
-          />
+        <div class="w-full border-t border-border bg-muted/40 p-3 lg:w-[22rem] lg:border-l lg:border-t-0">
+          <GatewayDetailsPanel gateway={selectedGateway} onClose={() => { selectedGatewayId = ""; }} />
         </div>
       {/if}
     </div>
@@ -536,14 +250,7 @@
 
 <style>
   @keyframes expand-ping {
-    0%,
-    100% {
-      opacity: 0;
-      transform: scale(1);
-    }
-    50% {
-      opacity: 1;
-      transform: scale(1.35);
-    }
+    0%, 100% { opacity: 0; transform: scale(1); }
+    50% { opacity: 1; transform: scale(1.35); }
   }
 </style>

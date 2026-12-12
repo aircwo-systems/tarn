@@ -1,10 +1,5 @@
 <script lang="ts" module>
-  export interface KvItem {
-    label: string;
-    value: string;
-    mono?: boolean;
-    dim?: boolean;
-  }
+  export interface KvItem { label: string; value: string; mono?: boolean; dim?: boolean; }
 </script>
 
 <script lang="ts">

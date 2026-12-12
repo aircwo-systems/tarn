@@ -7,23 +7,14 @@
   let { rule }: { rule: EventBridgeRuleSummary } = $props();
 
   let now = $state(Date.now());
-  onMount(() => {
-    const id = setInterval(() => (now = Date.now()), 1000);
-    return () => clearInterval(id);
-  });
+  onMount(() => { const id = setInterval(() => (now = Date.now()), 1000); return () => clearInterval(id); });
 
   const enabled = $derived(rule.state === "ENABLED");
   const last = $derived(rule.lastRunAt ? new Date(rule.lastRunAt).getTime() : NaN);
   const next = $derived(rule.nextRunAt ? new Date(rule.nextRunAt).getTime() : NaN);
   const interval = $derived(describeSchedule(rule.scheduleExpression).intervalMs);
-
-  // Window runs from the previous fire (or one interval back) to the next one.
   const start = $derived(Number.isFinite(last) ? last : Number.isFinite(next) && interval ? next - interval : NaN);
-  const progress = $derived(
-    enabled && Number.isFinite(start) && Number.isFinite(next) && next > start
-      ? Math.min(1, Math.max(0, (now - start) / (next - start)))
-      : 0,
-  );
+  const progress = $derived(enabled && Number.isFinite(start) && Number.isFinite(next) && next > start ? Math.min(1, Math.max(0, (now - start) / (next - start))) : 0);
 
   function countdown(target: number): string {
     const s = Math.round((target - now) / 1000);
@@ -41,17 +32,13 @@
     <span class="value">{rule.lastRunAt ? timeAgo(rule.lastRunAt, now) : "never"}</span>
     {#if rule.lastRunAt}<span class="sub">{formatDate(rule.lastRunAt)}</span>{/if}
   </div>
-
   <div class="track" aria-hidden="true">
     <span class="fill" style:transform="scaleX({progress})"></span>
     {#if enabled && progress > 0}<span class="head" style:left="{progress * 100}%"></span>{/if}
   </div>
-
   <div class="end right">
     <span class="label">Next run</span>
-    <span class="value" class:live={enabled && Number.isFinite(next)}>
-      {#if !enabled}paused{:else if Number.isFinite(next)}{countdown(next)}{:else}on event{/if}
-    </span>
+    <span class="value" class:live={enabled && Number.isFinite(next)}>{!enabled ? "paused" : Number.isFinite(next) ? countdown(next) : "on event"}</span>
     {#if enabled && rule.nextRunAt}<span class="sub">{formatDate(rule.nextRunAt)}</span>{/if}
   </div>
 </div>
@@ -65,20 +52,8 @@
   .value.live { color: var(--accent-green); }
   .sub { font-size: 10.5px; color: var(--text-tertiary); }
   .track { position: relative; height: 4px; border-radius: 4px; background: var(--bg-element); }
-  .fill {
-    position: absolute; inset: 0; border-radius: 4px; transform-origin: left;
-    background: color-mix(in srgb, var(--accent-green) 55%, transparent);
-    transition: transform 1s linear;
-  }
-  .head {
-    position: absolute; top: 50%; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%;
-    background: var(--accent-green); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent-green) 18%, transparent);
-    transition: left 1s linear;
-  }
+  .fill { position: absolute; inset: 0; border-radius: 4px; transform-origin: left; background: color-mix(in srgb, var(--accent-green) 55%, transparent); transition: transform 1s linear; }
+  .head { position: absolute; top: 50%; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: var(--accent-green); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent-green) 18%, transparent); transition: left 1s linear; }
   .off .value { color: var(--text-tertiary); }
-  @media (max-width: 700px) {
-    .timeline { grid-template-columns: 1fr 1fr; }
-    .track { grid-column: 1 / -1; grid-row: 2; }
-  }
-  @media (prefers-reduced-motion: reduce) { .fill, .head { transition: none; } }
+  @media (max-width: 700px) { .timeline { grid-template-columns: 1fr 1fr; } .track { grid-column: 1 / -1; grid-row: 2; } }
 </style>

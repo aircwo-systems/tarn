@@ -5,205 +5,124 @@ export type ManualAWSCredentials =
   | { kind: "long-lived"; accessKeyId: string; secretAccessKey: string }
   | { kind: "temporary"; accessKeyId: string; secretAccessKey: string; sessionToken: string };
 export type AWSCredentials = ManualAWSCredentials | { kind: "profile"; profile: string };
-export type AWSConnectionInput = {
-  name: string;
-  region: string;
-  credentials?: AWSCredentials;
-  acceptedIdentity?: AWSIdentity;
-};
+export type AWSConnectionInput = { name: string; region: string; credentials?: AWSCredentials; acceptedIdentity?: AWSIdentity };
 export type AWSOwnerState =
   | { kind: "unavailable"; reason: string }
   | { kind: "locked" }
   | { kind: "unlocked"; manualCredentialsAvailable: boolean };
+type Status = "verified" | "rejected" | "expired" | "unavailable" | "untested" | "needs-login";
 type AWSConnectionMetadata = {
-  id: string;
-  name: string;
-  region: string;
-  identity: AWSIdentity;
-  createdAt: string;
-  updatedAt: string;
-  lastVerifiedAt: string;
-  lastTestedAt: string;
-  status: "verified" | "rejected" | "expired" | "unavailable" | "untested" | "needs-login";
-  message: string;
+  id: string; name: string; region: string; identity: AWSIdentity;
+  createdAt: string; updatedAt: string; lastVerifiedAt: string; lastTestedAt: string;
+  status: Status; message: string;
 };
 export type AWSConnection = AWSConnectionMetadata &
-  (
-    | { kind: "profile"; profile: string }
-    | { kind: "long-lived" | "temporary"; accessKeySuffix: string }
-  );
+  ({ kind: "profile"; profile: string } | { kind: "long-lived" | "temporary"; accessKeySuffix: string });
 
+const VALID_STATUSES = new Set<string>(["verified", "rejected", "expired", "unavailable", "untested", "needs-login"]);
+const BASE = "/_tarn/admin/aws-connections";
 let csrfToken = "";
 let unlockPromise: Promise<void> | null = null;
 let unlockError = "";
 
 export class AWSConnectionError extends Error {
-  constructor(
-    message: string,
-    readonly identity?: AWSIdentity,
-    readonly status = 0,
-  ) {
+  constructor(message: string, readonly identity?: AWSIdentity, readonly status = 0) {
     super(message);
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const textField = (body: Record<string, unknown>, key: string): string => {
+  const v = body[key];
+  if (typeof v !== "string") throw new Error("Tarn returned invalid AWS connection metadata.");
+  return v;
+};
+
+function parseIdentity(v: unknown): AWSIdentity {
+  if (!isRecord(v)) throw new Error("Tarn returned an invalid AWS identity.");
+  return { accountId: textField(v, "accountId"), arn: textField(v, "arn") };
 }
 
-function textField(body: Record<string, unknown>, key: string): string {
-  const value = body[key];
-  if (typeof value !== "string") throw new Error("Tarn returned invalid AWS connection metadata.");
-  return value;
-}
-
-function parseIdentity(value: unknown): AWSIdentity {
-  if (!isRecord(value)) throw new Error("Tarn returned an invalid AWS identity.");
-  return { accountId: textField(value, "accountId"), arn: textField(value, "arn") };
-}
-
-function parseConnection(value: unknown): AWSConnection {
-  if (!isRecord(value)) throw new Error("Tarn returned invalid AWS connection metadata.");
-  const kind = value.kind;
-  const status = value.status;
-  if (kind !== "long-lived" && kind !== "temporary" && kind !== "profile")
-    throw new Error("Unsupported AWS credential kind.");
-  if (
-    status !== "verified" &&
-    status !== "rejected" &&
-    status !== "expired" &&
-    status !== "unavailable" &&
-    status !== "untested" &&
-    status !== "needs-login"
-  )
-    throw new Error("Unsupported AWS connection status.");
-  const metadata: AWSConnectionMetadata = {
-    id: textField(value, "id"),
-    name: textField(value, "name"),
-    region: textField(value, "region"),
-    status,
-    identity: parseIdentity(value.identity),
-    createdAt: textField(value, "createdAt"),
-    updatedAt: textField(value, "updatedAt"),
-    lastVerifiedAt: textField(value, "lastVerifiedAt"),
-    lastTestedAt: textField(value, "lastTestedAt"),
-    message: typeof value.message === "string" ? value.message : "",
+function parseConnection(v: unknown): AWSConnection {
+  if (!isRecord(v)) throw new Error("Tarn returned invalid AWS connection metadata.");
+  const { kind, status } = v;
+  if (kind !== "long-lived" && kind !== "temporary" && kind !== "profile") throw new Error("Unsupported AWS credential kind.");
+  if (typeof status !== "string" || !VALID_STATUSES.has(status)) throw new Error("Unsupported AWS connection status.");
+  const meta: AWSConnectionMetadata = {
+    id: textField(v, "id"), name: textField(v, "name"), region: textField(v, "region"),
+    status: status as Status, identity: parseIdentity(v.identity),
+    createdAt: textField(v, "createdAt"), updatedAt: textField(v, "updatedAt"),
+    lastVerifiedAt: textField(v, "lastVerifiedAt"), lastTestedAt: textField(v, "lastTestedAt"),
+    message: typeof v.message === "string" ? v.message : "",
   };
   return kind === "profile"
-    ? { ...metadata, kind, profile: textField(value, "profile") }
-    : { ...metadata, kind, accessKeySuffix: textField(value, "accessKeySuffix") };
+    ? { ...meta, kind, profile: textField(v, "profile") }
+    : { ...meta, kind, accessKeySuffix: textField(v, "accessKeySuffix") };
 }
 
 async function request(path: string, method = "GET", body?: unknown): Promise<unknown> {
   const headers = new Headers({ Accept: "application/json" });
   if (method !== "GET") headers.set("X-Tarn-CSRF", csrfToken);
   if (body !== undefined) headers.set("Content-Type", "application/json");
-  if (path === "/_tarn/owner/session" && method === "POST")
-    headers.set("X-Tarn-Owner-Request", "1");
-  const response = await fetchInstanceResource(path, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-    cache: "no-store",
-  });
-  if (response.status === 204) return null;
-  const result: unknown = await response.json().catch(() => null);
-  if (!response.ok) {
-    if (response.status === 401) csrfToken = "";
-    const message =
-      isRecord(result) && typeof result.error === "string"
-        ? result.error
-        : "Could not reach AWS connection management.";
-    const identity =
-      isRecord(result) && result.identity !== undefined
-        ? parseIdentity(result.identity)
-        : undefined;
-    throw new AWSConnectionError(message, identity, response.status);
+  if (path === "/_tarn/owner/session" && method === "POST") headers.set("X-Tarn-Owner-Request", "1");
+  const res = await fetchInstanceResource(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: "no-store" });
+  if (res.status === 204) return null;
+  const result: unknown = await res.json().catch(() => null);
+  if (!res.ok) {
+    if (res.status === 401) csrfToken = "";
+    const msg = isRecord(result) && typeof result.error === "string" ? result.error : "Could not reach AWS connection management.";
+    const identity = isRecord(result) && result.identity !== undefined ? parseIdentity(result.identity) : undefined;
+    throw new AWSConnectionError(msg, identity, res.status);
   }
   return result;
 }
 
-// Strip the capability synchronously, before routing remembers the fragment.
-// It is exchanged once and is never written to browser storage or telemetry.
 export function unlockAWSOwnerFromLocation(): Promise<void> {
   if (typeof window === "undefined") return Promise.resolve();
-  const params = new URLSearchParams(window.location.hash.split("?").slice(1).join("?"));
-  const token = params.get("aws-unlock");
+  const token = new URLSearchParams(window.location.hash.split("?").slice(1).join("?")).get("aws-unlock");
   if (!token) return unlockPromise ?? Promise.resolve();
-  window.history.replaceState(
-    window.history.state,
-    "",
-    `${window.location.pathname}${window.location.search}#settings?section=aws`,
-  );
+  window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}#settings?section=aws`);
   unlockError = "";
   unlockPromise = request("/_tarn/owner/session", "POST", { token }).then(
-    () => {
-      unlockError = "";
-    },
-    (error: unknown) => {
-      unlockError = error instanceof Error ? error.message : "Could not unlock AWS connections.";
-    },
+    () => { unlockError = ""; },
+    (err: unknown) => { unlockError = err instanceof Error ? err.message : "Could not unlock AWS connections."; },
   );
   return unlockPromise;
 }
 
-export function ownerUnlockError(): string {
-  return unlockError;
-}
+export const ownerUnlockError = () => unlockError;
 
 export async function fetchAWSOwnerState(): Promise<AWSOwnerState> {
   await unlockAWSOwnerFromLocation();
-  const result = await request("/_tarn/owner/status");
-  if (!isRecord(result)) throw new Error("Tarn returned an invalid owner session.");
+  const res = await request("/_tarn/owner/status");
+  if (!isRecord(res)) throw new Error("Tarn returned an invalid owner session.");
   csrfToken = "";
-  if (result.available === false)
-    return { kind: "unavailable", reason: textField(result, "reason") };
-  if (result.available !== true || typeof result.authenticated !== "boolean")
-    throw new Error("Tarn returned an invalid owner session.");
-  if (!result.authenticated) return { kind: "locked" };
-  csrfToken = textField(result, "csrfToken");
-  if (typeof result.manualCredentialsAvailable !== "boolean")
-    throw new Error("Tarn returned an invalid owner configuration.");
-  return { kind: "unlocked", manualCredentialsAvailable: result.manualCredentialsAvailable };
+  if (res.available === false) return { kind: "unavailable", reason: textField(res, "reason") };
+  if (res.available !== true || typeof res.authenticated !== "boolean") throw new Error("Tarn returned an invalid owner session.");
+  if (!res.authenticated) return { kind: "locked" };
+  csrfToken = textField(res, "csrfToken");
+  if (typeof res.manualCredentialsAvailable !== "boolean") throw new Error("Tarn returned an invalid owner configuration.");
+  return { kind: "unlocked", manualCredentialsAvailable: res.manualCredentialsAvailable };
 }
 
-const base = "/_tarn/admin/aws-connections";
-
 export async function fetchAWSProfiles(): Promise<string[]> {
-  const result = await request(`${base}/profiles`);
-  if (!isRecord(result) || !Array.isArray(result.profiles))
-    throw new Error("Tarn returned invalid AWS profile names.");
-  return result.profiles.map((name: unknown) => {
-    if (typeof name !== "string") throw new Error("Tarn returned an invalid AWS profile name.");
-    return name;
+  const res = await request(`${BASE}/profiles`);
+  if (!isRecord(res) || !Array.isArray(res.profiles)) throw new Error("Tarn returned invalid AWS profile names.");
+  return res.profiles.map((n: unknown) => {
+    if (typeof n !== "string") throw new Error("Tarn returned an invalid AWS profile name.");
+    return n;
   });
 }
 
 export async function fetchAWSConnections(): Promise<AWSConnection[]> {
-  const result = await request(base);
-  if (!isRecord(result) || !Array.isArray(result.connections))
-    throw new Error("Tarn returned an invalid AWS connection list.");
-  return result.connections.map(parseConnection);
+  const res = await request(BASE);
+  if (!isRecord(res) || !Array.isArray(res.connections)) throw new Error("Tarn returned an invalid AWS connection list.");
+  return res.connections.map(parseConnection);
 }
 
-export async function saveAWSConnection(
-  id: string | null,
-  input: AWSConnectionInput,
-): Promise<AWSConnection> {
-  return parseConnection(
-    await request(id ? `${base}/${encodeURIComponent(id)}` : base, id ? "PATCH" : "POST", input),
-  );
-}
+export const saveAWSConnection = async (id: string | null, input: AWSConnectionInput) =>
+  parseConnection(await request(id ? `${BASE}/${encodeURIComponent(id)}` : BASE, id ? "PATCH" : "POST", input));
 
-export async function testAWSConnection(id: string): Promise<AWSConnection> {
-  return parseConnection(await request(`${base}/${encodeURIComponent(id)}/test`, "POST"));
-}
-
-export async function deleteAWSConnection(id: string): Promise<void> {
-  await request(`${base}/${encodeURIComponent(id)}`, "DELETE");
-}
-
-export async function lockAWSConnections(): Promise<void> {
-  await request("/_tarn/owner/session", "DELETE");
-  csrfToken = "";
-}
+export const testAWSConnection = async (id: string) => parseConnection(await request(`${BASE}/${encodeURIComponent(id)}/test`, "POST"));
+export const deleteAWSConnection = async (id: string) => { await request(`${BASE}/${encodeURIComponent(id)}`, "DELETE"); };
+export const lockAWSConnections = async () => { await request("/_tarn/owner/session", "DELETE"); csrfToken = ""; };

@@ -1,90 +1,86 @@
 import type { NodeKind, NodeSize, NodeView } from "../types";
-import { bucketTopologyRegistry } from "./bucket-topology-registry";
-import { dynamodbTopologyRegistry } from "./dynamodb-topology-registry";
-import { eventbridgeTopologyRegistry } from "./eventbridge-topology-registry";
-import { extensionTopologyRegistry } from "./extension-topology-registry";
-import { functionTopologyRegistry } from "./function-topology-registry";
-import { gatewayTopologyRegistry } from "./gateway-topology-registry";
-import { infraTopologyRegistry } from "./infra-topology-registry";
-import { queueTopologyRegistry } from "./queue-topology-registry";
-import { secretTopologyRegistry } from "./secret-topology-registry";
-import { topicTopologyRegistry } from "./topic-topology-registry";
-import type { TopologyNodeRegistry, TopologyNodeViewDefinition } from "./types";
 
-const standardTopologyRegistry: TopologyNodeRegistry = {
-  kind: "gateway",
+export interface TopologyNodeViewDefinition {
+  id: NodeView;
+  label: string;
+  supportedSizes: readonly NodeSize[];
+}
+
+export interface TopologyNodeRegistry {
+  kind: NodeKind;
+  configTab?: string;
+  defaultView: NodeView;
+  supportedSizes: readonly NodeSize[];
+  views: readonly TopologyNodeViewDefinition[];
+}
+
+const S: readonly NodeSize[] = ["small"];
+const SM: readonly NodeSize[] = ["small", "medium"];
+const ML: readonly NodeSize[] = ["medium", "large"];
+const SML: readonly NodeSize[] = ["small", "medium", "large"];
+
+const standard = (
+  kind: NodeKind,
+  configTab?: string,
+  supportedSizes: readonly NodeSize[] = S,
+): TopologyNodeRegistry => ({
+  kind,
+  configTab,
   defaultView: "standard",
-  supportedSizes: ["small"],
-  views: [
-    {
-      id: "standard",
-      label: "Standard",
-      supportedSizes: ["small"],
-    },
-  ],
+  supportedSizes,
+  views: [{ id: "standard", label: "Standard", supportedSizes }],
+});
+
+const REGISTRY: Record<NodeKind, TopologyNodeRegistry> = {
+  gateway: standard("gateway", "gateways"),
+  eventbridge: standard("eventbridge", "eventbridge", SML),
+  topic: standard("topic", "sns"),
+  queue: standard("queue", "queues"),
+  dynamodb: standard("dynamodb", "dynamodb", SML),
+  bucket: {
+    kind: "bucket",
+    configTab: "storage",
+    defaultView: "standard",
+    supportedSizes: SML,
+    views: [
+      { id: "standard", label: "Standard", supportedSizes: SML },
+      { id: "recent-artifacts", label: "Recent artifacts", supportedSizes: ML },
+      { id: "artifact-grid", label: "Artifact grid", supportedSizes: ML },
+    ],
+  },
+  function: standard("function", "functions", SML),
+  secret: standard("secret", "secrets", S),
+  extension: standard("extension", "secrets", SM),
+  infra: standard("infra", undefined, SM),
 };
 
-const topologyRegistryByKind = {
-  gateway: gatewayTopologyRegistry,
-  eventbridge: eventbridgeTopologyRegistry,
-  topic: topicTopologyRegistry,
-  queue: queueTopologyRegistry,
-  dynamodb: dynamodbTopologyRegistry,
-  bucket: bucketTopologyRegistry,
-  function: functionTopologyRegistry,
-  secret: secretTopologyRegistry,
-  extension: extensionTopologyRegistry,
-  infra: infraTopologyRegistry,
-} satisfies Record<NodeKind, TopologyNodeRegistry>;
+const FALLBACK = standard("gateway");
 
-export function getTopologyNodeRegistry(kind: NodeKind): TopologyNodeRegistry {
-  return topologyRegistryByKind[kind] ?? standardTopologyRegistry;
-}
+export const getTopologyNodeRegistry = (kind: NodeKind): TopologyNodeRegistry =>
+  REGISTRY[kind] ?? FALLBACK;
 
-export function getTopologyNodeViews(
+export const getTopologyNodeViews = (kind: NodeKind, size: NodeSize = "small"): TopologyNodeViewDefinition[] =>
+  getTopologyNodeRegistry(kind).views.filter((v) => v.supportedSizes.includes(size));
+
+export const getTopologyNodeSupportedSizes = (kind: NodeKind): readonly NodeSize[] =>
+  getTopologyNodeRegistry(kind).supportedSizes;
+
+export const resolveTopologyNodeSize = (kind: NodeKind, requested: NodeSize | undefined): NodeSize => {
+  const sizes = getTopologyNodeSupportedSizes(kind);
+  return requested && sizes.includes(requested) ? requested : (sizes[0] ?? "small");
+};
+
+export const resolveTopologyNodeView = (
   kind: NodeKind,
+  requested: NodeView | undefined,
   size: NodeSize = "small",
-): TopologyNodeViewDefinition[] {
-  return getTopologyNodeRegistry(kind).views.filter((view) =>
-    view.supportedSizes.includes(size),
-  );
-}
+): NodeView => {
+  const reg = getTopologyNodeRegistry(kind);
+  const views = getTopologyNodeViews(kind, size);
+  if (requested && views.some((v) => v.id === requested)) return requested;
+  const def = reg.views.find((v) => v.id === reg.defaultView);
+  return def?.supportedSizes.includes(size) ? def.id : (views[0]?.id ?? reg.defaultView);
+};
 
-export function getTopologyNodeSupportedSizes(kind: NodeKind): readonly NodeSize[] {
-  return getTopologyNodeRegistry(kind).supportedSizes;
-}
-
-export function resolveTopologyNodeSize(
-  kind: NodeKind,
-  requestedSize: NodeSize | undefined,
-): NodeSize {
-  const supportedSizes = getTopologyNodeSupportedSizes(kind);
-  if (requestedSize && supportedSizes.includes(requestedSize)) {
-    return requestedSize;
-  }
-  return supportedSizes[0] ?? "small";
-}
-
-export function resolveTopologyNodeView(
-  kind: NodeKind,
-  requestedView: NodeView | undefined,
-  size: NodeSize = "small",
-): NodeView {
-  const registry = getTopologyNodeRegistry(kind);
-  const supportedViews = getTopologyNodeViews(kind, size);
-
-  if (requestedView && supportedViews.some((view) => view.id === requestedView)) {
-    return requestedView;
-  }
-
-  const defaultView = registry.views.find((view) => view.id === registry.defaultView);
-  if (defaultView && defaultView.supportedSizes.includes(size)) {
-    return defaultView.id;
-  }
-
-  return supportedViews[0]?.id ?? registry.defaultView;
-}
-
-export function getTopologyNodeConfigTab(kind: NodeKind): string | null {
-  return getTopologyNodeRegistry(kind).configTab ?? null;
-}
+export const getTopologyNodeConfigTab = (kind: NodeKind): string | null =>
+  getTopologyNodeRegistry(kind).configTab ?? null;

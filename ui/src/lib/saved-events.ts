@@ -1,69 +1,34 @@
 import type { SavedTestEvent } from "#lib/types";
 
-function storageKey(accountId: string, functionName: string): string {
-  const acct = accountId?.trim() || "000000000000";
-  const fn = functionName?.trim() || "";
-  return `tarn:saved-events:v1:${acct}:${fn}`;
-}
+const storageKey = (accountId: string, fn: string) => `tarn:saved-events:v1:${accountId?.trim() || "000000000000"}:${fn?.trim() || ""}`;
 
-export function loadSavedEvents(accountId: string, functionName: string): SavedTestEvent[] {
+const writeEvents = (accountId: string, fn: string, events: SavedTestEvent[]) => {
+  if (typeof localStorage === "undefined") return;
+  try { localStorage.setItem(storageKey(accountId, fn), JSON.stringify(events)); } catch {}
+};
+
+export function loadSavedEvents(accountId: string, fn: string): SavedTestEvent[] {
   if (typeof localStorage === "undefined") return [];
-  const key = storageKey(accountId, functionName);
   try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is SavedTestEvent =>
-        item &&
-        typeof item.id === "string" &&
-        typeof item.name === "string" &&
-        typeof item.payload === "string",
-    );
-  } catch {
-    return [];
-  }
+    const parsed = JSON.parse(localStorage.getItem(storageKey(accountId, fn)) ?? "[]");
+    return Array.isArray(parsed)
+      ? parsed.filter((i): i is SavedTestEvent => Boolean(i && typeof i.id === "string" && typeof i.name === "string" && typeof i.payload === "string"))
+      : [];
+  } catch { return []; }
 }
 
-export function saveTestEvent(
-  accountId: string,
-  functionName: string,
-  event: { name: string; payload: string; source?: string },
-): SavedTestEvent {
-  const existing = loadSavedEvents(accountId, functionName);
-  const id = `event-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const newEvent: SavedTestEvent = {
-    id,
+export function saveTestEvent(accountId: string, fn: string, event: { name: string; payload: string; source?: string }): SavedTestEvent {
+  const next: SavedTestEvent = {
+    id: `event-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     name: event.name.trim() || "Untitled Event",
     payload: event.payload,
     createdAt: new Date().toISOString(),
     source: event.source,
   };
-
-  const updated = [newEvent, ...existing];
-  if (typeof localStorage !== "undefined") {
-    try {
-      localStorage.setItem(storageKey(accountId, functionName), JSON.stringify(updated));
-    } catch {
-      // Best-effort storage
-    }
-  }
-  return newEvent;
+  writeEvents(accountId, fn, [next, ...loadSavedEvents(accountId, fn)]);
+  return next;
 }
 
-export function deleteSavedEvent(
-  accountId: string,
-  functionName: string,
-  eventId: string,
-): void {
-  const existing = loadSavedEvents(accountId, functionName);
-  const updated = existing.filter((e) => e.id !== eventId);
-  if (typeof localStorage !== "undefined") {
-    try {
-      localStorage.setItem(storageKey(accountId, functionName), JSON.stringify(updated));
-    } catch {
-      // Best-effort storage
-    }
-  }
+export function deleteSavedEvent(accountId: string, fn: string, eventId: string): void {
+  writeEvents(accountId, fn, loadSavedEvents(accountId, fn).filter((e) => e.id !== eventId));
 }
