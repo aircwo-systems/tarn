@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aircwo-systems/tarn/internal/api/awsproto"
 	"github.com/aircwo-systems/tarn/internal/awsconnection"
 	"github.com/aircwo-systems/tarn/internal/config"
 	"github.com/aircwo-systems/tarn/internal/secrets"
@@ -65,8 +66,7 @@ func NewAWSConnections(cfg *config.Config, vault *secrets.Vault, validator awsco
 		return a
 	}
 	base := "http://" + net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
-	a.origins[base] = true
-	a.dashboard = base
+	a.origins[base], a.dashboard = true, base
 	if cfg.AWSUIOrigin != "" {
 		u, err := url.Parse(cfg.AWSUIOrigin)
 		if err != nil || u.Scheme != "http" || !loopbackHost(u.Hostname()) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
@@ -83,23 +83,23 @@ func NewAWSConnections(cfg *config.Config, vault *secrets.Vault, validator awsco
 	}
 	a.control = OwnerControl{Endpoint: base, Token: randomCapability()}
 	a.controlPath = OwnerControlPath(cfg.DataDir)
-	if err := os.MkdirAll(filepath.Dir(a.controlPath), 0700); err != nil {
+	dir := filepath.Dir(a.controlPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		a.reason = "Cannot create the private AWS owner directory."
 		return a
 	}
-	if err := os.Chmod(filepath.Dir(a.controlPath), 0700); err != nil {
+	if err := os.Chmod(dir, 0700); err != nil {
 		a.reason = "Cannot protect the AWS owner directory."
 		return a
 	}
-	data, _ := json.Marshal(a.control)
-	// Replace rather than truncate a prior process's file, preserving private mode.
-	f, err := os.CreateTemp(filepath.Dir(a.controlPath), ".owner-*")
+	f, err := os.CreateTemp(dir, ".owner-*")
 	if err != nil {
 		a.reason = "Cannot create the private AWS owner capability."
 		return a
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
+	data, _ := json.Marshal(a.control)
 	_, writeErr := f.Write(data)
 	closeErr := f.Close()
 	if writeErr != nil || closeErr != nil || os.Rename(tmp, a.controlPath) != nil {
@@ -119,10 +119,8 @@ func randomCapability() string {
 }
 
 func (a *AWSConnections) Close() {
-	// Do not remove a replacement server's capability on shutdown.
-	data, err := os.ReadFile(a.controlPath)
 	var current OwnerControl
-	if err == nil && json.Unmarshal(data, &current) == nil && current.Token == a.control.Token {
+	if data, err := os.ReadFile(a.controlPath); err == nil && json.Unmarshal(data, &current) == nil && current.Token == a.control.Token {
 		_ = os.Remove(a.controlPath)
 	}
 }
@@ -133,18 +131,19 @@ func isAWSConnectionPath(path string) bool {
 	return strings.HasPrefix(path, "/_tarn/owner/") || path == "/_tarn/admin/aws-connections" || strings.HasPrefix(path, "/_tarn/admin/aws-connections/")
 }
 
-func awsJSON(w http.ResponseWriter, status int, body any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+func awsError(w http.ResponseWriter, status int, msg string) {
+	awsproto.WriteJSON(w, status, map[string]string{"error": msg})
 }
 
-func awsError(w http.ResponseWriter, status int, message string) {
-	awsJSON(w, status, map[string]string{"error": message})
+func setOwnerCookie(w http.ResponseWriter, r *http.Request, val string, maxAge int, expires time.Time) {
+	http.SetCookie(w, &http.Cookie{
+		Name: ownerCookie, Value: val, Path: "/_tarn/", HttpOnly: true,
+		Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, Expires: expires, MaxAge: maxAge,
+	})
 }
 
 func readAWSJSON(w http.ResponseWriter, r *http.Request, body any) bool {
-	if strings.Split(r.Header.Get("Content-Type"), ";")[0] != "application/json" {
+	if ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";"); ct != awsproto.ContentJSON {
 		awsError(w, 415, "Use application/json.")
 		return false
 	}
@@ -166,14 +165,13 @@ func (a *AWSConnections) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if a != nil && a.reason != "" {
 			reason = a.reason
 		}
-		if r.URL.Path == "/_tarn/owner/status" && r.Method == "GET" {
-			awsJSON(w, 200, map[string]any{"available": false, "authenticated": false, "reason": reason})
+		if r.URL.Path == "/_tarn/owner/status" && r.Method == http.MethodGet {
+			awsproto.WriteJSON(w, 200, map[string]any{"available": false, "authenticated": false, "reason": reason})
 			return
 		}
 		awsError(w, 503, reason)
 		return
 	}
-	// Validate both the socket peer and Host. Never trust forwarding headers.
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil || !net.ParseIP(peer).IsLoopback() {
 		awsError(w, 403, "AWS connections are local only.")
@@ -188,7 +186,7 @@ func (a *AWSConnections) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		awsError(w, 403, "Use the configured local dashboard origin.")
 		return
 	}
-	if r.URL.Path == "/_tarn/owner/bootstrap" && r.Method == "POST" {
+	if r.URL.Path == "/_tarn/owner/bootstrap" && r.Method == http.MethodPost {
 		if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+a.control.Token)) != 1 {
 			awsError(w, 403, "Run tarn vault unlock from the local terminal.")
 			return
@@ -197,10 +195,10 @@ func (a *AWSConnections) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.bootstrap, a.bootstrapOrigin, a.bootstrapExpires = randomCapability(), a.dashboard, time.Now().Add(5*time.Minute)
 		link := a.dashboard + "/#settings?aws-unlock=" + a.bootstrap
 		a.mu.Unlock()
-		awsJSON(w, 200, map[string]string{"url": link})
+		awsproto.WriteJSON(w, 200, map[string]string{"url": link})
 		return
 	}
-	if r.URL.Path == "/_tarn/owner/session" && r.Method == "POST" {
+	if r.URL.Path == "/_tarn/owner/session" && r.Method == http.MethodPost {
 		if r.Header.Get("Origin") != origin || r.Header.Get("X-Tarn-Owner-Request") != "1" {
 			awsError(w, 403, "Open the unlock link from your local terminal.")
 			return
@@ -218,12 +216,12 @@ func (a *AWSConnections) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.bootstrap = ""
-		a.sessions = map[string]ownerSession{} // A new unlock replaces older owner sessions.
+		a.sessions = map[string]ownerSession{}
 		token, csrf := randomCapability(), randomCapability()
 		expires := time.Now().Add(8 * time.Hour)
 		a.sessions[token] = ownerSession{csrf, origin, expires}
-		http.SetCookie(w, &http.Cookie{Name: ownerCookie, Value: token, Path: "/_tarn/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, Expires: expires, MaxAge: 8 * 60 * 60})
-		awsJSON(w, 200, map[string]any{"available": true, "authenticated": true, "csrfToken": csrf, "manualCredentialsAvailable": a.service.ManualCredentialsAvailable()})
+		setOwnerCookie(w, r, token, 8*60*60, expires)
+		awsproto.WriteJSON(w, 200, map[string]any{"available": true, "authenticated": true, "csrfToken": csrf, "manualCredentialsAvailable": a.service.ManualCredentialsAvailable()})
 		return
 	}
 	a.mu.Lock()
@@ -234,28 +232,28 @@ func (a *AWSConnections) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	a.mu.Unlock()
 	authenticated := session.origin == origin && time.Now().Before(session.expires)
-	if r.URL.Path == "/_tarn/owner/status" && r.Method == "GET" {
+	if r.URL.Path == "/_tarn/owner/status" && r.Method == http.MethodGet {
 		body := map[string]any{"available": true, "authenticated": authenticated}
 		if authenticated {
 			body["csrfToken"] = session.csrf
 			body["manualCredentialsAvailable"] = a.service.ManualCredentialsAvailable()
 		}
-		awsJSON(w, 200, body)
+		awsproto.WriteJSON(w, 200, body)
 		return
 	}
 	if !authenticated {
 		awsError(w, 401, "Unlock AWS connections with tarn vault unlock in your terminal.")
 		return
 	}
-	if r.Method != "GET" && (r.Header.Get("Origin") != origin || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Tarn-CSRF")), []byte(session.csrf)) != 1) {
+	if r.Method != http.MethodGet && (r.Header.Get("Origin") != origin || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Tarn-CSRF")), []byte(session.csrf)) != 1) {
 		awsError(w, 403, "The owner session could not verify this request. Reload Settings and try again.")
 		return
 	}
-	if r.URL.Path == "/_tarn/owner/session" && r.Method == "DELETE" {
+	if r.URL.Path == "/_tarn/owner/session" && r.Method == http.MethodDelete {
 		a.mu.Lock()
 		delete(a.sessions, cookie.Value)
 		a.mu.Unlock()
-		http.SetCookie(w, &http.Cookie{Name: ownerCookie, Value: "", Path: "/_tarn/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+		setOwnerCookie(w, r, "", -1, time.Time{})
 		w.WriteHeader(204)
 		return
 	}
@@ -263,46 +261,46 @@ func (a *AWSConnections) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *AWSConnections) connectionRequest(w http.ResponseWriter, r *http.Request) {
-	base := "/_tarn/admin/aws-connections"
-	if r.URL.Path == base+"/profiles" && r.Method == "GET" {
+	const base = "/_tarn/admin/aws-connections"
+	if r.URL.Path == base+"/profiles" && r.Method == http.MethodGet {
 		names, err := awsconnection.ProfileNames()
 		if err != nil {
 			awsError(w, 500, err.Error())
 			return
 		}
-		awsJSON(w, 200, map[string]any{"profiles": names})
+		awsproto.WriteJSON(w, 200, map[string]any{"profiles": names})
 		return
 	}
-	if r.URL.Path == base && r.Method == "GET" {
-		awsJSON(w, 200, map[string]any{"connections": a.service.List()})
+	if r.URL.Path == base && r.Method == http.MethodGet {
+		awsproto.WriteJSON(w, 200, map[string]any{"connections": a.service.List()})
 		return
 	}
 	var m awsconnection.Metadata
 	var err error
 	status := 200
-	if r.URL.Path == base && r.Method == "POST" {
+	if r.URL.Path == base && r.Method == http.MethodPost {
 		var in awsconnection.Input
 		if !readAWSJSON(w, r, &in) {
 			return
 		}
-		m, err = a.service.Create(r.Context(), in)
-		status = 201
+		m, err, status = func() (awsconnection.Metadata, error, int) {
+			meta, e := a.service.Create(r.Context(), in)
+			return meta, e, 201
+		}()
 	} else {
-		path := strings.TrimPrefix(r.URL.Path, base+"/")
-		parts := strings.Split(path, "/")
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, base+"/"), "/")
 		id := parts[0]
 		switch {
-		case len(parts) == 2 && parts[1] == "test" && r.Method == "POST":
+		case len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost:
 			m, err = a.service.Test(r.Context(), id)
-		case len(parts) == 1 && r.Method == "PATCH":
+		case len(parts) == 1 && r.Method == http.MethodPatch:
 			var in awsconnection.Input
 			if !readAWSJSON(w, r, &in) {
 				return
 			}
 			m, err = a.service.Update(r.Context(), id, in)
-		case len(parts) == 1 && r.Method == "DELETE":
-			err = a.service.Delete(id)
-			if err == nil {
+		case len(parts) == 1 && r.Method == http.MethodDelete:
+			if err = a.service.Delete(id); err == nil {
 				w.WriteHeader(204)
 				return
 			}
@@ -314,12 +312,12 @@ func (a *AWSConnections) connectionRequest(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		var changed *awsconnection.IdentityChangedError
 		if errors.As(err, &changed) {
-			awsJSON(w, 409, map[string]any{"error": changed.Error(), "identity": changed.Identity})
+			awsproto.WriteJSON(w, 409, map[string]any{"error": changed.Error(), "identity": changed.Identity})
 			return
 		}
 		var validation *awsconnection.ValidationError
 		if errors.As(err, &validation) {
-			awsJSON(w, 422, validation)
+			awsproto.WriteJSON(w, 422, validation)
 			return
 		}
 		switch {
@@ -335,5 +333,5 @@ func (a *AWSConnections) connectionRequest(w http.ResponseWriter, r *http.Reques
 		awsError(w, status, err.Error())
 		return
 	}
-	awsJSON(w, status, m)
+	awsproto.WriteJSON(w, status, m)
 }

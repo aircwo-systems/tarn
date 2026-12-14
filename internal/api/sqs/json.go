@@ -1,570 +1,242 @@
 package sqs
 
-// SQS JSON wire protocol support (AWS SDK v2 / Terraform AWS provider v5+).
-//
-// AWS switched SQS to a JSON protocol in November 2023. Clients send:
-//
-//	POST /
-//	Content-Type: application/x-amz-json-1.0
-//	X-Amz-Target: AmazonSQS.CreateQueue
-//	{"QueueName": "orders", "Attributes": {...}}
-//
-// and expect a JSON response instead of the older query/XML protocol.
-
 import (
-	"encoding/json"
 	"errors"
-	"github.com/google/uuid"
 	"io"
 	"log"
 	"net/http"
 	"strconv"
-	"strings"
 
+	"github.com/aircwo-systems/tarn/internal/api/awsproto"
 	sqssvc "github.com/aircwo-systems/tarn/internal/sqs"
 	"github.com/aircwo-systems/tarn/pkg/types"
+	"github.com/google/uuid"
 )
 
-// isJSONProtocol reports whether the request uses the SQS JSON wire protocol.
 func isJSONProtocol(r *http.Request) bool {
-	return strings.HasPrefix(r.Header.Get("X-Amz-Target"), "AmazonSQS.")
+	_, ok := awsproto.TargetAction(r, "AmazonSQS.")
+	return ok
 }
 
-// jsonAction extracts the action name from the X-Amz-Target header,
-// e.g. "AmazonSQS.CreateQueue" → "CreateQueue".
-func jsonAction(r *http.Request) string {
-	t := r.Header.Get("X-Amz-Target")
-	if idx := strings.LastIndex(t, "."); idx >= 0 {
-		return t[idx+1:]
-	}
-	return t
+type jsonCtx struct {
+	h *Handler
+	r *http.Request
 }
 
-// dispatchJSON handles SQS JSON protocol requests.
+type sqsBatchEntry struct {
+	Id, MessageBody, ReceiptHandle, MessageGroupId, MessageDeduplicationId string
+	DelaySeconds                                                           int
+	MessageAttributes                                                      map[string]*types.MessageAttribute
+}
+
+type sqsReq struct {
+	QueueName, QueueNamePrefix, QueueUrl, MessageBody, ReceiptHandle string
+	MessageGroupId, MessageDeduplicationId                           string
+	Attributes                                                       map[string]string
+	AttributeNames, TagKeys, MessageAttributeNames                   []string
+	Tags                                                             map[string]string `json:"Tags"`
+	CreateTags                                                       map[string]string `json:"tags"`
+	DelaySeconds, MaxNumberOfMessages, VisibilityTimeout             int
+	WaitTimeSeconds                                                  int
+	MessageAttributes                                                map[string]*types.MessageAttribute
+	Entries                                                          []sqsBatchEntry
+}
+
+func jop(fn func(*jsonCtx, *sqsReq) (any, error)) func(*jsonCtx, []byte) (any, error) {
+	return awsproto.Op(fn, func(error) error { return &sqsErr{400, "InvalidRequest", "invalid JSON"} })
+}
+
+func qop(fn func(*jsonCtx, string, *sqsReq) (any, error)) func(*jsonCtx, []byte) (any, error) {
+	return jop(func(c *jsonCtx, req *sqsReq) (any, error) {
+		name := sqssvc.QueueNameFromUrl(req.QueueUrl)
+		if name == "" {
+			return nil, errMissing("QueueUrl")
+		}
+		return fn(c, name, req)
+	})
+}
+
+func qEmpty(code string, fn func(*sqssvc.Service, string, *sqsReq) error) func(*jsonCtx, []byte) (any, error) {
+	return qop(func(c *jsonCtx, name string, req *sqsReq) (any, error) {
+		return map[string]any{}, wrapErr(code, fn(c.h.svc, name, req))
+	})
+}
+
+type batchFail struct {
+	Id, Code, Message string
+	SenderFault       bool
+}
+
+var jsonOps = map[string]func(*jsonCtx, []byte) (any, error){
+	"CreateQueue": jop(func(c *jsonCtx, req *sqsReq) (any, error) {
+		if req.QueueName == "" {
+			return nil, errMissing("QueueName")
+		}
+		tags := req.CreateTags
+		if tags == nil {
+			tags = req.Tags
+		}
+		q, err := c.h.svc.CreateQueue(req.QueueName, req.Attributes, tags)
+		if err != nil {
+			return nil, wrapErr("InvalidParameterValue", err)
+		}
+		return map[string]string{"QueueUrl": queueURLForRequest(c.r, q.QueueUrl)}, nil
+	}),
+	"DeleteQueue": qop(func(c *jsonCtx, name string, _ *sqsReq) (any, error) {
+		_ = c.h.svc.DeleteQueue(name)
+		return map[string]any{}, nil
+	}),
+	"ListQueues": jop(func(c *jsonCtx, req *sqsReq) (any, error) {
+		queues := c.h.svc.ListQueues(req.QueueNamePrefix)
+		urls := make([]string, 0, len(queues))
+		for _, q := range queues {
+			urls = append(urls, queueURLForRequest(c.r, q.QueueUrl))
+		}
+		return map[string]any{"QueueUrls": urls}, nil
+	}),
+	"GetQueueUrl": jop(func(c *jsonCtx, req *sqsReq) (any, error) {
+		if req.QueueName == "" {
+			return nil, errMissing("QueueName")
+		}
+		u, err := c.h.svc.GetQueueUrl(req.QueueName)
+		if err != nil {
+			return nil, wrapErr("QueueDoesNotExist", err)
+		}
+		return map[string]string{"QueueUrl": queueURLForRequest(c.r, u)}, nil
+	}),
+	"GetQueueAttributes": qop(func(c *jsonCtx, name string, req *sqsReq) (any, error) {
+		attrs, err := c.h.svc.GetQueueAttributes(name, req.AttributeNames)
+		return map[string]any{"Attributes": attrs}, wrapErr("QueueDoesNotExist", err)
+	}),
+	"SetQueueAttributes": qEmpty("QueueDoesNotExist", func(s *sqssvc.Service, name string, r *sqsReq) error { return s.SetQueueAttributes(name, r.Attributes) }),
+	"SendMessage": qop(func(c *jsonCtx, name string, req *sqsReq) (any, error) {
+		if req.MessageBody == "" {
+			return nil, errMissing("MessageBody")
+		}
+		msg, err := c.h.svc.SendMessage(name, req.MessageBody, req.DelaySeconds, req.MessageAttributes, req.MessageGroupId, req.MessageDeduplicationId)
+		if err != nil {
+			return nil, sendErr(err)
+		}
+		resp := map[string]string{"MessageId": msg.MessageId, "MD5OfMessageBody": msg.MD5OfBody}
+		if d := attributeMD5(msg.MessageAttributes); d != "" {
+			resp["MD5OfMessageAttributes"] = d
+		}
+		return resp, nil
+	}),
+	"SendMessageBatch": qop(func(c *jsonCtx, name string, req *sqsReq) (any, error) {
+		type okEntry struct {
+			MD5OfMessageAttributes          string `json:",omitempty"`
+			Id, MessageId, MD5OfMessageBody string
+		}
+		var ok []okEntry
+		var fail []batchFail
+		for _, e := range req.Entries {
+			msg, err := c.h.svc.SendMessage(name, e.MessageBody, e.DelaySeconds, e.MessageAttributes, e.MessageGroupId, e.MessageDeduplicationId)
+			if err != nil {
+				code, sf := batchErrorCode(err)
+				fail = append(fail, batchFail{Id: e.Id, Code: code, Message: err.Error(), SenderFault: sf})
+			} else {
+				ok = append(ok, okEntry{Id: e.Id, MessageId: msg.MessageId, MD5OfMessageBody: msg.MD5OfBody, MD5OfMessageAttributes: attributeMD5(msg.MessageAttributes)})
+			}
+		}
+		return map[string]any{"Successful": ok, "Failed": fail}, nil
+	}),
+	"ReceiveMessage": qop(func(c *jsonCtx, name string, req *sqsReq) (any, error) {
+		maxCount, visTimeout := req.MaxNumberOfMessages, req.VisibilityTimeout
+		if maxCount == 0 {
+			maxCount = 1
+		}
+		if visTimeout == 0 {
+			visTimeout = -1
+		}
+		msgs, err := c.h.svc.ReceiveMessageUntil(name, maxCount, visTimeout, req.WaitTimeSeconds, c.r.Context().Done())
+		if err != nil {
+			return nil, wrapErr("QueueDoesNotExist", err)
+		}
+		type jsonMessage struct {
+			MD5OfMessageAttributes              string `json:",omitempty"`
+			MessageId, ReceiptHandle, MD5OfBody string
+			Body                                string
+			Attributes                          map[string]string
+			MessageAttributes                   map[string]*types.MessageAttribute `json:",omitempty"`
+		}
+		out := make([]jsonMessage, 0, len(msgs))
+		for _, m := range msgs {
+			sel := selectMessageAttributes(m.MessageAttributes, req.MessageAttributeNames)
+			out = append(out, jsonMessage{
+				MessageId: m.MessageId, ReceiptHandle: m.ReceiptHandle, MD5OfBody: m.MD5OfBody, Body: m.Body,
+				Attributes: map[string]string{
+					"SenderId":                         "000000000000",
+					"SentTimestamp":                    strconv.FormatInt(m.SentTimestamp, 10),
+					"ApproximateReceiveCount":          strconv.Itoa(m.ApproximateReceiveCount),
+					"ApproximateFirstReceiveTimestamp": strconv.FormatInt(m.ApproximateFirstReceiveTimestamp, 10),
+				},
+				MessageAttributes: sel, MD5OfMessageAttributes: attributeMD5(sel),
+			})
+		}
+		return map[string]any{"Messages": out}, nil
+	}),
+	"DeleteMessage": qop(func(c *jsonCtx, name string, req *sqsReq) (any, error) {
+		if req.ReceiptHandle == "" {
+			return nil, errMissing("ReceiptHandle")
+		}
+		return map[string]any{}, wrapErr("ReceiptHandleIsInvalid", c.h.svc.DeleteMessage(name, req.ReceiptHandle))
+	}),
+	"DeleteMessageBatch": qop(func(c *jsonCtx, name string, req *sqsReq) (any, error) {
+		var ok []struct{ Id string }
+		var fail []batchFail
+		for _, e := range req.Entries {
+			if err := c.h.svc.DeleteMessage(name, e.ReceiptHandle); err != nil {
+				fail = append(fail, batchFail{Id: e.Id, Code: "ReceiptHandleIsInvalid", Message: err.Error(), SenderFault: true})
+			} else {
+				ok = append(ok, struct{ Id string }{Id: e.Id})
+			}
+		}
+		return map[string]any{"Successful": ok, "Failed": fail}, nil
+	}),
+	"ChangeMessageVisibility": qEmpty("ReceiptHandleIsInvalid", func(s *sqssvc.Service, name string, r *sqsReq) error {
+		return s.ChangeMessageVisibility(name, r.ReceiptHandle, r.VisibilityTimeout)
+	}),
+	"PurgeQueue": qEmpty("QueueDoesNotExist", func(s *sqssvc.Service, name string, _ *sqsReq) error { return s.PurgeQueue(name) }),
+	"TagQueue":   qEmpty("QueueDoesNotExist", func(s *sqssvc.Service, name string, r *sqsReq) error { return s.TagQueue(name, r.Tags) }),
+	"UntagQueue": qEmpty("QueueDoesNotExist", func(s *sqssvc.Service, name string, r *sqsReq) error { return s.UntagQueue(name, r.TagKeys) }),
+	"ListQueueTags": qop(func(c *jsonCtx, name string, _ *sqsReq) (any, error) {
+		tags, err := c.h.svc.ListQueueTags(name)
+		return map[string]any{"Tags": tags}, wrapErr("QueueDoesNotExist", err)
+	}),
+}
+
 func (h *Handler) dispatchJSON(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeJSONError(w, 400, "InvalidRequest", "failed to read request body")
 		return
 	}
-
-	action := jsonAction(r)
-	switch action {
-	case "CreateQueue":
-		h.jsonCreateQueue(w, r, body)
-	case "DeleteQueue":
-		h.jsonDeleteQueue(w, body)
-	case "ListQueues":
-		h.jsonListQueues(w, r, body)
-	case "GetQueueUrl":
-		h.jsonGetQueueUrl(w, r, body)
-	case "GetQueueAttributes":
-		h.jsonGetQueueAttributes(w, body)
-	case "SetQueueAttributes":
-		h.jsonSetQueueAttributes(w, body)
-	case "SendMessage":
-		h.jsonSendMessage(w, body)
-	case "SendMessageBatch":
-		h.jsonSendMessageBatch(w, body)
-	case "ReceiveMessage":
-		h.jsonReceiveMessage(w, r, body)
-	case "DeleteMessage":
-		h.jsonDeleteMessage(w, body)
-	case "DeleteMessageBatch":
-		h.jsonDeleteMessageBatch(w, body)
-	case "ChangeMessageVisibility":
-		h.jsonChangeMessageVisibility(w, body)
-	case "PurgeQueue":
-		h.jsonPurgeQueue(w, body)
-	case "TagQueue":
-		h.jsonTagQueue(w, body)
-	case "UntagQueue":
-		h.jsonUntagQueue(w, body)
-	case "ListQueueTags":
-		h.jsonListQueueTags(w, body)
-	default:
+	action, _ := awsproto.TargetAction(r, "AmazonSQS.")
+	fn, ok := jsonOps[action]
+	if !ok {
 		log.Printf("[sqs] unhandled JSON action (returning empty OK): %s", action)
 		writeJSON(w, 200, map[string]any{})
-	}
-}
-
-func (h *Handler) jsonCreateQueue(w http.ResponseWriter, r *http.Request, body []byte) {
-	var req struct {
-		QueueName  string            `json:"QueueName"`
-		Attributes map[string]string `json:"Attributes"`
-		Tags       map[string]string `json:"tags"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
 		return
 	}
-	if req.QueueName == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueName is required")
-		return
-	}
-	q, err := h.svc.CreateQueue(req.QueueName, req.Attributes, req.Tags)
+	out, err := fn(&jsonCtx{h: h, r: r}, body)
 	if err != nil {
-		writeJSONError(w, 400, "InvalidParameterValue", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]string{"QueueUrl": queueURLForRequest(r, q.QueueUrl)})
-}
-
-func (h *Handler) jsonDeleteQueue(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl string `json:"QueueUrl"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	// Idempotent: return 200 even if queue already deleted (matches real AWS behavior).
-	_ = h.svc.DeleteQueue(name)
-	writeJSON(w, 200, map[string]any{})
-}
-
-func (h *Handler) jsonListQueues(w http.ResponseWriter, r *http.Request, body []byte) {
-	var req struct {
-		QueueNamePrefix string `json:"QueueNamePrefix"`
-	}
-	_ = json.Unmarshal(body, &req)
-	queues := h.svc.ListQueues(req.QueueNamePrefix)
-	urls := make([]string, 0, len(queues))
-	for _, q := range queues {
-		urls = append(urls, queueURLForRequest(r, q.QueueUrl))
-	}
-	writeJSON(w, 200, map[string]any{"QueueUrls": urls})
-}
-
-func (h *Handler) jsonGetQueueUrl(w http.ResponseWriter, r *http.Request, body []byte) {
-	var req struct {
-		QueueName string `json:"QueueName"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	if req.QueueName == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueName is required")
-		return
-	}
-	url, err := h.svc.GetQueueUrl(req.QueueName)
-	if err != nil {
-		writeJSONError(w, 400, "QueueDoesNotExist", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]string{"QueueUrl": queueURLForRequest(r, url)})
-}
-
-func (h *Handler) jsonGetQueueAttributes(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl       string   `json:"QueueUrl"`
-		AttributeNames []string `json:"AttributeNames"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	attrs, err := h.svc.GetQueueAttributes(name, req.AttributeNames)
-	if err != nil {
-		// Use QueueDoesNotExist (JSON protocol name) so AWS SDK v2 maps it to
-		// *awstypes.QueueDoesNotExist — required for Terraform's waitQueueDeleted to terminate.
-		writeJSONError(w, 400, "QueueDoesNotExist", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"Attributes": attrs})
-}
-
-func (h *Handler) jsonSetQueueAttributes(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl   string            `json:"QueueUrl"`
-		Attributes map[string]string `json:"Attributes"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	if err := h.svc.SetQueueAttributes(name, req.Attributes); err != nil {
-		writeJSONError(w, 400, "QueueDoesNotExist", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{})
-}
-
-func (h *Handler) jsonSendMessage(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl               string                             `json:"QueueUrl"`
-		MessageBody            string                             `json:"MessageBody"`
-		DelaySeconds           int                                `json:"DelaySeconds"`
-		MessageGroupId         string                             `json:"MessageGroupId"`
-		MessageDeduplicationId string                             `json:"MessageDeduplicationId"`
-		MessageAttributes      map[string]*types.MessageAttribute `json:"MessageAttributes"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	if req.MessageBody == "" {
-		writeJSONError(w, 400, "MissingParameter", "MessageBody is required")
-		return
-	}
-	msg, err := h.svc.SendMessage(name, req.MessageBody, req.DelaySeconds, req.MessageAttributes, req.MessageGroupId, req.MessageDeduplicationId)
-	if err != nil {
-		writeSendJSONError(w, err)
-		return
-	}
-	response := map[string]string{"MessageId": msg.MessageId, "MD5OfMessageBody": msg.MD5OfBody}
-	if digest := attributeMD5(msg.MessageAttributes); digest != "" {
-		response["MD5OfMessageAttributes"] = digest
-	}
-	writeJSON(w, 200, response)
-}
-
-type jsonBatchEntry struct {
-	Id                     string                             `json:"Id"`
-	MessageBody            string                             `json:"MessageBody"`
-	DelaySeconds           int                                `json:"DelaySeconds"`
-	MessageGroupId         string                             `json:"MessageGroupId"`
-	MessageDeduplicationId string                             `json:"MessageDeduplicationId"`
-	MessageAttributes      map[string]*types.MessageAttribute `json:"MessageAttributes"`
-}
-
-func (h *Handler) jsonSendMessageBatch(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl string           `json:"QueueUrl"`
-		Entries  []jsonBatchEntry `json:"Entries"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-
-	type successEntry struct {
-		MD5OfMessageAttributes string `json:"MD5OfMessageAttributes,omitempty"`
-		Id                     string `json:"Id"`
-		MessageId              string `json:"MessageId"`
-		MD5OfMessageBody       string `json:"MD5OfMessageBody"`
-	}
-	type failEntry struct {
-		Id          string `json:"Id"`
-		Code        string `json:"Code"`
-		Message     string `json:"Message"`
-		SenderFault bool   `json:"SenderFault"`
-	}
-
-	var successes []successEntry
-	var failures []failEntry
-
-	for _, entry := range req.Entries {
-		msg, err := h.svc.SendMessage(name, entry.MessageBody, entry.DelaySeconds, entry.MessageAttributes, entry.MessageGroupId, entry.MessageDeduplicationId)
-		if err != nil {
-			code, senderFault := jsonBatchErrorCode(err)
-			failures = append(failures, failEntry{Id: entry.Id, Code: code, Message: err.Error(), SenderFault: senderFault})
-			continue
+		var se *sqsErr
+		if errors.As(err, &se) {
+			writeJSONError(w, se.status, se.code, se.msg)
+			return
 		}
-		successes = append(successes, successEntry{Id: entry.Id, MessageId: msg.MessageId, MD5OfMessageBody: msg.MD5OfBody, MD5OfMessageAttributes: attributeMD5(msg.MessageAttributes)})
-	}
-
-	writeJSON(w, 200, map[string]any{
-		"Successful": successes,
-		"Failed":     failures,
-	})
-}
-
-func (h *Handler) jsonReceiveMessage(w http.ResponseWriter, r *http.Request, body []byte) {
-	var req struct {
-		MessageAttributeNames []string `json:"MessageAttributeNames"`
-		QueueUrl              string   `json:"QueueUrl"`
-		MaxNumberOfMessages   int      `json:"MaxNumberOfMessages"`
-		VisibilityTimeout     int      `json:"VisibilityTimeout"`
-		WaitTimeSeconds       int      `json:"WaitTimeSeconds"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
+		writeJSONError(w, 500, "InternalError", err.Error())
 		return
 	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	maxCount := req.MaxNumberOfMessages
-	if maxCount == 0 {
-		maxCount = 1
-	}
-	visTimeout := req.VisibilityTimeout
-	if visTimeout == 0 {
-		visTimeout = -1 // use queue default
-	}
-
-	msgs, err := h.svc.ReceiveMessageUntil(name, maxCount, visTimeout, req.WaitTimeSeconds, r.Context().Done())
-	if err != nil {
-		writeJSONError(w, 400, "QueueDoesNotExist", err.Error())
-		return
-	}
-
-	type jsonMessage struct {
-		MD5OfMessageAttributes string                             `json:"MD5OfMessageAttributes,omitempty"`
-		MessageId              string                             `json:"MessageId"`
-		ReceiptHandle          string                             `json:"ReceiptHandle"`
-		MD5OfBody              string                             `json:"MD5OfBody"`
-		Body                   string                             `json:"Body"`
-		Attributes             map[string]string                  `json:"Attributes"`
-		MessageAttributes      map[string]*types.MessageAttribute `json:"MessageAttributes,omitempty"`
-	}
-
-	out := make([]jsonMessage, 0, len(msgs))
-	for _, m := range msgs {
-		item := jsonMessage{
-			MessageId:     m.MessageId,
-			ReceiptHandle: m.ReceiptHandle,
-			MD5OfBody:     m.MD5OfBody,
-			Body:          m.Body,
-			Attributes: map[string]string{
-				"SenderId":                         "000000000000",
-				"SentTimestamp":                    strconv.FormatInt(m.SentTimestamp, 10),
-				"ApproximateReceiveCount":          strconv.Itoa(m.ApproximateReceiveCount),
-				"ApproximateFirstReceiveTimestamp": strconv.FormatInt(m.ApproximateFirstReceiveTimestamp, 10),
-			},
-		}
-		item.MessageAttributes = selectMessageAttributes(m.MessageAttributes, req.MessageAttributeNames)
-		item.MD5OfMessageAttributes = attributeMD5(item.MessageAttributes)
-		out = append(out, item)
-	}
-	writeJSON(w, 200, map[string]any{"Messages": out})
-}
-
-func (h *Handler) jsonDeleteMessage(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl      string `json:"QueueUrl"`
-		ReceiptHandle string `json:"ReceiptHandle"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	if req.ReceiptHandle == "" {
-		writeJSONError(w, 400, "MissingParameter", "ReceiptHandle is required")
-		return
-	}
-	if err := h.svc.DeleteMessage(name, req.ReceiptHandle); err != nil {
-		writeJSONError(w, 400, "ReceiptHandleIsInvalid", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{})
-}
-
-type jsonDeleteBatchEntry struct {
-	Id            string `json:"Id"`
-	ReceiptHandle string `json:"ReceiptHandle"`
-}
-
-func (h *Handler) jsonDeleteMessageBatch(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl string                 `json:"QueueUrl"`
-		Entries  []jsonDeleteBatchEntry `json:"Entries"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-
-	type successEntry struct {
-		Id string `json:"Id"`
-	}
-	type failEntry struct {
-		Id          string `json:"Id"`
-		Code        string `json:"Code"`
-		Message     string `json:"Message"`
-		SenderFault bool   `json:"SenderFault"`
-	}
-
-	var successes []successEntry
-	var failures []failEntry
-
-	for _, entry := range req.Entries {
-		if err := h.svc.DeleteMessage(name, entry.ReceiptHandle); err != nil {
-			failures = append(failures, failEntry{Id: entry.Id, Code: "ReceiptHandleIsInvalid", Message: err.Error(), SenderFault: true})
-			continue
-		}
-		successes = append(successes, successEntry{Id: entry.Id})
-	}
-
-	writeJSON(w, 200, map[string]any{
-		"Successful": successes,
-		"Failed":     failures,
-	})
-}
-
-func (h *Handler) jsonChangeMessageVisibility(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl          string `json:"QueueUrl"`
-		ReceiptHandle     string `json:"ReceiptHandle"`
-		VisibilityTimeout int    `json:"VisibilityTimeout"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	if err := h.svc.ChangeMessageVisibility(name, req.ReceiptHandle, req.VisibilityTimeout); err != nil {
-		writeJSONError(w, 400, "ReceiptHandleIsInvalid", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{})
-}
-
-func (h *Handler) jsonPurgeQueue(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl string `json:"QueueUrl"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	if err := h.svc.PurgeQueue(name); err != nil {
-		writeJSONError(w, 400, "QueueDoesNotExist", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{})
-}
-
-func (h *Handler) jsonTagQueue(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl string            `json:"QueueUrl"`
-		Tags     map[string]string `json:"Tags"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	if err := h.svc.TagQueue(name, req.Tags); err != nil {
-		writeJSONError(w, 400, "QueueDoesNotExist", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{})
-}
-
-func (h *Handler) jsonUntagQueue(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl string   `json:"QueueUrl"`
-		TagKeys  []string `json:"TagKeys"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	if err := h.svc.UntagQueue(name, req.TagKeys); err != nil {
-		writeJSONError(w, 400, "QueueDoesNotExist", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{})
-}
-
-func (h *Handler) jsonListQueueTags(w http.ResponseWriter, body []byte) {
-	var req struct {
-		QueueUrl string `json:"QueueUrl"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSONError(w, 400, "InvalidRequest", "invalid JSON")
-		return
-	}
-	name := sqssvc.QueueNameFromUrl(req.QueueUrl)
-	if name == "" {
-		writeJSONError(w, 400, "MissingParameter", "QueueUrl is required")
-		return
-	}
-	tags, err := h.svc.ListQueueTags(name)
-	if err != nil {
-		writeJSONError(w, 400, "QueueDoesNotExist", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"Tags": tags})
+	writeJSON(w, 200, out)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 	w.Header().Set("X-Amzn-RequestId", uuid.NewString())
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	awsproto.WriteTypedJSON(w, awsproto.ContentAMZ10, status, v)
 }
 
-// writeSendJSONError maps SendMessage failures to AWS-shaped JSON errors,
-// preserving disruptor code/status so SDK retry behavior stays realistic.
-func writeSendJSONError(w http.ResponseWriter, err error) {
-	var derr *sqssvc.DisruptError
-	if errors.As(err, &derr) {
-		writeJSONError(w, derr.StatusCode, derr.Code, derr.Message)
-		return
-	}
-	writeJSONError(w, 400, "InvalidParameterValue", err.Error())
-}
-
-// jsonBatchErrorCode maps a per-entry failure to its code and SenderFault flag.
-func jsonBatchErrorCode(err error) (string, bool) {
-	var derr *sqssvc.DisruptError
-	if errors.As(err, &derr) {
-		return derr.Code, derr.StatusCode < 500
-	}
-	return "InvalidParameterValue", true
-}
-
-// sqsQueryErrorCodes maps JSON-protocol error shapes to the legacy query
-// protocol codes AWS returns in the X-Amzn-Query-Error header.
 var sqsQueryErrorCodes = map[string]string{
 	"QueueDoesNotExist":      "AWS.SimpleQueueService.NonExistentQueue",
 	"ReceiptHandleIsInvalid": "ReceiptHandleIsInvalid",
@@ -573,24 +245,9 @@ var sqsQueryErrorCodes = map[string]string{
 }
 
 func writeJSONError(w http.ResponseWriter, status int, code, message string) {
-	// Match the AWS SQS JSON (awsjson1_0) error wire format so AWS SDK v2 / the
-	// Terraform AWS provider map the error to its typed exception (e.g.
-	// *types.QueueDoesNotExist) and treat a missing queue as drift instead of a
-	// hard error. smithy-go resolves the error shape from the X-Amzn-Errortype
-	// header first, then the body __type; we set both, and echo the awsjson
-	// content type.
-	w.Header().Set("Content-Type", "application/x-amz-json-1.0")
-	w.Header().Set("X-Amzn-Errortype", code)
 	w.Header().Set("X-Amzn-RequestId", uuid.NewString())
-	// SQS is awsQueryCompatible: AWS also sends the legacy query error code,
-	// which the SDK surfaces as ErrorCode() and the Terraform provider matches
-	// on (e.g. AWS.SimpleQueueService.NonExistentQueue in its delete waiter).
 	if queryCode, ok := sqsQueryErrorCodes[code]; ok {
 		w.Header().Set("X-Amzn-Query-Error", queryCode+";Sender")
 	}
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"__type":  code,
-		"message": message,
-	})
+	awsproto.WriteAMZError(w, awsproto.ContentAMZ10, status, code, message)
 }

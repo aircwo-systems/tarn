@@ -1,14 +1,17 @@
 package admin
 
 import (
+	"cmp"
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/aircwo-systems/tarn/internal/api/awsproto"
 	infrasvc "github.com/aircwo-systems/tarn/internal/infrastructure"
 	"github.com/aircwo-systems/tarn/internal/redisviewer"
 	tracesvc "github.com/aircwo-systems/tarn/internal/trace"
@@ -50,19 +53,6 @@ type redisLambdaIntegration struct {
 	LogGroup     string `json:"logGroup,omitempty"`
 }
 
-type redisECSIntegration struct {
-	Kind              string `json:"kind"` // "service" | "task-definition"
-	Name              string `json:"name"`
-	Arn               string `json:"arn"`
-	ClusterArn        string `json:"clusterArn,omitempty"`
-	ClusterName       string `json:"clusterName,omitempty"`
-	TaskDefinitionArn string `json:"taskDefinitionArn"`
-	ContainerName     string `json:"containerName"`
-	EnvKey            string `json:"envKey"`
-	Status            string `json:"status"`
-	LogGroup          string `json:"logGroup,omitempty"`
-}
-
 type redisSecretIntegration struct {
 	Name        string `json:"name"`
 	Arn         string `json:"arn"`
@@ -76,12 +66,12 @@ type redisTraceIntegration struct {
 	Status     int    `json:"status"`
 	Method     string `json:"method,omitempty"`
 	Path       string `json:"path,omitempty"`
-	Reason     string `json:"reason"` // "redis-span" | "linked-function"
+	Reason     string `json:"reason"`
 }
 
 type redisIntegrations struct {
 	Lambdas   []redisLambdaIntegration `json:"lambdas"`
-	ECS       []redisECSIntegration    `json:"ecs"`
+	ECS       []ecsRefIntegration      `json:"ecs"`
 	Secrets   []redisSecretIntegration `json:"secrets"`
 	Traces    []redisTraceIntegration  `json:"traces"`
 	LogGroups []string                 `json:"logGroups"`
@@ -117,7 +107,7 @@ func (h *Handler) invalidateOverviewCache() {
 
 // RedisViewerSettings returns whether the conditional Redis viewer is enabled.
 func (h *Handler) RedisViewerSettings(w http.ResponseWriter, _ *http.Request) {
-	writeAdminJSON(w, http.StatusOK, redisSettingsPayload{Enabled: h.redisViewerEnabled()})
+	awsproto.WriteJSON(w, http.StatusOK, redisSettingsPayload{Enabled: h.redisViewerEnabled()})
 }
 
 // SetRedisViewerSettings enables or disables the Redis viewer at runtime.
@@ -135,39 +125,30 @@ func (h *Handler) SetRedisViewerSettings(w http.ResponseWriter, r *http.Request)
 		h.cfg.RedisViewerEnabled = req.Enabled
 	}
 	h.invalidateOverviewCache()
-	writeAdminJSON(w, http.StatusOK, redisSettingsPayload{Enabled: h.redisViewerEnabled()})
+	awsproto.WriteJSON(w, http.StatusOK, redisSettingsPayload{Enabled: h.redisViewerEnabled()})
 }
 
 func isRedisProbe(p infrasvc.ProbeResult) bool {
-	k := strings.ToLower(strings.TrimSpace(p.Kind))
-	return k == "redis" || k == "rediss"
+	return normalizeDatabaseKind(p.Kind) == "redis"
 }
 
-// resolveRedisProbe finds a probed or user-registered Redis target strictly from
-// Tarn's infrastructure registry so callers cannot dial arbitrary hosts (SSRF).
 func (h *Handler) resolveRedisProbe(w http.ResponseWriter, r *http.Request) (infrasvc.ProbeResult, bool) {
 	if !h.requireRedisViewer(w) {
 		return infrasvc.ProbeResult{}, false
 	}
-	if h.infra == nil {
-		writeError(w, http.StatusServiceUnavailable, "infrastructure service unavailable")
+	if !requireService(w, h.infra != nil, "infrastructure service unavailable") {
 		return infrasvc.ProbeResult{}, false
 	}
 	rawID := r.PathValue("id")
 	if decoded, err := url.PathUnescape(rawID); err == nil {
 		rawID = decoded
 	}
-	rawID = strings.TrimSpace(rawID)
-	if rawID == "" {
+	if rawID = strings.TrimSpace(rawID); rawID == "" {
 		writeError(w, http.StatusBadRequest, "redis target id is required")
 		return infrasvc.ProbeResult{}, false
 	}
-
 	for _, p := range h.infra.ResultsForAccount(h.cfg.AccountID) {
-		if !isRedisProbe(p) {
-			continue
-		}
-		if infraProbeID(p.Kind, p.Host, p.Port) == rawID {
+		if isRedisProbe(p) && infraProbeID(p.Kind, p.Host, p.Port) == rawID {
 			return p, true
 		}
 	}
@@ -176,14 +157,10 @@ func (h *Handler) resolveRedisProbe(w http.ResponseWriter, r *http.Request) (inf
 }
 
 func redisConnFromProbe(p infrasvc.ProbeResult, auth redisAuthPayload) redisviewer.ConnConfig {
-	useTLS := auth.TLS || strings.EqualFold(p.Kind, "rediss")
 	return redisviewer.ConnConfig{
-		Host:     p.Host,
-		Port:     p.Port,
-		DB:       auth.DB,
-		Username: auth.Username,
-		Password: auth.Password,
-		TLS:      useTLS,
+		Host: p.Host, Port: p.Port, DB: auth.DB,
+		Username: auth.Username, Password: auth.Password,
+		TLS: auth.TLS || strings.EqualFold(p.Kind, "rediss"),
 	}
 }
 
@@ -202,37 +179,22 @@ func parseRedisAuthFromQuery(r *http.Request) redisAuthPayload {
 	}
 }
 
-// RedisTargetDetail returns live Redis INFO, keyspace stats, and Tarn integrations
-// (Lambdas, ECS services, Secrets, Traces, and Log Groups) for one Redis target.
+// RedisTargetDetail returns live Redis INFO, keyspace stats, and Tarn integrations for one Redis target.
 func (h *Handler) RedisTargetDetail(w http.ResponseWriter, r *http.Request) {
 	probe, ok := h.resolveRedisProbe(w, r)
 	if !ok {
 		return
 	}
-
-	auth := parseRedisAuthFromQuery(r)
-	cfg := redisConnFromProbe(probe, auth)
-
+	cfg := redisConnFromProbe(probe, parseRedisAuthFromQuery(r))
 	resp := redisTargetDetailResponse{
 		Target: redisTargetSummary{
-			ID:        infraProbeID(probe.Kind, probe.Host, probe.Port),
-			Name:      probe.Name,
-			Kind:      probe.Kind,
-			Host:      probe.Host,
-			Port:      probe.Port,
-			Status:    probe.Status,
-			LatencyMs: probe.LatencyMs,
-			Version:   probe.Version,
-			Error:     probe.Error,
-			ProbedAt:  probe.ProbedAt,
-			Source:    probe.Source,
-			TLS:       cfg.TLS,
+			ID: infraProbeID(probe.Kind, probe.Host, probe.Port), Name: probe.Name, Kind: probe.Kind,
+			Host: probe.Host, Port: probe.Port, Status: probe.Status, LatencyMs: probe.LatencyMs,
+			Version: probe.Version, Error: probe.Error, ProbedAt: probe.ProbedAt, Source: probe.Source, TLS: cfg.TLS,
 		},
 		Integrations: h.collectRedisIntegrations(probe),
 	}
-
-	info, err := redisviewer.FetchServerInfo(r.Context(), cfg)
-	if err != nil {
+	if info, err := redisviewer.FetchServerInfo(r.Context(), cfg); err != nil {
 		resp.InfoError = err.Error()
 	} else {
 		resp.Info = info
@@ -244,211 +206,107 @@ func (h *Handler) RedisTargetDetail(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if resp.Target.Status != "connected" {
-			resp.Target.Status = "connected"
-			resp.Target.Error = ""
+			resp.Target.Status, resp.Target.Error = "connected", ""
 		}
 	}
-
-	writeAdminJSON(w, http.StatusOK, resp)
+	awsproto.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) collectRedisIntegrations(probe infrasvc.ProbeResult) redisIntegrations {
 	out := redisIntegrations{
-		Lambdas:   []redisLambdaIntegration{},
-		ECS:       []redisECSIntegration{},
-		Secrets:   []redisSecretIntegration{},
-		Traces:    []redisTraceIntegration{},
-		LogGroups: []string{},
+		Lambdas: []redisLambdaIntegration{}, ECS: []ecsRefIntegration{},
+		Secrets: []redisSecretIntegration{}, Traces: []redisTraceIntegration{}, LogGroups: []string{},
 	}
+	logGroupSet, linkedFunctions := map[string]struct{}{}, map[string]struct{}{}
 
-	logGroupSet := map[string]struct{}{}
-	linkedFunctions := map[string]struct{}{}
-
-	// 1. Secrets referencing this Redis target
 	var secretsRaw []*types.Secret
 	if h.secrets != nil {
 		secretsRaw = h.secrets.ListSecrets()
 		for _, sec := range secretsRaw {
-			if val, err := h.secrets.GetSecretValue(sec.Name); err == nil && val != nil && val.SecretString != "" {
-				matched := false
-				for _, hint := range inferSecretConnectionHints(sec.Name, val.SecretString) {
-					if probeMatchesHint(probe, hint) {
-						matched = true
-						break
-					}
+			val, err := h.secrets.GetSecretValue(sec.Name)
+			if err != nil || val == nil || val.SecretString == "" {
+				continue
+			}
+			matched := slices.ContainsFunc(inferSecretConnectionHints(sec.Name, val.SecretString), func(hint connectionHint) bool {
+				return probeMatchesHint(probe, hint)
+			})
+			if !matched {
+				if kind, host, port, ok := parseDBConnectionValue(val.SecretString, "redis"); ok {
+					matched = probeMatchesHint(probe, connectionHint{kind: kind, host: host, port: port})
 				}
-				if !matched {
-					if kind, host, port, ok := parseDBConnectionValue(val.SecretString, "redis"); ok {
-						if probeMatchesHint(probe, connectionHint{kind: kind, host: host, port: port}) {
-							matched = true
-						}
-					}
-				}
-				if matched {
-					out.Secrets = append(out.Secrets, redisSecretIntegration{
-						Name:        sec.Name,
-						Arn:         sec.ARN,
-						Description: sec.Description,
-					})
-				}
+			}
+			if matched {
+				out.Secrets = append(out.Secrets, redisSecretIntegration{Name: sec.Name, Arn: sec.ARN, Description: sec.Description})
 			}
 		}
-		sort.Slice(out.Secrets, func(i, j int) bool { return out.Secrets[i].Name < out.Secrets[j].Name })
+		slices.SortFunc(out.Secrets, func(a, b redisSecretIntegration) int { return cmp.Compare(a.Name, b.Name) })
 	}
 
-	// 2. Lambda functions referencing this Redis target (env vars or secrets)
 	if h.lambda != nil {
 		if fns, err := h.lambda.ListFunctions(); err == nil {
-			fnMeta := make(map[string]struct{ runtime, state string }, len(fns))
+			fnMeta := make(map[string]*types.FunctionConfig, len(fns))
 			for _, fn := range fns {
-				fnMeta[fn.FunctionName] = struct{ runtime, state string }{string(fn.Runtime), string(fn.State)}
+				fnMeta[fn.FunctionName] = fn
 			}
-			conns := inferInfraConnections(fns, []infrasvc.ProbeResult{probe}, h.secretValueLookup(secretsRaw))
 			seen := map[string]struct{}{}
-			for _, c := range conns {
+			for _, c := range inferInfraConnections(fns, []infrasvc.ProbeResult{probe}, h.secretValueLookup(secretsRaw)) {
 				dedupe := c.SourceFunction + "|" + c.Source
-				if _, ok := seen[dedupe]; ok {
+				if _, dup := seen[dedupe]; dup {
 					continue
 				}
 				seen[dedupe] = struct{}{}
-				meta := fnMeta[c.SourceFunction]
 				lg := "/aws/lambda/" + c.SourceFunction
-				logGroupSet[lg] = struct{}{}
-				linkedFunctions[c.SourceFunction] = struct{}{}
+				logGroupSet[lg], linkedFunctions[c.SourceFunction] = struct{}{}, struct{}{}
+				var runtime, state string
+				if fn := fnMeta[c.SourceFunction]; fn != nil {
+					runtime, state = string(fn.Runtime), string(fn.State)
+				}
 				out.Lambdas = append(out.Lambdas, redisLambdaIntegration{
-					FunctionName: c.SourceFunction,
-					Runtime:      meta.runtime,
-					State:        meta.state,
-					Evidence:     c.Evidence,
-					Source:       c.Source,
-					LogGroup:     lg,
+					FunctionName: c.SourceFunction, Runtime: runtime, State: state,
+					Evidence: c.Evidence, Source: c.Source, LogGroup: lg,
 				})
 			}
-			sort.Slice(out.Lambdas, func(i, j int) bool {
-				if out.Lambdas[i].FunctionName == out.Lambdas[j].FunctionName {
-					return out.Lambdas[i].Source < out.Lambdas[j].Source
-				}
-				return out.Lambdas[i].FunctionName < out.Lambdas[j].FunctionName
+			slices.SortFunc(out.Lambdas, func(a, b redisLambdaIntegration) int {
+				return cmp.Or(cmp.Compare(a.FunctionName, b.FunctionName), cmp.Compare(a.Source, b.Source))
 			})
 		}
 	}
 
-	// 3. ECS services & task definitions referencing this Redis target
-	if h.ecs != nil {
-		ecsOverview := h.listECSOverview()
-		servicesByTD := map[string][]ecsServiceSummary{}
-		clusterNamesByArn := map[string]string{}
-		for _, c := range ecsOverview.Clusters {
-			clusterNamesByArn[c.Arn] = c.Name
+	out.ECS = h.collectECSRefIntegrations(false, func(env []types.KeyValuePair) []ecsEnvMatch {
+		envMap := make(map[string]string, len(env))
+		for _, e := range env {
+			envMap[e.Name] = e.Value
 		}
-		for _, svc := range ecsOverview.Services {
-			servicesByTD[svc.TaskDefinitionArn] = append(servicesByTD[svc.TaskDefinitionArn], svc)
-		}
-
-		inspectTDs := map[string]struct{}{}
-		latestByFamily := map[string]ecsTaskDefinitionSummary{}
-		for _, td := range ecsOverview.TaskDefinitions {
-			prev, exists := latestByFamily[td.Family]
-			if !exists || td.Revision > prev.Revision {
-				latestByFamily[td.Family] = td
-			}
-			if len(servicesByTD[td.TaskDefinitionArn]) > 0 {
-				inspectTDs[td.TaskDefinitionArn] = struct{}{}
+		var hits []ecsEnvMatch
+		for _, hint := range inferEnvConnectionHints(envMap) {
+			if probeMatchesHint(probe, hint) {
+				hits = append(hits, ecsEnvMatch{envKey: hint.source})
 			}
 		}
-		for _, td := range latestByFamily {
-			inspectTDs[td.TaskDefinitionArn] = struct{}{}
-		}
-
-		for tdArn := range inspectTDs {
-			described, err := h.ecs.DescribeTaskDefinition(tdArn, nil)
-			if err != nil || described == nil || described.TaskDefinition == nil {
-				continue
-			}
-			td := described.TaskDefinition
-			for _, cd := range td.ContainerDefinitions {
-				envMap := make(map[string]string, len(cd.Environment))
-				for _, e := range cd.Environment {
-					envMap[e.Name] = e.Value
-				}
-				hints := inferEnvConnectionHints(envMap)
-				logGroup := "/ecs/" + td.Family
-				if cd.LogConfiguration != nil {
-					if g := strings.TrimSpace(cd.LogConfiguration.Options["awslogs-group"]); g != "" {
-						logGroup = g
-					}
-				}
-				for _, hint := range hints {
-					if !probeMatchesHint(probe, hint) {
-						continue
-					}
-					logGroupSet[logGroup] = struct{}{}
-					svcs := servicesByTD[td.TaskDefinitionArn]
-					if len(svcs) > 0 {
-						for _, svc := range svcs {
-							out.ECS = append(out.ECS, redisECSIntegration{
-								Kind:              "service",
-								Name:              svc.Name,
-								Arn:               svc.Arn,
-								ClusterArn:        svc.ClusterArn,
-								ClusterName:       clusterNamesByArn[svc.ClusterArn],
-								TaskDefinitionArn: td.TaskDefinitionArn,
-								ContainerName:     cd.Name,
-								EnvKey:            hint.source,
-								Status:            svc.Status,
-								LogGroup:          logGroup,
-							})
-						}
-					} else {
-						out.ECS = append(out.ECS, redisECSIntegration{
-							Kind:              "task-definition",
-							Name:              td.Family + ":" + strconv.Itoa(td.Revision),
-							Arn:               td.TaskDefinitionArn,
-							TaskDefinitionArn: td.TaskDefinitionArn,
-							ContainerName:     cd.Name,
-							EnvKey:            hint.source,
-							Status:            td.Status,
-							LogGroup:          logGroup,
-						})
-					}
-				}
-			}
-		}
-		sort.Slice(out.ECS, func(i, j int) bool {
-			if out.ECS[i].Name == out.ECS[j].Name {
-				return out.ECS[i].EnvKey < out.ECS[j].EnvKey
-			}
-			return out.ECS[i].Name < out.ECS[j].Name
-		})
+		return hits
+	})
+	for _, e := range out.ECS {
+		logGroupSet[e.LogGroup] = struct{}{}
 	}
+	slices.SortFunc(out.ECS, func(a, b ecsRefIntegration) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.EnvKey, b.EnvKey))
+	})
 
-	// 4. Recent traces containing a redis span or invoking a linked function
 	if h.traceStore != nil {
-		const maxRedisTraces = 15
 		for _, tr := range h.recentTraces() {
-			reason := matchRedisTrace(tr, linkedFunctions)
-			if reason == "" {
-				continue
-			}
-			out.Traces = append(out.Traces, redisTraceIntegration{
-				ID:         tr.ID,
-				StartedAt:  tr.StartedAt.UTC().Format(time.RFC3339),
-				DurationMs: tr.DurationMs,
-				Status:     tr.Status,
-				Method:     tr.Method,
-				Path:       tr.Path,
-				Reason:     reason,
-			})
-			if len(out.Traces) >= maxRedisTraces {
-				break
+			if reason := matchRedisTrace(tr, linkedFunctions); reason != "" {
+				out.Traces = append(out.Traces, redisTraceIntegration{
+					ID: tr.ID, StartedAt: tr.StartedAt.UTC().Format(time.RFC3339),
+					DurationMs: tr.DurationMs, Status: tr.Status, Method: tr.Method, Path: tr.Path, Reason: reason,
+				})
+				if len(out.Traces) >= 15 {
+					break
+				}
 			}
 		}
 	}
 
-	for lg := range logGroupSet {
-		out.LogGroups = append(out.LogGroups, lg)
-	}
-	sort.Strings(out.LogGroups)
+	out.LogGroups = sortedMapKeys(logGroupSet)
 	return out
 }
 
@@ -473,162 +331,69 @@ func matchRedisTrace(tr *tracesvc.Trace, linkedFunctions map[string]struct{}) st
 	return ""
 }
 
-type redisScanAPIRequest struct {
-	redisAuthPayload
-	Pattern string `json:"pattern"`
-	Type    string `json:"type"`
-	Cursor  string `json:"cursor"`
-	Count   int    `json:"count"`
+func handleRedisOp[T any](h *Handler, w http.ResponseWriter, r *http.Request, allowEmpty bool, errStatus int, fn func(context.Context, redisviewer.ConnConfig, T) (any, error)) {
+	probe, ok := h.resolveRedisProbe(w, r)
+	if !ok {
+		return
+	}
+	var auth redisAuthPayload
+	var req T
+	if !decodeSplitJSON(w, r, allowEmpty, &auth, &req) {
+		return
+	}
+	res, err := fn(r.Context(), redisConnFromProbe(probe, auth), req)
+	if err != nil {
+		writeError(w, errStatus, err.Error())
+		return
+	}
+	awsproto.WriteJSON(w, http.StatusOK, res)
 }
 
 // RedisScanKeys performs a cursor-based SCAN on a probed Redis target.
 func (h *Handler) RedisScanKeys(w http.ResponseWriter, r *http.Request) {
-	probe, ok := h.resolveRedisProbe(w, r)
-	if !ok {
-		return
-	}
-	var req redisScanAPIRequest
-	if !decodeJSONBody(w, r, &req, true) {
-		return
-	}
-	cfg := redisConnFromProbe(probe, req.redisAuthPayload)
-	res, err := redisviewer.ScanKeys(r.Context(), cfg, redisviewer.ScanRequest{
-		Pattern: req.Pattern,
-		Type:    req.Type,
-		Cursor:  req.Cursor,
-		Count:   req.Count,
+	handleRedisOp(h, w, r, true, http.StatusBadGateway, func(ctx context.Context, cfg redisviewer.ConnConfig, req redisviewer.ScanRequest) (any, error) {
+		return redisviewer.ScanKeys(ctx, cfg, req)
 	})
-	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, res)
-}
-
-type redisGetKeyAPIRequest struct {
-	redisAuthPayload
-	Key    string `json:"key"`
-	Limit  int    `json:"limit"`
-	Cursor string `json:"cursor,omitempty"`
-	Offset int64  `json:"offset,omitempty"`
-	Match  string `json:"match,omitempty"`
 }
 
 // RedisGetKey inspects a single key's metadata and paginated type-aware value.
 func (h *Handler) RedisGetKey(w http.ResponseWriter, r *http.Request) {
-	probe, ok := h.resolveRedisProbe(w, r)
-	if !ok {
-		return
-	}
-	var req redisGetKeyAPIRequest
-	if !decodeJSONBody(w, r, &req, false) {
-		return
-	}
-	cfg := redisConnFromProbe(probe, req.redisAuthPayload)
-	detail, err := redisviewer.InspectKeyPage(r.Context(), cfg, redisviewer.InspectOptions{
-		Key:    req.Key,
-		Limit:  req.Limit,
-		Cursor: req.Cursor,
-		Offset: req.Offset,
-		Match:  req.Match,
+	handleRedisOp(h, w, r, false, http.StatusBadGateway, func(ctx context.Context, cfg redisviewer.ConnConfig, req redisviewer.InspectOptions) (any, error) {
+		return redisviewer.InspectKeyPage(ctx, cfg, req)
 	})
-	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, detail)
-}
-
-type redisMutateKeyAPIRequest struct {
-	redisAuthPayload
-	redisviewer.MutateKeyRequest
 }
 
 // RedisMutateKey applies a targeted item-level or TTL mutation without replacing the entire key.
 func (h *Handler) RedisMutateKey(w http.ResponseWriter, r *http.Request) {
-	probe, ok := h.resolveRedisProbe(w, r)
-	if !ok {
-		return
-	}
-	var req redisMutateKeyAPIRequest
-	if !decodeJSONBody(w, r, &req, false) {
-		return
-	}
-	cfg := redisConnFromProbe(probe, req.redisAuthPayload)
-	if err := redisviewer.MutateKey(r.Context(), cfg, req.MutateKeyRequest); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{"ok": true, "key": req.Key, "action": req.Action})
-}
-
-type redisSetKeyAPIRequest struct {
-	redisAuthPayload
-	redisviewer.SetKeyRequest
+	handleRedisOp(h, w, r, false, http.StatusBadRequest, func(ctx context.Context, cfg redisviewer.ConnConfig, req redisviewer.MutateKeyRequest) (any, error) {
+		err := redisviewer.MutateKey(ctx, cfg, req)
+		return map[string]any{"ok": true, "key": req.Key, "action": req.Action}, err
+	})
 }
 
 // RedisSetKey creates or updates a Redis key.
 func (h *Handler) RedisSetKey(w http.ResponseWriter, r *http.Request) {
-	probe, ok := h.resolveRedisProbe(w, r)
-	if !ok {
-		return
-	}
-	var req redisSetKeyAPIRequest
-	if !decodeJSONBody(w, r, &req, false) {
-		return
-	}
-	cfg := redisConnFromProbe(probe, req.redisAuthPayload)
-	if err := redisviewer.SetKey(r.Context(), cfg, req.SetKeyRequest); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{"ok": true, "key": req.Key})
-}
-
-type redisDeleteKeysAPIRequest struct {
-	redisAuthPayload
-	Keys []string `json:"keys"`
+	handleRedisOp(h, w, r, false, http.StatusBadRequest, func(ctx context.Context, cfg redisviewer.ConnConfig, req redisviewer.SetKeyRequest) (any, error) {
+		err := redisviewer.SetKey(ctx, cfg, req)
+		return map[string]any{"ok": true, "key": req.Key}, err
+	})
 }
 
 // RedisDeleteKeys deletes one or more Redis keys.
 func (h *Handler) RedisDeleteKeys(w http.ResponseWriter, r *http.Request) {
-	probe, ok := h.resolveRedisProbe(w, r)
-	if !ok {
-		return
-	}
-	var req redisDeleteKeysAPIRequest
-	if !decodeJSONBody(w, r, &req, false) {
-		return
-	}
-	cfg := redisConnFromProbe(probe, req.redisAuthPayload)
-	deleted, err := redisviewer.DeleteKeys(r.Context(), cfg, req.Keys)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
-}
-
-type redisCommandAPIRequest struct {
-	redisAuthPayload
-	Command string `json:"command"`
+	handleRedisOp(h, w, r, false, http.StatusBadRequest, func(ctx context.Context, cfg redisviewer.ConnConfig, req struct {
+		Keys []string `json:"keys"`
+	}) (any, error) {
+		deleted, err := redisviewer.DeleteKeys(ctx, cfg, req.Keys)
+		return map[string]any{"ok": true, "deleted": deleted}, err
+	})
 }
 
 // RedisExecCommand runs a single guarded Redis command and returns the formatted output.
 func (h *Handler) RedisExecCommand(w http.ResponseWriter, r *http.Request) {
-	probe, ok := h.resolveRedisProbe(w, r)
-	if !ok {
-		return
-	}
-	var req redisCommandAPIRequest
-	if !decodeJSONBody(w, r, &req, false) {
-		return
-	}
-	cfg := redisConnFromProbe(probe, req.redisAuthPayload)
-	res, err := redisviewer.ExecCommand(r.Context(), cfg, req.Command)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, res)
+	handleRedisOp(h, w, r, false, http.StatusBadRequest, func(ctx context.Context, cfg redisviewer.ConnConfig, req struct {
+		Command string `json:"command"`
+	}) (any, error) {
+		return redisviewer.ExecCommand(ctx, cfg, req.Command)
+	})
 }

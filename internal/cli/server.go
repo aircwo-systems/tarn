@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -65,76 +66,54 @@ func buildConfig(cmd *cobra.Command) (*config.Config, error) {
 	cfg := config.Default()
 	cfg.LoadFromEnv()
 	cfg.Version = version
-
 	common.ApplyAddressFlags(cmd, cfg)
-	if v, _ := cmd.Flags().GetString("data-dir"); v != "" {
+
+	flags := cmd.Flags()
+	applyBool := func(name, envKey string, dst *bool) {
+		if flags.Changed(name) || (envKey != "" && os.Getenv(envKey) == "") {
+			if v, err := flags.GetBool(name); err == nil {
+				*dst = v
+			}
+		}
+	}
+	applyStr := func(name, envKey string, dst *string, allowEmpty bool) {
+		if flags.Changed(name) || (envKey != "" && os.Getenv(envKey) == "") {
+			if v, err := flags.GetString(name); err == nil && (allowEmpty || v != "") {
+				*dst = v
+			}
+		}
+	}
+
+	if v, _ := flags.GetString("data-dir"); v != "" {
 		cfg.DataDir = v
 	}
-	if cmd.Flags().Changed("region") {
-		if v, _ := cmd.Flags().GetString("region"); v != "" {
-			cfg.Region = v
+	applyStr("region", "", &cfg.Region, false)
+	applyBool("ui", "", &cfg.UIEnabled)
+	for _, flag := range []string{"redis-viewer", "rv"} {
+		if flags.Changed(flag) {
+			if v, err := flags.GetBool(flag); err == nil {
+				cfg.RedisViewerEnabled, cfg.RedisViewerExplicit = v, true
+			}
 		}
 	}
-	if cmd.Flags().Changed("ui") {
-		if v, err := cmd.Flags().GetBool("ui"); err == nil {
-			cfg.UIEnabled = v
-		}
-	}
-	if cmd.Flags().Changed("redis-viewer") {
-		if v, err := cmd.Flags().GetBool("redis-viewer"); err == nil {
-			cfg.RedisViewerEnabled = v
-			cfg.RedisViewerExplicit = true
-		}
-	}
-	if cmd.Flags().Changed("rv") {
-		if v, err := cmd.Flags().GetBool("rv"); err == nil {
-			cfg.RedisViewerEnabled = v
-			cfg.RedisViewerExplicit = true
-		}
-	}
-	if v, _ := cmd.Flags().GetString("ui-dir"); v != "" {
+	if v, _ := flags.GetString("ui-dir"); v != "" {
 		cfg.UIDir = v
 	}
-	if cmd.Flags().Changed("persist") || os.Getenv("TARN_PERSIST") == "" {
-		if v, err := cmd.Flags().GetBool("persist"); err == nil {
-			cfg.PersistenceEnabled = v
-		}
-	}
-	if cmd.Flags().Changed("expose-secrets-proxy") || os.Getenv("TARN_EXPOSE_SECRETS_PROXY") == "" {
-		if v, err := cmd.Flags().GetBool("expose-secrets-proxy"); err == nil {
-			cfg.ExposeSecretsProxy = v
-		}
-	}
-	if cmd.Flags().Changed("secrets-proxy-host") || os.Getenv("TARN_SECRETS_PROXY_HOST") == "" {
-		if v, err := cmd.Flags().GetString("secrets-proxy-host"); err == nil && v != "" {
-			cfg.SecretsProxyHost = v
-		}
-	}
-	if cmd.Flags().Changed("secrets-proxy-port") || os.Getenv("TARN_SECRETS_PROXY_PORT") == "" {
-		if v, err := cmd.Flags().GetInt("secrets-proxy-port"); err == nil && v > 0 {
+	applyBool("persist", "TARN_PERSIST", &cfg.PersistenceEnabled)
+	applyBool("expose-secrets-proxy", "TARN_EXPOSE_SECRETS_PROXY", &cfg.ExposeSecretsProxy)
+	applyStr("secrets-proxy-host", "TARN_SECRETS_PROXY_HOST", &cfg.SecretsProxyHost, false)
+	if flags.Changed("secrets-proxy-port") || os.Getenv("TARN_SECRETS_PROXY_PORT") == "" {
+		if v, err := flags.GetInt("secrets-proxy-port"); err == nil && v > 0 {
 			cfg.SecretsProxyPort = v
 		}
 	}
-	if cmd.Flags().Changed("secrets-proxy-token") || os.Getenv("TARN_SECRETS_PROXY_TOKEN") == "" {
-		if v, err := cmd.Flags().GetString("secrets-proxy-token"); err == nil && v != "" {
-			cfg.SecretsProxySessionToken = v
-		}
-	}
-	if cmd.Flags().Changed("secrets-proxy-require-token") || os.Getenv("TARN_SECRETS_PROXY_REQUIRE_TOKEN") == "" {
-		if v, err := cmd.Flags().GetBool("secrets-proxy-require-token"); err == nil {
-			cfg.SecretsProxyRequireToken = v
-		}
-	}
-	if cmd.Flags().Changed("vault-key") {
-		if v, err := cmd.Flags().GetString("vault-key"); err == nil {
-			cfg.VaultKeyPath = v
-		}
-	}
+	applyStr("secrets-proxy-token", "TARN_SECRETS_PROXY_TOKEN", &cfg.SecretsProxySessionToken, false)
+	applyBool("secrets-proxy-require-token", "TARN_SECRETS_PROXY_REQUIRE_TOKEN", &cfg.SecretsProxyRequireToken)
+	applyStr("vault-key", "", &cfg.VaultKeyPath, true)
 
 	if err := cfg.EnsureDataDir(); err != nil {
 		return nil, fmt.Errorf("failed to create data directory: %w", err)
 	}
-
 	return cfg, nil
 }
 
@@ -145,119 +124,42 @@ func writePIDFile(path string) error {
 	return os.WriteFile(path, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644)
 }
 
-// sharedDeps holds services that are global across all accounts.
 type sharedDeps struct {
-	eng        *engine.Engine
-	pool       *engine.WarmPool
-	traceStore *trace.Store
-	collector  *trace.Collector
-	infraSvc   *infrastructure.Service
-	redisSvc   *redisviewer.Service
-	vault      *secrets.Vault
-	// cognitoIndex maps user pool and client IDs to accounts. Each account's
-	// Cognito service registers its pools as it loads.
-	cognitoIndex *cognito.Index
-	// localDispatch serves API Gateway HTTP_PROXY calls addressed to Tarn's
-	// own listener in process. The server installs its handler after the
-	// default account is built.
+	eng           *engine.Engine
+	pool          *engine.WarmPool
+	traceStore    *trace.Store
+	collector     *trace.Collector
+	infraSvc      *infrastructure.Service
+	redisSvc      *redisviewer.Service
+	vault         *secrets.Vault
+	cognitoIndex  *cognito.Index
 	localDispatch *apigateway.LocalDispatcher
 }
 
-// initAccountBundle creates all per-account services and handlers.
-// It is called once per account ID, either at startup (default) or lazily.
 func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.AccountBundle, error) {
 	log.Printf("[account] initializing %s (data: %s)", acctCfg.AccountID, acctCfg.DataDir)
-
 	if err := acctCfg.EnsureDataDir(); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 
-	// Logs — per-account so log groups (e.g. /aws/lambda/<fn>) and this account's
-	// API request log are isolated from other accounts.
 	logsSvc := logs.NewService(acctCfg)
-
-	// Lambda
 	lambdaStore := lambda.NewStore(acctCfg)
-	if err := lambdaStore.Init(); err != nil {
-		return nil, fmt.Errorf("lambda store: %w", err)
-	}
-	lambdaSvc := lambda.NewService(acctCfg, lambdaStore, shared.eng, shared.pool, logsSvc)
-	lambdaSvc.ActivatePendingFunctions()
-
-	// ECS
 	ecsStore := ecsservice.NewStore(acctCfg)
-	if err := ecsStore.Init(); err != nil {
-		return nil, fmt.Errorf("ecs store: %w", err)
-	}
-	ecsSvc := ecsservice.NewService(acctCfg, ecsStore)
-	ecsRunner := ecsservice.NewRunner(acctCfg, ecsSvc, shared.eng, logsSvc)
-	ecsRunner.SetTraceStore(shared.traceStore)
-	ecsSvc.SetTaskDrainer(ecsRunner.DrainService)
-	ecsHandler := ecshandler.NewHandler(ecsSvc)
-	ecsHandler.SetTaskRunner(ecsRunner)
-
-	// SQS
 	sqsSvc := sqs.NewService(acctCfg)
-	if err := sqsSvc.Init(); err != nil {
-		return nil, fmt.Errorf("sqs store: %w", err)
-	}
-	sqsSvc.Start()
-
-	// Secrets
 	secretsSvc := secrets.NewService(acctCfg)
+	cognitoSvc := cognito.NewService(acctCfg, shared.cognitoIndex)
+	kmsSvc := kms.NewService(acctCfg)
+	dynamoSvc := dynamodb.NewService(acctCfg)
+	s3Svc := s3store.NewService(acctCfg)
+
 	if shared.vault != nil {
 		secretsSvc.SetVault(shared.vault)
-	}
-	if err := secretsSvc.Init(); err != nil {
-		return nil, fmt.Errorf("secrets store: %w", err)
-	}
-	// ECS container definitions can reference Secrets Manager secrets via
-	// `secrets`; the runner resolves them at launch time (see
-	// internal/ecs/secretref.go). Wired here, after secretsSvc exists, rather
-	// than up where ecsRunner is constructed.
-	ecsRunner.SetSecretsResolver(secretsSvc)
-
-	// Cognito User Pools
-	cognitoSvc := cognito.NewService(acctCfg, shared.cognitoIndex)
-	if shared.vault != nil {
 		cognitoSvc.SetVault(shared.vault)
-	}
-	if err := cognitoSvc.Init(); err != nil {
-		return nil, fmt.Errorf("cognito store: %w", err)
-	}
-	cognitoSvc.SetTriggerInvoker(cognitoTriggerInvoker(lambdaSvc, shared.traceStore, shared.collector, acctCfg.AccountID))
-
-	// KMS
-	kmsSvc := kms.NewService(acctCfg)
-	if shared.vault != nil {
 		kmsSvc.SetVault(shared.vault)
 	}
-	if err := kmsSvc.Init(); err != nil {
-		return nil, fmt.Errorf("kms store: %w", err)
-	}
-	cognitoSvc.SetMessageEncrypter(kmsSvc.EncryptMessage)
 
-	// DynamoDB
-	dynamoSvc := dynamodb.NewService(acctCfg)
-	if err := dynamoSvc.Init(); err != nil {
-		return nil, fmt.Errorf("dynamodb store: %w", err)
-	}
-
-	// SNS
+	lambdaSvc := lambda.NewService(acctCfg, lambdaStore, shared.eng, shared.pool, logsSvc)
 	snsSvc := sns.NewService(acctCfg, sqsSvc, lambdaSvc)
-	if err := snsSvc.Init(); err != nil {
-		return nil, fmt.Errorf("sns store: %w", err)
-	}
-	snsSvc.SetTraceStore(shared.traceStore)
-	sqsSvc.SetTraceStore(shared.traceStore)
-
-	// S3
-	s3Svc := s3store.NewService(acctCfg)
-	if err := s3Svc.Init(); err != nil {
-		return nil, fmt.Errorf("s3 store: %w", err)
-	}
-
-	// SQS send helper shared by both API Gateway versions
 	sqsSendFn := func(queueName, body string, attrs map[string]*types.MessageAttribute, groupId, dedupId string) (string, string, error) {
 		msg, err := sqsSvc.SendMessage(queueName, body, 0, attrs, groupId, dedupId)
 		if err != nil {
@@ -265,52 +167,52 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 		}
 		return msg.MessageId, msg.MD5OfBody, nil
 	}
-
-	// API Gateway v2
 	gatewaySvc := apigateway.NewService(acctCfg, lambdaSvc, apigateway.SQSSendFunc(sqsSendFn))
-	if err := gatewaySvc.Init(); err != nil {
-		return nil, fmt.Errorf("api gateway store: %w", err)
+	gatewayV1Svc := apigatewayv1.NewService(acctCfg, lambdaSvc, apigatewayv1.SQSSendFunc(sqsSendFn))
+	esmSvc := eventsource.NewService(acctCfg, eventsource.NewStore(acctCfg), lambdaSvc, sqsSvc, dynamoSvc)
+	eventbridgeSvc := eventbridge.NewService(acctCfg, eventbridge.NewStore(acctCfg), lambdaSvc)
+	stepFunctionsSvc := stepfunctionssvc.NewService(acctCfg, stepfunctionssvc.NewStore(acctCfg), lambdaSvc)
+
+	for _, s := range []struct {
+		name string
+		init func() error
+	}{
+		{"lambda", lambdaStore.Init}, {"ecs", ecsStore.Init}, {"sqs", sqsSvc.Init},
+		{"secrets", secretsSvc.Init}, {"cognito", cognitoSvc.Init}, {"kms", kmsSvc.Init},
+		{"dynamodb", dynamoSvc.Init}, {"sns", snsSvc.Init}, {"s3", s3Svc.Init},
+		{"api gateway", gatewaySvc.Init}, {"api gateway v1", gatewayV1Svc.Init},
+		{"eventsource", esmSvc.Init}, {"eventbridge", eventbridgeSvc.Init}, {"stepfunctions", stepFunctionsSvc.Init},
+	} {
+		if err := s.init(); err != nil {
+			return nil, fmt.Errorf("%s store: %w", s.name, err)
+		}
 	}
+
+	lambdaSvc.ActivatePendingFunctions()
+	ecsSvc := ecsservice.NewService(acctCfg, ecsStore)
+	ecsRunner := ecsservice.NewRunner(acctCfg, ecsSvc, shared.eng, logsSvc)
+	ecsRunner.SetTraceStore(shared.traceStore)
+	ecsRunner.SetSecretsResolver(secretsSvc)
+	ecsSvc.SetTaskDrainer(ecsRunner.DrainService)
+	ecsHandler := ecshandler.NewHandler(ecsSvc)
+	ecsHandler.SetTaskRunner(ecsRunner)
+
+	cognitoSvc.SetTriggerInvoker(cognitoTriggerInvoker(lambdaSvc, shared.traceStore, shared.collector, acctCfg.AccountID))
+	cognitoSvc.SetMessageEncrypter(kmsSvc.EncryptMessage)
+	snsSvc.SetTraceStore(shared.traceStore)
+	sqsSvc.SetTraceStore(shared.traceStore)
 	gatewaySvc.SetTraceStore(shared.traceStore)
 	gatewaySvc.SetCollector(shared.collector)
 	gatewaySvc.SetLocalDispatcher(shared.localDispatch)
-
-	// API Gateway v1
-	gatewayV1Svc := apigatewayv1.NewService(acctCfg, lambdaSvc, apigatewayv1.SQSSendFunc(sqsSendFn))
-	if err := gatewayV1Svc.Init(); err != nil {
-		return nil, fmt.Errorf("api gateway v1 store: %w", err)
-	}
 	gatewayV1Svc.SetTraceStore(shared.traceStore)
 	gatewayV1Svc.SetCollector(shared.collector)
 	gatewayV1Svc.SetHTTPProxy(gatewaySvc.ForwardProxyCall)
-
-	// Event Source Mapping
-	esmStore := eventsource.NewStore(acctCfg)
-	esmSvc := eventsource.NewService(acctCfg, esmStore, lambdaSvc, sqsSvc, dynamoSvc)
-	if err := esmSvc.Init(); err != nil {
-		return nil, fmt.Errorf("eventsource store: %w", err)
-	}
 	esmSvc.SetTraceStore(shared.traceStore)
 	esmSvc.SetCollector(shared.collector)
-
-	// EventBridge
-	eventbridgeStore := eventbridge.NewStore(acctCfg)
-	eventbridgeSvc := eventbridge.NewService(acctCfg, eventbridgeStore, lambdaSvc)
-	if err := eventbridgeSvc.Init(); err != nil {
-		return nil, fmt.Errorf("eventbridge store: %w", err)
-	}
 	eventbridgeSvc.SetTraceStore(shared.traceStore)
 	eventbridgeSvc.SetCollector(shared.collector)
 	eventbridgeSvc.SetTaskRunner(ecsRunner)
-	// SQS queue targets and target dead-letter queues.
 	eventbridgeSvc.SetSQSSender(sqsSvc)
-
-	// Step Functions
-	stepFunctionsStore := stepfunctionssvc.NewStore(acctCfg)
-	stepFunctionsSvc := stepfunctionssvc.NewService(acctCfg, stepFunctionsStore, lambdaSvc)
-	if err := stepFunctionsSvc.Init(); err != nil {
-		return nil, fmt.Errorf("stepfunctions store: %w", err)
-	}
 	stepFunctionsSvc.SetECSTaskRunner(ecsRunner, ecsSvc)
 	stepFunctionsSvc.SetTraceStore(shared.traceStore)
 
@@ -322,9 +224,7 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 		_, err := sqsSvc.SendMessage(strings.TrimPrefix(arn, prefix), body, 0, nil, "", "")
 		return err
 	})
-
-	// S3 event callback — routes object events to this account's Lambda functions.
-	s3Svc.SetEventCallback(func(eventName string, bucket, key string, size int64, etag string) {
+	s3Svc.SetEventCallback(func(eventName, bucket, key string, size int64, etag string) {
 		notifCfg := s3Svc.GetBucketNotificationConfiguration(bucket)
 		if notifCfg == nil {
 			return
@@ -333,57 +233,40 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 			if !matchesNotification(lc, eventName, key) {
 				continue
 			}
-			correlationID := trace.NewCorrelationID()
-			payload := buildS3EventPayload(eventName, bucket, key, size, etag, acctCfg.Region, correlationID)
-			fnName, p, corr := lc.LambdaFunctionName, payload, correlationID
-			err := lambdaSvc.Enqueue(fnName, func(ctx context.Context) {
-				inv := shared.collector.Begin()
-				traceStart := time.Now()
-				// S3 invokes asynchronously; the queued invoke waits for its
-				// result so the trace records how it went.
-				out, err := lambdaSvc.Invoke(ctx, &types.InvokeInput{
-					FunctionName:   fnName,
-					Payload:        p,
-					InvocationType: "RequestResponse",
-				})
-				durationMs := time.Since(traceStart).Milliseconds()
-				status := 200
-				spanStatus := "ok"
+			corr := trace.NewCorrelationID()
+			payload := buildS3EventPayload(eventName, bucket, key, size, etag, acctCfg.Region, corr)
+			fnName := lc.LambdaFunctionName
+			if err := lambdaSvc.Enqueue(fnName, func(ctx context.Context) {
+				inv, start := shared.collector.Begin(), time.Now()
+				out, err := lambdaSvc.Invoke(ctx, &types.InvokeInput{FunctionName: fnName, Payload: payload, InvocationType: "RequestResponse"})
+				ms, status, spanStatus := time.Since(start).Milliseconds(), 200, "ok"
 				if err != nil || (out != nil && out.FunctionError != "") {
-					status = 500
-					spanStatus = "error"
+					status, spanStatus = 500, "error"
 				}
 				inv.Finish(func(subSpans []trace.Span) {
 					shared.traceStore.Add(&trace.Trace{
-						ID:            uuid.NewString()[:8],
-						CorrelationID: corr,
-						StartedAt:     traceStart,
-						DurationMs:    durationMs,
-						Status:        status,
+						ID: uuid.NewString()[:8], CorrelationID: corr, StartedAt: start, DurationMs: ms, Status: status,
 						Spans: append([]trace.Span{
-							{Kind: "s3", Name: bucket + "/" + key, DurationMs: 0, Status: "ok", Meta: map[string]string{"event": eventName}},
-							{Kind: "lambda", Name: fnName, DurationMs: durationMs, Status: spanStatus},
+							{Kind: "s3", Name: bucket + "/" + key, Status: "ok", Meta: map[string]string{"event": eventName}},
+							{Kind: "lambda", Name: fnName, DurationMs: ms, Status: spanStatus},
 						}, subSpans...),
 					})
 				})
-			})
-			if err != nil {
+			}); err != nil {
 				log.Printf("[s3] notification for %s/%s not delivered to %s: %v", bucket, key, fnName, err)
 			}
 		}
 	})
 
-	// Start background workers
+	sqsSvc.Start()
 	ecsRunner.Start()
 	eventbridgeSvc.Start()
 	esmSvc.Start()
 	stepFunctionsSvc.Start()
 
-	// Build HTTP handlers
 	lh := lambdahandler.NewHandler(lambdaSvc, s3Svc)
 	lh.SetTraceStore(shared.traceStore)
 	lh.SetCollector(shared.collector)
-
 	sh := secretshandler.NewHandler(acctCfg, secretsSvc)
 	sh.SetCollector(shared.collector)
 
@@ -399,40 +282,23 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 	adminHandler.SetRedisViewer(shared.redisSvc)
 
 	hs := &api.HandlerSet{
-		APIGateway:    apigatewayhandler.NewHandler(gatewaySvc),
-		APIGatewayV1:  apigatewayv1handler.NewHandler(gatewayV1Svc),
-		Lambda:        lh,
-		S3:            s3handler.NewHandler(s3Svc),
-		SQS:           sqshandler.NewHandler(sqsSvc),
-		SNS:           snshandler.NewHandler(snsSvc),
-		DynamoDB:      dynamodbhandler.NewHandler(dynamoSvc),
-		Secrets:       sh,
-		EventSource:   eventsourcehandler.NewHandler(esmSvc),
-		EventBridge:   eventbridgehandler.NewHandler(eventbridgeSvc),
-		ECS:           ecsHandler,
-		StepFunctions: stepfunctionshandler.NewHandler(stepFunctionsSvc),
-		IAM:           iamhandler.NewHandler(acctCfg.AccountID),
-		Cognito:       cognitohandler.NewHandler(cognitoSvc),
-		KMS:           kmshandler.NewHandler(kmsSvc),
-		Admin:         adminHandler,
-		Logs:          logsSvc,
+		APIGateway: apigatewayhandler.NewHandler(gatewaySvc), APIGatewayV1: apigatewayv1handler.NewHandler(gatewayV1Svc),
+		Lambda: lh, S3: s3handler.NewHandler(s3Svc), SQS: sqshandler.NewHandler(sqsSvc), SNS: snshandler.NewHandler(snsSvc),
+		DynamoDB: dynamodbhandler.NewHandler(dynamoSvc), Secrets: sh, EventSource: eventsourcehandler.NewHandler(esmSvc),
+		EventBridge: eventbridgehandler.NewHandler(eventbridgeSvc), ECS: ecsHandler,
+		StepFunctions: stepfunctionshandler.NewHandler(stepFunctionsSvc), IAM: iamhandler.NewHandler(acctCfg.AccountID),
+		Cognito: cognitohandler.NewHandler(cognitoSvc), KMS: kmshandler.NewHandler(kmsSvc),
+		Admin: adminHandler, Logs: logsSvc,
 	}
 
 	stop := func() {
-		// Runner.Stop halts reconciliation before stopping task containers. It
-		// must run before any account shutdown can remove ECS containers, or the
-		// reconcile loop can recreate them to satisfy DesiredCount.
+		// Stop producers (ECS runner first to prevent reconcile), drain async Lambdas, then flush stores.
 		ecsRunner.Stop()
 		sqsSvc.Stop()
 		esmSvc.Stop()
 		eventbridgeSvc.Stop()
 		stepFunctionsSvc.Stop()
-		// Producers are stopped; let queued asynchronous invokes finish
-		// before the stores they write to are closed.
 		lambdaSvc.Close()
-
-		// Workers are stopped, so no more writes: persist what the 250ms
-		// flushers have not written yet.
 		for _, c := range []interface{ Close() }{
 			sqsSvc, snsSvc, dynamoSvc, secretsSvc, gatewaySvc, gatewayV1Svc,
 			esmSvc, eventbridgeSvc, stepFunctionsSvc, ecsSvc, cognitoSvc, kmsSvc,
@@ -440,7 +306,6 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 			c.Close()
 		}
 	}
-
 	return api.NewAccountBundle(hs, stop), nil
 }
 
@@ -448,14 +313,12 @@ func startServer(cfg *config.Config) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	pidPath := cfg.PIDFilePath()
-	if err := writePIDFile(pidPath); err != nil {
-		log.Printf("WARNING: could not write PID file %s: %v", pidPath, err)
+	if pidPath := cfg.PIDFilePath(); writePIDFile(pidPath) != nil {
+		log.Printf("WARNING: could not write PID file %s", pidPath)
 	} else {
 		defer os.Remove(pidPath)
 	}
 
-	// Initialize container engine (shared across all accounts)
 	eng, err := engine.New(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to initialize container engine: %w", err)
@@ -464,14 +327,13 @@ func startServer(cfg *config.Config) error {
 
 	dockerPingErr := eng.Ping(ctx)
 	if dockerPingErr != nil {
-		log.Printf("WARNING: %v", dockerPingErr)
-		log.Println("Lambda functions requiring Docker will not work until Docker is available.")
-	} else if n, err := eng.SweepOrphanedLambdaContainers(ctx); err != nil {
-		log.Printf("WARNING: could not sweep orphaned Lambda containers: %v", err)
-	} else if n > 0 {
-		log.Printf("[engine] removed %d orphaned Lambda container(s) from a Tarn that is no longer running", n)
-	}
-	if dockerPingErr == nil {
+		log.Printf("WARNING: %v\nLambda functions requiring Docker will not work until Docker is available.", dockerPingErr)
+	} else {
+		if n, err := eng.SweepOrphanedLambdaContainers(ctx); err != nil {
+			log.Printf("WARNING: could not sweep orphaned Lambda containers: %v", err)
+		} else if n > 0 {
+			log.Printf("[engine] removed %d orphaned Lambda container(s) from a Tarn that is no longer running", n)
+		}
 		if names, err := eng.SweepLegacyLambdaContainers(ctx); err != nil {
 			log.Printf("WARNING: could not flush stopped Lambda containers: %v", err)
 		} else if len(names) > 0 {
@@ -479,12 +341,9 @@ func startServer(cfg *config.Config) error {
 		}
 	}
 
-	// Warm pool is shared so containers can be reused across accounts
 	pool := engine.NewWarmPool(eng, cfg.LambdaKeepAliveMS, cfg.LambdaOverflowKeepAliveMS)
 	pool.Start()
 
-	// Shared services. Logs are NOT shared — each account gets its own logs
-	// service inside initAccountBundle so log groups stay account-specific.
 	traceStore := trace.OpenStore(cfg.DataDir)
 	defer traceStore.Close()
 	collector := trace.NewCollector()
@@ -496,22 +355,12 @@ func startServer(cfg *config.Config) error {
 	infraSvc.Start(ctx)
 	defer infraSvc.Stop()
 
-	dockerStatus := "connected"
-	dockerErr := ""
+	dockerProbe := infrastructure.ProbeResult{Name: "Docker", Kind: "docker", Host: "localhost", Status: "connected"}
 	if dockerPingErr != nil {
-		dockerStatus = "unreachable"
-		dockerErr = dockerPingErr.Error()
+		dockerProbe.Status, dockerProbe.Error = "unreachable", dockerPingErr.Error()
 	}
-	infraSvc.SetResult(infrastructure.ProbeResult{
-		Name:   "Docker",
-		Kind:   "docker",
-		Host:   "localhost",
-		Port:   0,
-		Status: dockerStatus,
-		Error:  dockerErr,
-	})
+	infraSvc.SetResult(dockerProbe)
 
-	// Load vault once for all accounts (secrets encryption key is global)
 	vault, err := loadServerVault(cfg)
 	if err != nil {
 		return err
@@ -526,34 +375,19 @@ func startServer(cfg *config.Config) error {
 	}
 
 	shared := &sharedDeps{
-		eng:           eng,
-		pool:          pool,
-		traceStore:    traceStore,
-		collector:     collector,
-		infraSvc:      infraSvc,
-		redisSvc:      redisSvc,
-		vault:         vault,
-		cognitoIndex:  cognito.NewIndex(),
-		localDispatch: apigateway.NewLocalDispatcher(cfg),
+		eng: eng, pool: pool, traceStore: traceStore, collector: collector,
+		infraSvc: infraSvc, redisSvc: redisSvc, vault: vault,
+		cognitoIndex: cognito.NewIndex(), localDispatch: apigateway.NewLocalDispatcher(cfg),
 	}
-
-	// Build the per-account factory closure. It captures all shared deps.
-	factory := func(accountID string) (*api.AccountBundle, error) {
-		acctCfg := cfg.ForAccount(accountID)
-		return initAccountBundle(acctCfg, shared)
-	}
-
-	registry := api.NewHandlerRegistry(factory)
-	// Archiving or deleting an account frees its warm Lambda containers too.
+	registry := api.NewHandlerRegistry(func(accountID string) (*api.AccountBundle, error) {
+		return initAccountBundle(cfg.ForAccount(accountID), shared)
+	})
 	registry.ConfigureAccounts(cfg.DataDir, cfg.AccountID, func(accountID string) {
 		if n := eng.EvictAccount(accountID); n > 0 {
 			log.Printf("[account] removed %d Lambda container(s) for %s", n, accountID)
 		}
 	})
 
-	// Pre-initialize the default account so it's ready before the first request.
-	// Any startup errors (e.g. corrupt state files) surface here rather than on
-	// the first API call.
 	defaultBundle, err := registry.PreInit(cfg.AccountID)
 	if err != nil {
 		return fmt.Errorf("failed to initialize default account: %w", err)
@@ -561,42 +395,26 @@ func startServer(cfg *config.Config) error {
 	if err := preInitPersistedAccounts(cfg, registry); err != nil {
 		return err
 	}
-	// The secrets proxy and server-level request logging are single-account
-	// (default) concerns, so they use the default account's logs service.
 	logsSvc := defaultBundle.Handlers().Logs
 
-	// Secrets proxy (uses default account's secrets service — single account proxy)
 	conns := api.NewConnections()
 	var secretsProxyServer *http.Server
 	if cfg.ExposeSecretsProxy {
-		// Get the default account's secrets service for the proxy by initializing
-		// it eagerly — the admin handler wires up the proxy telemetry via logsSvc.
 		logsSvc.CreateLogGroup("/tarn/secrets-proxy")
-
-		// Wire secrets proxy using the upstream endpoint
-		addr := fmt.Sprintf("%s:%d", cfg.SecretsProxyHost, cfg.SecretsProxyPort)
-		upstream := cfg.Endpoint()
-		token := cfg.SecretsProxySessionToken
+		addr, upstream, token := fmt.Sprintf("%s:%d", cfg.SecretsProxyHost, cfg.SecretsProxyPort), cfg.Endpoint(), cfg.SecretsProxySessionToken
 		if token == "" {
 			token = "local-dev-token"
 		}
-
 		secretsProxyServer = &http.Server{
-			Addr: addr,
+			Addr: addr, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 			Handler: secretsproxy.NewHandler(secretsproxy.Options{
-				UpstreamURL:  upstream,
-				SessionToken: token,
-				RequireToken: cfg.SecretsProxyRequireToken,
-				OnRequest: func(event secretsproxy.RequestEvent) {
-					recordSecretsProxyTelemetry(logsSvc, traceStore, event)
-					conns.RecordSecretsProxy(event)
+				UpstreamURL: upstream, SessionToken: token, RequireToken: cfg.SecretsProxyRequireToken,
+				OnRequest: func(e secretsproxy.RequestEvent) {
+					recordSecretsProxyTelemetry(logsSvc, traceStore, e)
+					conns.RecordSecretsProxy(e)
 				},
 			}),
-			ReadTimeout:  15 * time.Second,
-			WriteTimeout: 30 * time.Second,
-			IdleTimeout:  60 * time.Second,
 		}
-
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			return fmt.Errorf("failed to start secrets proxy listener on %s: %w", addr, err)
@@ -608,13 +426,12 @@ func startServer(cfg *config.Config) error {
 			}
 		}()
 		defer func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = secretsProxyServer.Shutdown(ctx)
+			sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer scancel()
+			_ = secretsProxyServer.Shutdown(sctx)
 		}()
 	}
 
-	// Create and start API server
 	server := api.NewServer(cfg, registry, logsSvc, collector)
 	server.SetTraceStore(shared.traceStore)
 	server.SetConnections(conns)
@@ -629,39 +446,30 @@ func startServer(cfg *config.Config) error {
 		log.Printf("[aws-connections] %s", reason)
 	}
 
-	// Graceful shutdown
 	sigCh := make(chan os.Signal, 1)
-	// SIGHUP is sent when the terminal running Tarn closes; without handling
-	// it Go exits at once and warm containers are left running.
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-
-	// Start returns as soon as Shutdown is called, so the caller must wait on
-	// shutdownDone before returning; otherwise deferred eng.Close() closes the
-	// Docker client mid-cleanup and warm containers are left running.
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		<-sigCh
-		// A second Ctrl-C force-quits instead of waiting on cleanup.
 		signal.Stop(sigCh)
 		log.Println("\nShutting down Tarn...")
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer shutdownCancel()
+		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer scancel()
 		if secretsProxyServer != nil {
-			if err := secretsProxyServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			if err := secretsProxyServer.Shutdown(sctx); err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("[secrets-proxy] shutdown error: %v", err)
 			}
 		}
-		_ = server.Shutdown(shutdownCtx)
+		_ = server.Shutdown(sctx)
 		pool.Stop()
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cleanupCancel()
-		eng.Cleanup(cleanupCtx)
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer ccancel()
+		eng.Cleanup(cctx)
 		cancel()
 	}()
 
-	err = server.Start()
-	if errors.Is(err, http.ErrServerClosed) {
+	if err = server.Start(); errors.Is(err, http.ErrServerClosed) {
 		<-shutdownDone
 		return nil
 	}
@@ -672,14 +480,12 @@ func loadServerVault(cfg *config.Config) (*secrets.Vault, error) {
 	if cfg.VaultKeyPath == "" {
 		return nil, nil
 	}
-	// Existing AWS connections must keep their original key. Never generate a
-	// replacement when the key is lost or the connection store cannot be read.
-	requiresVault, storeErr := awsconnection.RequiresVault(cfg.DataDir)
-	if storeErr != nil {
-		return nil, fmt.Errorf("cannot inspect the AWS connection store: %w", storeErr)
+	requiresVault, err := awsconnection.RequiresVault(cfg.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot inspect the AWS connection store: %w", err)
 	}
 	if requiresVault {
-		if _, keyErr := os.Stat(cfg.VaultKeyPath); keyErr != nil {
+		if _, err := os.Stat(cfg.VaultKeyPath); err != nil {
 			return nil, fmt.Errorf("AWS connections exist but their Vault key is unavailable; restore the original key at %s", cfg.VaultKeyPath)
 		}
 	}
@@ -691,8 +497,7 @@ func loadServerVault(cfg *config.Config) (*secrets.Vault, error) {
 }
 
 func preInitPersistedAccounts(cfg *config.Config, registry *api.HandlerRegistry) error {
-	accountsDir := filepath.Join(cfg.DataDir, "accounts")
-	entries, err := os.ReadDir(accountsDir)
+	entries, err := os.ReadDir(filepath.Join(cfg.DataDir, "accounts"))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -700,15 +505,12 @@ func preInitPersistedAccounts(cfg *config.Config, registry *api.HandlerRegistry)
 		return fmt.Errorf("list persisted accounts: %w", err)
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() || !validAccountDirectoryName(entry.Name()) || entry.Name() == cfg.AccountID {
+		name := entry.Name()
+		if !entry.IsDir() || !validAccountDirectoryName(name) || name == cfg.AccountID || registry.IsArchived(name) {
 			continue
 		}
-		// Archived accounts stay unloaded: no services, no background work.
-		if registry.IsArchived(entry.Name()) {
-			continue
-		}
-		if _, err := registry.PreInit(entry.Name()); err != nil {
-			return fmt.Errorf("failed to initialize account %s: %w", entry.Name(), err)
+		if _, err := registry.PreInit(name); err != nil {
+			return fmt.Errorf("failed to initialize account %s: %w", name, err)
 		}
 	}
 	return nil
@@ -731,18 +533,14 @@ func recordSecretsProxyTelemetry(logsSvc *logs.Service, traceStore *trace.Store,
 	if startedAt.IsZero() {
 		startedAt = time.Now().UTC()
 	}
-
 	statusCode := event.StatusCode
 	if statusCode == 0 {
 		statusCode = http.StatusOK
 	}
-	spanStatus := trace.StatusForHTTP(statusCode)
-
 	secretID := event.SecretID
 	if secretID == "" {
 		secretID = "(missing secretId)"
 	}
-	path := "/secretsmanager/get?secretId=" + url.QueryEscape(secretID)
 
 	if logsSvc != nil {
 		level := logs.LevelINFO
@@ -755,14 +553,8 @@ func recordSecretsProxyTelemetry(logsSvc *logs.Service, traceStore *trace.Store,
 		if fnName == "" {
 			fnName = "unknown-local"
 		}
-		msg := fmt.Sprintf(
-			"GET /secretsmanager/get status=%d duration=%dms secretId=%s function=%s tokenValid=%t",
-			statusCode,
-			event.DurationMs,
-			secretID,
-			fnName,
-			event.TokenValid,
-		)
+		msg := fmt.Sprintf("GET /secretsmanager/get status=%d duration=%dms secretId=%s function=%s tokenValid=%t",
+			statusCode, event.DurationMs, secretID, fnName, event.TokenValid)
 		if event.CallerName != "" {
 			msg += " caller=" + event.CallerName
 		}
@@ -770,102 +562,44 @@ func recordSecretsProxyTelemetry(logsSvc *logs.Service, traceStore *trace.Store,
 			msg += " error=" + event.Error
 		}
 		logsSvc.PutLogEvents("/tarn/secrets-proxy", "requests", []logs.LogEvent{
-			{
-				Timestamp: startedAt,
-				Message:   msg,
-				Level:     level,
-				Source:    logs.SourceAPI,
-			},
+			{Timestamp: startedAt, Message: msg, Level: level, Source: logs.SourceAPI},
 		})
 	}
 
 	if traceStore != nil {
-		spanMeta := map[string]string{
-			"source": event.Source,
-		}
+		spanStatus := trace.StatusForHTTP(statusCode)
+		spanMeta := map[string]string{"source": event.Source}
 		if event.FunctionName != "" {
 			spanMeta["functionName"] = event.FunctionName
 		}
 		spans := []trace.Span{
-			{
-				Kind:       "cache_extension",
-				Name:       "secrets-proxy",
-				DurationMs: event.DurationMs,
-				Status:     spanStatus,
-				Meta:       spanMeta,
-			},
-			{
-				Kind:       "secrets",
-				Name:       secretID,
-				DurationMs: event.DurationMs,
-				Status:     spanStatus,
-			},
+			{Kind: "cache_extension", Name: "secrets-proxy", DurationMs: event.DurationMs, Status: spanStatus, Meta: spanMeta},
+			{Kind: "secrets", Name: secretID, DurationMs: event.DurationMs, Status: spanStatus},
 		}
 		if event.FunctionName != "" {
-			spans = append([]trace.Span{
-				{
-					Kind:       "lambda",
-					Name:       event.FunctionName,
-					DurationMs: event.DurationMs,
-					Status:     spanStatus,
-					Meta: map[string]string{
-						"source": "secrets-proxy",
-					},
-				},
-			}, spans...)
+			spans = append([]trace.Span{{Kind: "lambda", Name: event.FunctionName, DurationMs: event.DurationMs, Status: spanStatus, Meta: map[string]string{"source": "secrets-proxy"}}}, spans...)
 		} else if event.CallerName != "" {
-			meta := map[string]string{
-				"sourceKind": event.CallerKind,
+			meta := map[string]string{"sourceKind": event.CallerKind}
+			for k, v := range map[string]string{"userAgent": event.UserAgent, "origin": event.Origin, "clientIp": event.ClientIP} {
+				if v != "" {
+					meta[k] = v
+				}
 			}
-			if event.UserAgent != "" {
-				meta["userAgent"] = event.UserAgent
-			}
-			if event.Origin != "" {
-				meta["origin"] = event.Origin
-			}
-			if event.ClientIP != "" {
-				meta["clientIp"] = event.ClientIP
-			}
-			spans = append([]trace.Span{
-				{
-					Kind:       "external",
-					Name:       event.CallerName,
-					DurationMs: 0,
-					Status:     spanStatus,
-					Meta:       meta,
-				},
-			}, spans...)
+			spans = append([]trace.Span{{Kind: "external", Name: event.CallerName, Status: spanStatus, Meta: meta}}, spans...)
 		}
 		traceStore.Add(&trace.Trace{
-			ID:         uuid.NewString()[:8],
-			StartedAt:  startedAt,
-			DurationMs: event.DurationMs,
-			Status:     statusCode,
-			Method:     http.MethodGet,
-			Path:       path,
-			Spans:      spans,
+			ID: uuid.NewString()[:8], StartedAt: startedAt, DurationMs: event.DurationMs,
+			Status: statusCode, Method: http.MethodGet, Path: "/secretsmanager/get?secretId=" + url.QueryEscape(secretID), Spans: spans,
 		})
 	}
 }
 
 func matchesNotification(lc types.S3LambdaNotification, eventName, key string) bool {
-	eventMatch := false
-	for _, evt := range lc.Events {
-		if matchEventPattern(string(evt), eventName) {
-			eventMatch = true
-			break
-		}
-	}
-	if !eventMatch {
+	if !slices.ContainsFunc(lc.Events, func(e types.S3EventName) bool { return matchEventPattern(string(e), eventName) }) {
 		return false
 	}
-	if lc.FilterPrefix != "" && !strings.HasPrefix(key, lc.FilterPrefix) {
-		return false
-	}
-	if lc.FilterSuffix != "" && !strings.HasSuffix(key, lc.FilterSuffix) {
-		return false
-	}
-	return true
+	return (lc.FilterPrefix == "" || strings.HasPrefix(key, lc.FilterPrefix)) &&
+		(lc.FilterSuffix == "" || strings.HasSuffix(key, lc.FilterSuffix))
 }
 
 func matchEventPattern(pattern, eventName string) bool {
@@ -876,35 +610,23 @@ func matchEventPattern(pattern, eventName string) bool {
 	if p == "*" {
 		return true
 	}
-	if strings.HasSuffix(p, "*") {
-		return strings.HasPrefix(eventName, strings.TrimSuffix(p, "*"))
+	if prefix, ok := strings.CutSuffix(p, "*"); ok {
+		return strings.HasPrefix(eventName, prefix)
 	}
 	return p == eventName
 }
 
 func buildS3EventPayload(eventName, bucket, key string, size int64, etag, region, correlationID string) []byte {
-	record := map[string]any{
-		"eventVersion": "2.1",
-		"eventSource":  "aws:s3",
-		"awsRegion":    region,
-		"eventTime":    time.Now().UTC().Format(time.RFC3339),
-		"eventName":    eventName,
-		"s3": map[string]any{
-			"bucket": map[string]any{
-				"name": bucket,
-				"arn":  "arn:aws:s3:::" + bucket,
-			},
-			"object": map[string]any{
-				"key":  key,
-				"size": size,
-				"eTag": etag,
-			},
-		},
-		"correlationId": correlationID,
-	}
 	data, _ := json.Marshal(map[string]any{
 		"correlationId": correlationID,
-		"Records":       []any{record},
+		"Records": []any{map[string]any{
+			"eventVersion": "2.1", "eventSource": "aws:s3", "awsRegion": region,
+			"eventTime": time.Now().UTC().Format(time.RFC3339), "eventName": eventName, "correlationId": correlationID,
+			"s3": map[string]any{
+				"bucket": map[string]any{"name": bucket, "arn": "arn:aws:s3:::" + bucket},
+				"object": map[string]any{"key": key, "size": size, "eTag": etag},
+			},
+		}},
 	})
 	return data
 }

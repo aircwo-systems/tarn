@@ -11,14 +11,14 @@ import (
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/aircwo-systems/tarn/internal/api/awsproto"
 )
 
-// activityPersistInterval bounds how often an account's last-activity time is
-// written to disk from the request path. Staleness is measured in days, so an
-// hour of drift is invisible, and it keeps the request path free of disk I/O.
-const activityPersistInterval = time.Hour
-
-const accountMetaFile = "account.json"
+const (
+	activityPersistInterval = time.Hour
+	accountMetaFile         = "account.json"
+)
 
 var (
 	// ErrAccountNotFound reports an account with no data and no live services.
@@ -29,12 +29,11 @@ var (
 	ErrInvalidAccountID = errors.New("account ID must be exactly 12 digits")
 )
 
-// accountMeta is the per-account lifecycle record kept in account.json.
 type accountMeta struct {
 	LastActivityAt *time.Time     `json:"lastActivityAt,omitempty"`
 	Archived       bool           `json:"archived,omitempty"`
 	ArchivedAt     *time.Time     `json:"archivedAt,omitempty"`
-	Resources      map[string]int `json:"resources,omitempty"` // counts saved when the account was unloaded
+	Resources      map[string]int `json:"resources,omitempty"`
 
 	persistedAt time.Time
 }
@@ -51,34 +50,34 @@ type AccountInfo struct {
 	ResourceTotal  int            `json:"resourceTotal"`
 }
 
-// ConfigureAccounts enables account lifecycle tracking. baseDir is the
-// instance data directory (non-default accounts live under baseDir/accounts),
-// defaultID is the account that can never be archived, and onRelease is called
-// after an account's services stop so shared resources it holds, such as warm
-// Lambda containers, can be freed.
+// ConfigureAccounts enables account lifecycle tracking.
 func (r *HandlerRegistry) ConfigureAccounts(baseDir, defaultID string, onRelease func(accountID string)) {
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()
-	r.baseDir = baseDir
-	r.defaultID = defaultID
-	r.onRelease = onRelease
+	r.baseDir, r.defaultID, r.onRelease = baseDir, defaultID, onRelease
 	r.metas = map[string]*accountMeta{}
-
-	entries, err := os.ReadDir(filepath.Join(baseDir, "accounts"))
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if !e.IsDir() || !validAccountID(e.Name()) {
-			continue
-		}
-		if m := readAccountMeta(r.metaPath(e.Name())); m != nil {
-			r.metas[e.Name()] = m
+	for _, id := range diskAccountIDs(baseDir) {
+		if m := readAccountMeta(r.metaPath(id)); m != nil {
+			r.metas[id] = m
 		}
 	}
 	if m := readAccountMeta(r.metaPath(defaultID)); m != nil {
 		r.metas[defaultID] = m
 	}
+}
+
+func diskAccountIDs(baseDir string) []string {
+	entries, err := os.ReadDir(filepath.Join(baseDir, "accounts"))
+	if err != nil {
+		return nil
+	}
+	var ids []string
+	for _, e := range entries {
+		if e.IsDir() && validAccountID(e.Name()) {
+			ids = append(ids, e.Name())
+		}
+	}
+	return ids
 }
 
 // IsArchived reports whether accountID has been archived.
@@ -89,8 +88,7 @@ func (r *HandlerRegistry) IsArchived(accountID string) bool {
 	return m != nil && m.Archived
 }
 
-// Touch records AWS API activity for accountID. The time is kept in memory and
-// written to disk at most once per activityPersistInterval.
+// Touch records AWS API activity for accountID.
 func (r *HandlerRegistry) Touch(accountID string) {
 	if r.baseDir == "" {
 		return
@@ -113,9 +111,7 @@ func (r *HandlerRegistry) Touch(accountID string) {
 	}
 }
 
-// Archive stops an account's services and marks it inactive. Requests with its
-// access key are rejected until it is restored, and it is not loaded at
-// startup. Its data stays on disk.
+// Archive stops an account's services and marks it inactive.
 func (r *HandlerRegistry) Archive(accountID string) error {
 	if err := r.checkMutable(accountID); err != nil {
 		return err
@@ -128,17 +124,15 @@ func (r *HandlerRegistry) Archive(accountID string) error {
 		m.Archived = true
 		m.ArchivedAt = &now
 	})
-
-	r.metaMu.Lock()
-	m := r.metaLocked(accountID)
 	if counts != nil {
-		m.Resources = counts
+		r.metaMu.Lock()
+		r.metaLocked(accountID).Resources = counts
+		r.metaMu.Unlock()
 	}
-	r.metaMu.Unlock()
 	return r.writeMeta(accountID)
 }
 
-// Restore reactivates an archived account. Its services load on the next request.
+// Restore reactivates an archived account.
 func (r *HandlerRegistry) Restore(accountID string) error {
 	if err := r.checkMutable(accountID); err != nil {
 		return err
@@ -146,24 +140,17 @@ func (r *HandlerRegistry) Restore(accountID string) error {
 	now := time.Now().UTC()
 	r.metaMu.Lock()
 	m := r.metaLocked(accountID)
-	m.Archived = false
-	m.ArchivedAt = nil
-	// A restore is a deliberate use; don't flag it stale straight away.
-	m.LastActivityAt = &now
+	m.Archived, m.ArchivedAt, m.LastActivityAt = false, nil, &now
 	r.metaMu.Unlock()
 	return r.writeMeta(accountID)
 }
 
 // Delete stops an account's services and removes all of its data from disk.
-// Traces are shared across accounts and are not removed.
 func (r *HandlerRegistry) Delete(accountID string) error {
 	if err := r.checkMutable(accountID); err != nil {
 		return err
 	}
-	// Mark it archived while tearing down so no request reloads it midway.
 	r.unload(accountID, func(m *accountMeta) { m.Archived = true })
-
-	// Hold writeMu so a pending activity write cannot recreate the directory.
 	r.writeMu.Lock()
 	r.metaMu.Lock()
 	delete(r.metas, accountID)
@@ -176,8 +163,7 @@ func (r *HandlerRegistry) Delete(accountID string) error {
 	return nil
 }
 
-// Accounts lists every account the instance knows about: the default account,
-// every account with data on disk, and every account currently loaded.
+// Accounts lists every account the instance knows about.
 func (r *HandlerRegistry) Accounts() []AccountInfo {
 	ids := map[string]bool{}
 	r.metaMu.RLock()
@@ -189,12 +175,8 @@ func (r *HandlerRegistry) Accounts() []AccountInfo {
 	if defaultID != "" {
 		ids[defaultID] = true
 	}
-	if entries, err := os.ReadDir(filepath.Join(baseDir, "accounts")); err == nil {
-		for _, e := range entries {
-			if e.IsDir() && validAccountID(e.Name()) {
-				ids[e.Name()] = true
-			}
-		}
+	for _, id := range diskAccountIDs(baseDir) {
+		ids[id] = true
 	}
 
 	r.mu.RLock()
@@ -210,9 +192,7 @@ func (r *HandlerRegistry) Accounts() []AccountInfo {
 		info := AccountInfo{ID: id, Default: id == defaultID}
 		r.metaMu.RLock()
 		if m := r.metas[id]; m != nil {
-			info.Archived = m.Archived
-			info.ArchivedAt = m.ArchivedAt
-			info.LastActivityAt = m.LastActivityAt
+			info.Archived, info.ArchivedAt, info.LastActivityAt = m.Archived, m.ArchivedAt, m.LastActivityAt
 			info.Resources = maps.Clone(m.Resources)
 		}
 		r.metaMu.RUnlock()
@@ -239,8 +219,6 @@ func (r *HandlerRegistry) Accounts() []AccountInfo {
 	return out
 }
 
-// persistActivity writes every account's in-memory activity time, after any
-// background writes finish. Call on shutdown.
 func (r *HandlerRegistry) persistActivity() {
 	r.writes.Wait()
 	r.metaMu.Lock()
@@ -257,10 +235,6 @@ func (r *HandlerRegistry) persistActivity() {
 	}
 }
 
-// unload removes an account's bundle from the registry, applies mark to its
-// metadata in the same critical section (so no request can reload it), then
-// stops its services and releases shared resources. It returns the account's
-// resource counts taken just before stopping, or nil if it was not loaded.
 func (r *HandlerRegistry) unload(accountID string, mark func(*accountMeta)) map[string]int {
 	r.mu.Lock()
 	r.metaMu.Lock()
@@ -307,7 +281,6 @@ func (r *HandlerRegistry) checkMutable(accountID string) error {
 	return nil
 }
 
-// metaLocked returns accountID's metadata, creating it. Caller holds metaMu.
 func (r *HandlerRegistry) metaLocked(accountID string) *accountMeta {
 	if r.metas == nil {
 		r.metas = map[string]*accountMeta{}
@@ -337,13 +310,11 @@ func (r *HandlerRegistry) writeMeta(accountID string) error {
 	m, exists := r.metas[accountID]
 	var snapshot accountMeta
 	if exists {
-		// Read current state only after acquiring the disk-write lock. A delayed
-		// activity writer must not overwrite a more recent archive or restore.
 		snapshot = *m
 	}
 	r.metaMu.RUnlock()
 	if !exists {
-		return nil // deleted since the write was scheduled
+		return nil
 	}
 	path := r.metaPath(accountID)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -392,21 +363,13 @@ func validAccountID(id string) bool {
 	return true
 }
 
-// writeAccountArchived rejects a request made with an archived account's
-// access key. It never falls back to the default account: that would read and
-// write another account's resources.
 func writeAccountArchived(w http.ResponseWriter, accountID string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("x-amzn-ErrorType", "AccountArchived")
-	w.WriteHeader(http.StatusForbidden)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"__type":  "AccountArchived",
-		"message": fmt.Sprintf("account %s is archived in Tarn; restore it from the dashboard's Settings to use it again", accountID),
-	})
+	awsproto.WriteAMZError(w, awsproto.ContentJSON, http.StatusForbidden, "AccountArchived",
+		fmt.Sprintf("account %s is archived in Tarn; restore it from the dashboard's Settings to use it again", accountID))
 }
 
 func (s *Server) listAccountsHandler(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	awsproto.WriteJSON(w, http.StatusOK, map[string]any{
 		"defaultAccountId": s.cfg.AccountID,
 		"accounts":         s.registry.Accounts(),
 	})
@@ -414,8 +377,7 @@ func (s *Server) listAccountsHandler(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) accountActionHandler(action func(string) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		id := r.PathValue("id")
-		if err := action(id); err != nil {
+		if err := action(r.PathValue("id")); err != nil {
 			status := http.StatusInternalServerError
 			switch {
 			case errors.Is(err, ErrAccountNotFound):
@@ -423,15 +385,9 @@ func (s *Server) accountActionHandler(action func(string) error) http.HandlerFun
 			case errors.Is(err, ErrDefaultAccount), errors.Is(err, ErrInvalidAccountID):
 				status = http.StatusBadRequest
 			}
-			writeJSON(w, status, map[string]string{"error": err.Error()})
+			awsproto.WriteJSON(w, status, map[string]string{"error": err.Error()})
 			return
 		}
 		s.listAccountsHandler(w, r)
 	}
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
 }

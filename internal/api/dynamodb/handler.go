@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/aircwo-systems/tarn/internal/api/awsproto"
 	dynamodbsvc "github.com/aircwo-systems/tarn/internal/dynamodb"
 	"github.com/aircwo-systems/tarn/pkg/types"
 )
@@ -15,55 +16,52 @@ const (
 	dynamoStreamPrefix = "DynamoDBStreams_20120810."
 )
 
-type Handler struct {
-	svc *dynamodbsvc.Service
-}
+type Handler struct{ svc *dynamodbsvc.Service }
 
-func NewHandler(svc *dynamodbsvc.Service) *Handler {
-	return &Handler{svc: svc}
-}
+func NewHandler(svc *dynamodbsvc.Service) *Handler { return &Handler{svc: svc} }
 
 func IsDynamoDBRequest(r *http.Request) bool {
-	target := strings.TrimSpace(r.Header.Get("X-Amz-Target"))
-	return strings.HasPrefix(target, dynamoPrefix) || strings.HasPrefix(target, dynamoStreamPrefix)
+	_, ok1 := awsproto.TargetAction(r, dynamoPrefix)
+	_, ok2 := awsproto.TargetAction(r, dynamoStreamPrefix)
+	return ok1 || ok2
 }
 
-// operation decodes a request body and returns the response payload.
-type operation func(svc *dynamodbsvc.Service, body []byte) (any, error)
+type operation = func(*dynamodbsvc.Service, []byte) (any, error)
 
-// op adapts a typed handler to an operation, so each action is one line in
-// the tables below.
-func op[T any](fn func(svc *dynamodbsvc.Service, req *T) (any, error)) operation {
-	return func(svc *dynamodbsvc.Service, body []byte) (any, error) {
-		req := new(T)
-		if len(body) > 0 {
-			if err := json.Unmarshal(body, req); err != nil {
-				return nil, &dynamodbsvc.ServiceError{Code: "SerializationException", Message: err.Error()}
-			}
-		}
-		return fn(svc, req)
-	}
+func serErr(err error) error {
+	return &dynamodbsvc.ServiceError{Code: "SerializationException", Message: err.Error()}
 }
 
-type tableName struct {
-	TableName string `json:"TableName"`
+func op[T, O any](fn func(*dynamodbsvc.Service, *T) (O, error)) operation {
+	return awsproto.Op(fn, serErr)
 }
 
-type resourceArn struct {
-	ResourceArn string              `json:"ResourceArn"`
-	Tags        []types.DynamoDBTag `json:"Tags"`
-	TagKeys     []string            `json:"TagKeys"`
-}
-
-type kinesisDestination struct {
-	TableName string `json:"TableName"`
-	StreamArn string `json:"StreamArn"`
-}
-
-type contributorInsights struct {
-	TableName                 string `json:"TableName"`
-	IndexName                 string `json:"IndexName"`
-	ContributorInsightsAction string `json:"ContributorInsightsAction"`
+type dynamoReq struct {
+	TableName                 string              `json:"TableName"`
+	IndexName                 string              `json:"IndexName"`
+	ContributorInsightsAction string              `json:"ContributorInsightsAction"`
+	StreamArn                 string              `json:"StreamArn"`
+	ResourceArn               string              `json:"ResourceArn"`
+	Tags                      []types.DynamoDBTag `json:"Tags"`
+	TagKeys                   []string            `json:"TagKeys"`
+	Limit                     int                 `json:"Limit"`
+	ExclusiveStartTableName   string              `json:"ExclusiveStartTableName"`
+	ExclusiveStartStreamArn   string              `json:"ExclusiveStartStreamArn"`
+	ExclusiveStartShardId     string              `json:"ExclusiveStartShardId"`
+	ShardId                   string              `json:"ShardId"`
+	ShardIteratorType         string              `json:"ShardIteratorType"`
+	SequenceNumber            string              `json:"SequenceNumber"`
+	ShardIterator             string              `json:"ShardIterator"`
+	Key                       map[string]any      `json:"Key"`
+	ProjectionExpression      string              `json:"ProjectionExpression"`
+	ExpressionAttributeNames  map[string]string   `json:"ExpressionAttributeNames"`
+	TimeToLiveSpecification   struct {
+		AttributeName string `json:"AttributeName"`
+		Enabled       bool   `json:"Enabled"`
+	} `json:"TimeToLiveSpecification"`
+	PointInTimeRecoverySpecification struct {
+		PointInTimeRecoveryEnabled bool `json:"PointInTimeRecoveryEnabled"`
+	} `json:"PointInTimeRecoverySpecification"`
 }
 
 var tableOps = map[string]operation{
@@ -75,136 +73,91 @@ var tableOps = map[string]operation{
 		out, err := svc.CreateTable(table)
 		return tableDescription(out), err
 	},
-	"UpdateTable": op(func(svc *dynamodbsvc.Service, req *dynamodbsvc.UpdateTableInput) (any, error) {
-		out, err := svc.UpdateTable(req)
+	"UpdateTable": op(func(svc *dynamodbsvc.Service, r *dynamodbsvc.UpdateTableInput) (any, error) {
+		out, err := svc.UpdateTable(r)
 		return tableDescription(out), err
 	}),
-	"DeleteTable": op(func(svc *dynamodbsvc.Service, req *tableName) (any, error) {
-		out, err := svc.DeleteTable(req.TableName)
+	"DeleteTable": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		out, err := svc.DeleteTable(r.TableName)
 		return tableDescription(out), err
 	}),
-	"DescribeTable": op(func(svc *dynamodbsvc.Service, req *tableName) (any, error) {
-		out, err := svc.DescribeTable(req.TableName)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"Table": tableOutput(out)}, nil
+	"DescribeTable": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		out, err := svc.DescribeTable(r.TableName)
+		return map[string]any{"Table": tableOutput(out)}, err
 	}),
-	"ListTables": op(func(svc *dynamodbsvc.Service, req *struct {
-		ExclusiveStartTableName string `json:"ExclusiveStartTableName"`
-		Limit                   int    `json:"Limit"`
-	}) (any, error) {
-		tables, last, err := svc.ListTables(req.Limit, req.ExclusiveStartTableName)
-		resp := map[string]any{"TableNames": tables}
-		if last != "" {
-			resp["LastEvaluatedTableName"] = last
-		}
-		return resp, err
+	"ListTables": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		tables, last, err := svc.ListTables(r.Limit, r.ExclusiveStartTableName)
+		return paged("TableNames", tables, "LastEvaluatedTableName", last), err
 	}),
-	"TagResource": op(func(svc *dynamodbsvc.Service, req *resourceArn) (any, error) {
-		return struct{}{}, svc.TagResource(req.ResourceArn, req.Tags)
+	"TagResource": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return struct{}{}, svc.TagResource(r.ResourceArn, r.Tags)
 	}),
-	"UntagResource": op(func(svc *dynamodbsvc.Service, req *resourceArn) (any, error) {
-		return struct{}{}, svc.UntagResource(req.ResourceArn, req.TagKeys)
+	"UntagResource": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return struct{}{}, svc.UntagResource(r.ResourceArn, r.TagKeys)
 	}),
-	"ListTagsOfResource": op(func(svc *dynamodbsvc.Service, req *resourceArn) (any, error) {
-		tags, err := svc.ListTagsOfResource(req.ResourceArn)
+	"ListTagsOfResource": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		tags, err := svc.ListTagsOfResource(r.ResourceArn)
 		return map[string]any{"Tags": tags}, err
 	}),
-	"DescribeTimeToLive": op(func(svc *dynamodbsvc.Service, req *tableName) (any, error) {
-		return svc.DescribeTimeToLive(req.TableName)
+	"DescribeTimeToLive": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) { return svc.DescribeTimeToLive(r.TableName) }),
+	"UpdateTimeToLive": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return svc.UpdateTimeToLive(r.TableName, r.TimeToLiveSpecification.AttributeName, r.TimeToLiveSpecification.Enabled)
 	}),
-	"UpdateTimeToLive": op(func(svc *dynamodbsvc.Service, req *struct {
-		TableName               string `json:"TableName"`
-		TimeToLiveSpecification struct {
-			AttributeName string `json:"AttributeName"`
-			Enabled       bool   `json:"Enabled"`
-		} `json:"TimeToLiveSpecification"`
-	}) (any, error) {
-		return svc.UpdateTimeToLive(req.TableName, req.TimeToLiveSpecification.AttributeName, req.TimeToLiveSpecification.Enabled)
+	"DescribeContinuousBackups": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return svc.DescribeContinuousBackups(r.TableName)
 	}),
-	"DescribeContinuousBackups": op(func(svc *dynamodbsvc.Service, req *tableName) (any, error) {
-		return svc.DescribeContinuousBackups(req.TableName)
+	"UpdateContinuousBackups": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return svc.UpdateContinuousBackups(r.TableName, r.PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled)
 	}),
-	"UpdateContinuousBackups": op(func(svc *dynamodbsvc.Service, req *struct {
-		TableName                        string `json:"TableName"`
-		PointInTimeRecoverySpecification struct {
-			PointInTimeRecoveryEnabled bool `json:"PointInTimeRecoveryEnabled"`
-		} `json:"PointInTimeRecoverySpecification"`
-	}) (any, error) {
-		return svc.UpdateContinuousBackups(req.TableName, req.PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled)
+	"DescribeContributorInsights": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return svc.DescribeContributorInsights(r.TableName, r.IndexName)
 	}),
-	"DescribeContributorInsights": op(func(svc *dynamodbsvc.Service, req *contributorInsights) (any, error) {
-		return svc.DescribeContributorInsights(req.TableName, req.IndexName)
+	"UpdateContributorInsights": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return svc.UpdateContributorInsights(r.TableName, r.IndexName, r.ContributorInsightsAction)
 	}),
-	"UpdateContributorInsights": op(func(svc *dynamodbsvc.Service, req *contributorInsights) (any, error) {
-		return svc.UpdateContributorInsights(req.TableName, req.IndexName, req.ContributorInsightsAction)
+	"DescribeKinesisStreamingDestination": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return svc.DescribeKinesisStreamingDestination(r.TableName)
 	}),
-	"DescribeKinesisStreamingDestination": op(func(svc *dynamodbsvc.Service, req *tableName) (any, error) {
-		return svc.DescribeKinesisStreamingDestination(req.TableName)
+	"EnableKinesisStreamingDestination": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return svc.EnableKinesisStreamingDestination(r.TableName, r.StreamArn)
 	}),
-	"EnableKinesisStreamingDestination": op(func(svc *dynamodbsvc.Service, req *kinesisDestination) (any, error) {
-		return svc.EnableKinesisStreamingDestination(req.TableName, req.StreamArn)
+	"DisableKinesisStreamingDestination": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return svc.DisableKinesisStreamingDestination(r.TableName, r.StreamArn)
 	}),
-	"DisableKinesisStreamingDestination": op(func(svc *dynamodbsvc.Service, req *kinesisDestination) (any, error) {
-		return svc.DisableKinesisStreamingDestination(req.TableName, req.StreamArn)
+	"PutItem": op(func(svc *dynamodbsvc.Service, r *dynamodbsvc.WriteInput) (any, error) {
+		return optMap("Attributes")(svc.PutItem(r))
 	}),
-	"PutItem": op(func(svc *dynamodbsvc.Service, req *dynamodbsvc.WriteInput) (any, error) {
-		return attributes(svc.PutItem(req))
+	"UpdateItem": op(func(svc *dynamodbsvc.Service, r *dynamodbsvc.WriteInput) (any, error) {
+		return optMap("Attributes")(svc.UpdateItem(r))
 	}),
-	"UpdateItem": op(func(svc *dynamodbsvc.Service, req *dynamodbsvc.WriteInput) (any, error) {
-		return attributes(svc.UpdateItem(req))
+	"DeleteItem": op(func(svc *dynamodbsvc.Service, r *dynamodbsvc.WriteInput) (any, error) {
+		return optMap("Attributes")(svc.DeleteItem(r))
 	}),
-	"DeleteItem": op(func(svc *dynamodbsvc.Service, req *dynamodbsvc.WriteInput) (any, error) {
-		return attributes(svc.DeleteItem(req))
+	"GetItem": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return optMap("Item")(svc.GetItem(r.TableName, r.Key, r.ProjectionExpression, r.ExpressionAttributeNames))
 	}),
-	"GetItem": op(func(svc *dynamodbsvc.Service, req *struct {
-		TableName                string            `json:"TableName"`
-		Key                      map[string]any    `json:"Key"`
-		ProjectionExpression     string            `json:"ProjectionExpression"`
-		ExpressionAttributeNames map[string]string `json:"ExpressionAttributeNames"`
-	}) (any, error) {
-		item, err := svc.GetItem(req.TableName, req.Key, req.ProjectionExpression, req.ExpressionAttributeNames)
-		if item == nil {
-			return struct{}{}, err
-		}
-		return map[string]any{"Item": item}, err
-	}),
-	"Scan": op(func(svc *dynamodbsvc.Service, req *dynamodbsvc.ReadInput) (any, error) {
-		return page(svc.Scan(req))
-	}),
-	"Query": op(func(svc *dynamodbsvc.Service, req *dynamodbsvc.ReadInput) (any, error) {
-		return page(svc.Query(req))
-	}),
-	"BatchWriteItem": op(func(svc *dynamodbsvc.Service, req *struct {
+	"Scan":  op(func(svc *dynamodbsvc.Service, r *dynamodbsvc.ReadInput) (any, error) { return page(svc.Scan(r)) }),
+	"Query": op(func(svc *dynamodbsvc.Service, r *dynamodbsvc.ReadInput) (any, error) { return page(svc.Query(r)) }),
+	"BatchWriteItem": op(func(svc *dynamodbsvc.Service, r *struct {
 		RequestItems map[string][]dynamodbsvc.BatchWriteRequest `json:"RequestItems"`
 	}) (any, error) {
-		if err := svc.BatchWriteItem(req.RequestItems); err != nil {
-			return nil, err
-		}
-		return map[string]any{"UnprocessedItems": map[string]any{}}, nil
+		return map[string]any{"UnprocessedItems": map[string]any{}}, svc.BatchWriteItem(r.RequestItems)
 	}),
-	"BatchGetItem": op(func(svc *dynamodbsvc.Service, req *struct {
+	"BatchGetItem": op(func(svc *dynamodbsvc.Service, r *struct {
 		RequestItems map[string]dynamodbsvc.KeysAndAttributes `json:"RequestItems"`
 	}) (any, error) {
-		out, err := svc.BatchGetItem(req.RequestItems)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"Responses": out, "UnprocessedKeys": map[string]any{}}, nil
+		out, err := svc.BatchGetItem(r.RequestItems)
+		return map[string]any{"Responses": out, "UnprocessedKeys": map[string]any{}}, err
 	}),
-	"TransactWriteItems": op(func(svc *dynamodbsvc.Service, req *struct {
+	"TransactWriteItems": op(func(svc *dynamodbsvc.Service, r *struct {
 		TransactItems []dynamodbsvc.TransactWriteItem `json:"TransactItems"`
 	}) (any, error) {
-		return struct{}{}, svc.TransactWriteItems(req.TransactItems)
+		return struct{}{}, svc.TransactWriteItems(r.TransactItems)
 	}),
-	"TransactGetItems": op(func(svc *dynamodbsvc.Service, req *struct {
+	"TransactGetItems": op(func(svc *dynamodbsvc.Service, r *struct {
 		TransactItems []dynamodbsvc.TransactGetItem `json:"TransactItems"`
 	}) (any, error) {
-		items, err := svc.TransactGetItems(req.TransactItems)
-		if err != nil {
-			return nil, err
-		}
+		items, err := svc.TransactGetItems(r.TransactItems)
 		responses := make([]map[string]any, len(items))
 		for i, item := range items {
 			responses[i] = map[string]any{}
@@ -212,44 +165,24 @@ var tableOps = map[string]operation{
 				responses[i]["Item"] = item
 			}
 		}
-		return map[string]any{"Responses": responses}, nil
+		return map[string]any{"Responses": responses}, err
 	}),
 }
 
 var streamOps = map[string]operation{
-	"ListStreams": op(func(svc *dynamodbsvc.Service, req *struct {
-		TableName               string `json:"TableName"`
-		Limit                   int    `json:"Limit"`
-		ExclusiveStartStreamArn string `json:"ExclusiveStartStreamArn"`
-	}) (any, error) {
-		streams, last, err := svc.ListStreams(req.TableName, req.Limit, req.ExclusiveStartStreamArn)
-		resp := map[string]any{"Streams": streams}
-		if last != "" {
-			resp["LastEvaluatedStreamArn"] = last
-		}
-		return resp, err
+	"ListStreams": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		streams, last, err := svc.ListStreams(r.TableName, r.Limit, r.ExclusiveStartStreamArn)
+		return paged("Streams", streams, "LastEvaluatedStreamArn", last), err
 	}),
-	"DescribeStream": op(func(svc *dynamodbsvc.Service, req *struct {
-		StreamArn             string `json:"StreamArn"`
-		Limit                 int    `json:"Limit"`
-		ExclusiveStartShardId string `json:"ExclusiveStartShardId"`
-	}) (any, error) {
-		return svc.DescribeStream(req.StreamArn, req.Limit, req.ExclusiveStartShardId)
+	"DescribeStream": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		return svc.DescribeStream(r.StreamArn, r.Limit, r.ExclusiveStartShardId)
 	}),
-	"GetShardIterator": op(func(svc *dynamodbsvc.Service, req *struct {
-		StreamArn         string `json:"StreamArn"`
-		ShardId           string `json:"ShardId"`
-		ShardIteratorType string `json:"ShardIteratorType"`
-		SequenceNumber    string `json:"SequenceNumber"`
-	}) (any, error) {
-		iterator, err := svc.GetShardIterator(req.StreamArn, req.ShardId, req.ShardIteratorType, req.SequenceNumber)
-		return map[string]any{"ShardIterator": iterator}, err
+	"GetShardIterator": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		it, err := svc.GetShardIterator(r.StreamArn, r.ShardId, r.ShardIteratorType, r.SequenceNumber)
+		return map[string]any{"ShardIterator": it}, err
 	}),
-	"GetRecords": op(func(svc *dynamodbsvc.Service, req *struct {
-		ShardIterator string `json:"ShardIterator"`
-		Limit         int    `json:"Limit"`
-	}) (any, error) {
-		records, next, err := svc.GetRecords(req.ShardIterator, req.Limit)
+	"GetRecords": op(func(svc *dynamodbsvc.Service, r *dynamoReq) (any, error) {
+		records, next, err := svc.GetRecords(r.ShardIterator, r.Limit)
 		return map[string]any{"Records": records, "NextShardIterator": next}, err
 	}),
 }
@@ -261,7 +194,6 @@ func (h *Handler) Dispatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", "Failed to read request body")
 		return
 	}
-
 	var fn operation
 	if action, ok := strings.CutPrefix(target, dynamoPrefix); ok {
 		fn = tableOps[action]
@@ -269,8 +201,6 @@ func (h *Handler) Dispatch(w http.ResponseWriter, r *http.Request) {
 		fn = streamOps[action]
 	}
 	if fn == nil {
-		// Answering an unknown action with success would let a client believe
-		// writes landed that never happened.
 		writeError(w, http.StatusBadRequest, "UnknownOperationException", "Operation not supported: "+target)
 		return
 	}
@@ -279,11 +209,9 @@ func (h *Handler) Dispatch(w http.ResponseWriter, r *http.Request) {
 		writeSvcError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	awsproto.WriteTypedJSON(w, awsproto.ContentAMZ10, http.StatusOK, out)
 }
 
-// decodeCreateTable reads CreateTable's request-only fields alongside the
-// table definition, which shares DescribeTable's shape.
 func decodeCreateTable(body []byte) (*types.DynamoDBTable, error) {
 	var table types.DynamoDBTable
 	var extra struct {
@@ -293,7 +221,7 @@ func decodeCreateTable(body []byte) (*types.DynamoDBTable, error) {
 		SSESpecification          *types.DynamoDBSSESpecification `json:"SSESpecification"`
 	}
 	if err := json.Unmarshal(body, &table); err != nil {
-		return nil, &dynamodbsvc.ServiceError{Code: "SerializationException", Message: err.Error()}
+		return nil, serErr(err)
 	}
 	_ = json.Unmarshal(body, &extra)
 	if extra.BillingMode != "" {
@@ -302,8 +230,7 @@ func decodeCreateTable(body []byte) (*types.DynamoDBTable, error) {
 	if extra.TableClass != "" {
 		table.TableClassSummary = &types.DynamoDBTableClassSummary{TableClass: extra.TableClass}
 	}
-	table.DeletionProtectionEnabled = extra.DeletionProtectionEnabled
-	table.SSESpecification = extra.SSESpecification
+	table.DeletionProtectionEnabled, table.SSESpecification = extra.DeletionProtectionEnabled, extra.SSESpecification
 	return &table, nil
 }
 
@@ -311,11 +238,21 @@ func tableDescription(table *types.DynamoDBTable) any {
 	return map[string]any{"TableDescription": tableOutput(table)}
 }
 
-func attributes(item map[string]any, err error) (any, error) {
-	if item == nil {
-		return struct{}{}, err
+func optMap(key string) func(map[string]any, error) (any, error) {
+	return func(item map[string]any, err error) (any, error) {
+		if item == nil {
+			return struct{}{}, err
+		}
+		return map[string]any{key: item}, err
 	}
-	return map[string]any{"Attributes": item}, err
+}
+
+func paged(key string, items any, lastKey, last string) map[string]any {
+	resp := map[string]any{key: items}
+	if last != "" {
+		resp[lastKey] = last
+	}
+	return resp
 }
 
 func page(out *dynamodbsvc.ReadResult, err error) (any, error) {
@@ -332,14 +269,8 @@ func page(out *dynamodbsvc.ReadResult, err error) (any, error) {
 	return resp, nil
 }
 
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/x-amz-json-1.0")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
-}
-
 func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, map[string]any{"__type": code, "message": message})
+	awsproto.WriteTypedJSON(w, awsproto.ContentAMZ10, status, map[string]any{"__type": code, "message": message})
 }
 
 func writeSvcError(w http.ResponseWriter, err error) {
@@ -355,7 +286,7 @@ func writeSvcError(w http.ResponseWriter, err error) {
 	if svcErr.CancellationReasons != nil {
 		body["CancellationReasons"] = svcErr.CancellationReasons
 	}
-	writeJSON(w, svcErr.StatusCode(), body)
+	awsproto.WriteTypedJSON(w, awsproto.ContentAMZ10, svcErr.StatusCode(), body)
 }
 
 func tableOutput(table *types.DynamoDBTable) *types.DynamoDBTable {

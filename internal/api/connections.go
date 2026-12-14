@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,18 +10,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aircwo-systems/tarn/internal/api/awsproto"
 	"github.com/aircwo-systems/tarn/internal/config"
 	"github.com/aircwo-systems/tarn/internal/secretsproxy"
 )
 
-// mcpSessionTTL is how long an MCP session counts as connected after its last
-// heartbeat. `tarn mcp` beats every 15s, so this tolerates two missed beats.
 const mcpSessionTTL = 45 * time.Second
 
-// Connections tracks the instance-wide links the dashboard reports on: the
-// local secrets proxy and the `tarn mcp` servers that heartbeat in. Both are
-// per-instance rather than per-account, so this lives on the Server and not on
-// an account's admin handler.
+// Connections tracks instance-wide secrets proxy stats and MCP heartbeats.
 type Connections struct {
 	mu    sync.Mutex
 	now   func() time.Time
@@ -29,12 +26,10 @@ type Connections struct {
 }
 
 type secretsProxyStats struct {
-	requests     int64
-	denied       int64
-	lastAt       time.Time
-	lastSecretID string
-	lastCaller   string
-	lastStatus   int
+	requests, denied         int64
+	lastAt                   time.Time
+	lastSecretID, lastCaller string
+	lastStatus               int
 }
 
 type mcpSession struct {
@@ -62,7 +57,7 @@ func (c *Connections) RecordSecretsProxy(event secretsproxy.RequestEvent) {
 	}
 	c.proxy.lastAt = event.StartedAt
 	c.proxy.lastSecretID = event.SecretID
-	c.proxy.lastCaller = firstNonEmpty(event.FunctionName, event.CallerName, event.ClientIP)
+	c.proxy.lastCaller = cmp.Or(strings.TrimSpace(event.FunctionName), strings.TrimSpace(event.CallerName), strings.TrimSpace(event.ClientIP))
 	c.proxy.lastStatus = event.StatusCode
 }
 
@@ -70,12 +65,10 @@ func (c *Connections) heartbeat(s mcpSession) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
+	s.ConnectedAt, s.LastSeenAt = now, now
 	if existing, ok := c.mcp[s.ID]; ok {
 		s.ConnectedAt = existing.ConnectedAt
-	} else {
-		s.ConnectedAt = now
 	}
-	s.LastSeenAt = now
 	c.mcp[s.ID] = &s
 }
 
@@ -105,30 +98,21 @@ type connectionsView struct {
 	} `json:"mcp"`
 }
 
-// snapshot reports current state, dropping MCP sessions that stopped beating.
 func (c *Connections) snapshot(cfg *config.Config) connectionsView {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
 	var view connectionsView
 	token := cfg.SecretsProxySessionToken
 	view.SecretsProxy = secretsProxyView{
-		Enabled:      cfg.ExposeSecretsProxy,
-		Address:      fmt.Sprintf("%s:%d", cfg.SecretsProxyHost, cfg.SecretsProxyPort),
-		RequireToken: cfg.SecretsProxyRequireToken,
-		// Never expose the token itself; only whether it is the well-known default.
-		DefaultToken: token == "" || token == "local-dev-token",
-		Requests:     c.proxy.requests,
-		Denied:       c.proxy.denied,
-		LastSecretID: c.proxy.lastSecretID,
-		LastCaller:   c.proxy.lastCaller,
-		LastStatus:   c.proxy.lastStatus,
+		Enabled: cfg.ExposeSecretsProxy, Address: fmt.Sprintf("%s:%d", cfg.SecretsProxyHost, cfg.SecretsProxyPort),
+		RequireToken: cfg.SecretsProxyRequireToken, DefaultToken: token == "" || token == "local-dev-token",
+		Requests: c.proxy.requests, Denied: c.proxy.denied,
+		LastSecretID: c.proxy.lastSecretID, LastCaller: c.proxy.lastCaller, LastStatus: c.proxy.lastStatus,
 	}
 	if !c.proxy.lastAt.IsZero() {
 		at := c.proxy.lastAt
 		view.SecretsProxy.LastRequestAt = &at
 	}
-
 	cutoff := c.now().Add(-mcpSessionTTL)
 	view.MCP.Sessions = []mcpSession{}
 	for id, s := range c.mcp {
@@ -145,8 +129,7 @@ func (c *Connections) snapshot(cfg *config.Config) connectionsView {
 }
 
 func (s *Server) connectionsHandler(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.conns.snapshot(s.cfg))
+	awsproto.WriteJSON(w, http.StatusOK, s.conns.snapshot(s.cfg))
 }
 
 func (s *Server) mcpHeartbeatHandler(w http.ResponseWriter, r *http.Request) {
@@ -167,13 +150,4 @@ func (s *Server) mcpHeartbeatHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) mcpDisconnectHandler(w http.ResponseWriter, r *http.Request) {
 	s.conns.disconnect(r.PathValue("id"))
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v = strings.TrimSpace(v); v != "" {
-			return v
-		}
-	}
-	return ""
 }

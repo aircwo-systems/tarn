@@ -2,12 +2,14 @@ package sns
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 
+	"github.com/aircwo-systems/tarn/internal/api/awsproto"
 	snssvc "github.com/aircwo-systems/tarn/internal/sns"
 	"github.com/aircwo-systems/tarn/pkg/types"
 	"github.com/google/uuid"
@@ -15,45 +17,148 @@ import (
 
 const xmlNS = "http://sns.amazonaws.com/doc/2010-03-31/"
 
-var supportedActions = map[string]struct{}{
-	"CreateTopic":               {},
-	"DeleteTopic":               {},
-	"ListTopics":                {},
-	"GetTopicAttributes":        {},
-	"SetTopicAttributes":        {},
-	"Subscribe":                 {},
-	"Unsubscribe":               {},
-	"ListSubscriptions":         {},
-	"ListSubscriptionsByTopic":  {},
-	"GetSubscriptionAttributes": {},
-	"SetSubscriptionAttributes": {},
-	"Publish":                   {},
-	"PublishBatch":              {},
-	"TagResource":               {},
-	"UntagResource":             {},
-	"ListTagsForResource":       {},
+var xmlReplacer = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;")
+
+type snsErr struct {
+	status int
+	code   string
+	msg    string
+}
+
+func (e *snsErr) Error() string { return e.msg }
+
+func invalidParam(msg string) error { return &snsErr{http.StatusBadRequest, "InvalidParameter", msg} }
+func notFoundErr(err error) error   { return &snsErr{http.StatusNotFound, "NotFound", err.Error()} }
+
+type snsOp func(*Handler, *http.Request) (string, error)
+
+func withParam(name string, fn func(*Handler, *http.Request, string) (string, error)) snsOp {
+	return func(h *Handler, r *http.Request) (string, error) {
+		v := strings.TrimSpace(r.FormValue(name))
+		if v == "" {
+			return "", invalidParam(name + " is required")
+		}
+		return fn(h, r, v)
+	}
+}
+
+func withResourceARN(fn func(*Handler, *http.Request, string) (string, error)) snsOp {
+	return func(h *Handler, r *http.Request) (string, error) {
+		arn := firstNonEmpty(strings.TrimSpace(r.FormValue("ResourceArn")), strings.TrimSpace(r.FormValue("TopicArn")))
+		if arn == "" {
+			return "", invalidParam("ResourceArn is required")
+		}
+		return fn(h, r, arn)
+	}
+}
+
+func setAttrOp(param string, fn func(*snssvc.Service, string, string, string) error) snsOp {
+	return func(h *Handler, r *http.Request) (string, error) {
+		arn, name := strings.TrimSpace(r.FormValue(param)), strings.TrimSpace(r.FormValue("AttributeName"))
+		if arn == "" || name == "" {
+			return "", invalidParam(param + " and AttributeName are required")
+		}
+		return "", fn(h.svc, arn, name, r.FormValue("AttributeValue"))
+	}
+}
+
+func getAttrOp(param string, fn func(*snssvc.Service, string) (map[string]string, error)) snsOp {
+	return withParam(param, func(h *Handler, _ *http.Request, arn string) (string, error) {
+		attrs, err := fn(h.svc, arn)
+		if err != nil {
+			return "", notFoundErr(err)
+		}
+		return "<Attributes>" + xmlAttributes(attrs) + "</Attributes>", nil
+	})
+}
+
+var snsActions = map[string]snsOp{
+	"CreateTopic": withParam("Name", func(h *Handler, r *http.Request, name string) (string, error) {
+		t, err := h.svc.CreateTopic(name, parseAttrs(r), parseTags(r))
+		if err != nil {
+			return "", invalidParam(err.Error())
+		}
+		return "<TopicArn>" + xmlEscape(t.TopicArn) + "</TopicArn>", nil
+	}),
+	"DeleteTopic": withParam("TopicArn", func(h *Handler, _ *http.Request, arn string) (string, error) {
+		return "", h.svc.DeleteTopic(arn)
+	}),
+	"ListTopics": func(h *Handler, _ *http.Request) (string, error) {
+		topics := h.svc.ListTopics()
+		var b strings.Builder
+		for i, t := range topics {
+			fmt.Fprintf(&b, "<member><TopicArn>%s</TopicArn></member>", xmlEscape(t.TopicArn))
+			if i+1 < len(topics) {
+				b.WriteByte('\n')
+			}
+		}
+		return "<Topics>" + b.String() + "</Topics>", nil
+	},
+	"GetTopicAttributes": getAttrOp("TopicArn", (*snssvc.Service).GetTopicAttributes),
+	"SetTopicAttributes": setAttrOp("TopicArn", (*snssvc.Service).SetTopicAttribute),
+	"Subscribe": func(h *Handler, r *http.Request) (string, error) {
+		arn, proto, ep := strings.TrimSpace(r.FormValue("TopicArn")), strings.TrimSpace(r.FormValue("Protocol")), strings.TrimSpace(r.FormValue("Endpoint"))
+		if arn == "" || proto == "" || ep == "" {
+			return "", invalidParam("TopicArn, Protocol and Endpoint are required")
+		}
+		sub, err := h.svc.Subscribe(arn, proto, ep, parseAttrs(r))
+		if err != nil {
+			return "", err
+		}
+		return "<SubscriptionArn>" + xmlEscape(sub.SubscriptionArn) + "</SubscriptionArn>", nil
+	},
+	"Unsubscribe": withParam("SubscriptionArn", func(h *Handler, _ *http.Request, arn string) (string, error) {
+		return "", h.svc.Unsubscribe(arn)
+	}),
+	"ListSubscriptions": func(h *Handler, _ *http.Request) (string, error) {
+		return "<Subscriptions>" + xmlSubscriptions(h.svc.ListSubscriptions()) + "</Subscriptions>", nil
+	},
+	"ListSubscriptionsByTopic": withParam("TopicArn", func(h *Handler, _ *http.Request, arn string) (string, error) {
+		subs, err := h.svc.ListSubscriptionsByTopic(arn)
+		if err != nil {
+			return "", notFoundErr(err)
+		}
+		return "<Subscriptions>" + xmlSubscriptions(subs) + "</Subscriptions>", nil
+	}),
+	"GetSubscriptionAttributes": getAttrOp("SubscriptionArn", (*snssvc.Service).GetSubscriptionAttributes),
+	"SetSubscriptionAttributes": setAttrOp("SubscriptionArn", (*snssvc.Service).SetSubscriptionAttribute),
+	"Publish":                   (*Handler).publish,
+	"PublishBatch":              (*Handler).publishBatch,
+	"TagResource": withResourceARN(func(h *Handler, r *http.Request, arn string) (string, error) {
+		return "", h.svc.TagTopic(arn, parseTags(r))
+	}),
+	"UntagResource": withResourceARN(func(h *Handler, r *http.Request, arn string) (string, error) {
+		var keys []string
+		for i := 1; i <= 100; i++ {
+			if k := firstNonEmpty(strings.TrimSpace(r.FormValue(fmt.Sprintf("TagKeys.member.%d", i))), strings.TrimSpace(r.FormValue(fmt.Sprintf("TagKey.%d", i)))); k != "" {
+				keys = append(keys, k)
+			}
+		}
+		return "", h.svc.UntagTopic(arn, keys)
+	}),
+	"ListTagsForResource": withResourceARN(func(h *Handler, _ *http.Request, arn string) (string, error) {
+		tags, err := h.svc.ListTopicTags(arn)
+		if err != nil {
+			return "", notFoundErr(err)
+		}
+		return "<Tags>" + xmlMap(tags, "member", "Key", "Value") + "</Tags>", nil
+	}),
 }
 
 // IsSNSAction reports whether an action should be routed to SNS query API.
 func IsSNSAction(action string) bool {
-	_, ok := supportedActions[strings.TrimSpace(action)]
+	_, ok := snsActions[strings.TrimSpace(action)]
 	return ok
 }
 
 // IsSNSRequest reports whether the request is an SNS query-protocol call.
-func IsSNSRequest(r *http.Request) bool {
-	return r.FormValue("Version") == "2010-03-31"
-}
+func IsSNSRequest(r *http.Request) bool { return r.FormValue("Version") == "2010-03-31" }
 
 // Handler implements HTTP handlers for SNS query API.
-type Handler struct {
-	svc *snssvc.Service
-}
+type Handler struct{ svc *snssvc.Service }
 
 // NewHandler creates a new SNS API handler.
-func NewHandler(svc *snssvc.Service) *Handler {
-	return &Handler{svc: svc}
-}
+func NewHandler(svc *snssvc.Service) *Handler { return &Handler{svc: svc} }
 
 // Dispatch routes SNS requests by Action parameter.
 func (h *Handler) Dispatch(w http.ResponseWriter, r *http.Request) {
@@ -66,463 +171,114 @@ func (h *Handler) Dispatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "InvalidAction", "No Action parameter provided")
 		return
 	}
-
-	switch action {
-	case "CreateTopic":
-		h.createTopic(w, r)
-	case "DeleteTopic":
-		h.deleteTopic(w, r)
-	case "ListTopics":
-		h.listTopics(w)
-	case "GetTopicAttributes":
-		h.getTopicAttributes(w, r)
-	case "SetTopicAttributes":
-		h.setTopicAttributes(w, r)
-	case "Subscribe":
-		h.subscribe(w, r)
-	case "Unsubscribe":
-		h.unsubscribe(w, r)
-	case "ListSubscriptions":
-		h.listSubscriptions(w)
-	case "ListSubscriptionsByTopic":
-		h.listSubscriptionsByTopic(w, r)
-	case "GetSubscriptionAttributes":
-		h.getSubscriptionAttributes(w, r)
-	case "SetSubscriptionAttributes":
-		h.setSubscriptionAttributes(w, r)
-	case "Publish":
-		h.publish(w, r)
-	case "PublishBatch":
-		h.publishBatch(w, r)
-	case "TagResource":
-		h.tagResource(w, r)
-	case "UntagResource":
-		h.untagResource(w, r)
-	case "ListTagsForResource":
-		h.listTagsForResource(w, r)
-	default:
+	fn, ok := snsActions[action]
+	if !ok {
 		log.Printf("[sns] unhandled action (returning empty OK): %s", action)
-		emptyOK(w, action)
-	}
-}
-
-func emptyOK(w http.ResponseWriter, action string) {
-	body := fmt.Sprintf(`<%sResponse xmlns="%s"><%sResult/><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></%sResponse>`,
-		action, xmlNS, action, requestID(), action)
-	writeXML(w, http.StatusOK, body)
-}
-
-func (h *Handler) createTopic(w http.ResponseWriter, r *http.Request) {
-	name := strings.TrimSpace(r.FormValue("Name"))
-	if name == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "Name is required")
+		writeResult(w, action, "")
 		return
 	}
-
-	topic, err := h.svc.CreateTopic(name, parseAttributes(r), parseTags(r))
+	inner, err := fn(h, r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", err.Error())
-		return
-	}
-
-	body := fmt.Sprintf(`<CreateTopicResponse xmlns="%s"><CreateTopicResult><TopicArn>%s</TopicArn></CreateTopicResult><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></CreateTopicResponse>`, xmlNS, xmlEscape(topic.TopicArn), requestID())
-	writeXML(w, http.StatusOK, body)
-}
-
-func (h *Handler) deleteTopic(w http.ResponseWriter, r *http.Request) {
-	topicArn := strings.TrimSpace(r.FormValue("TopicArn"))
-	if topicArn == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "TopicArn is required")
-		return
-	}
-	if err := h.svc.DeleteTopic(topicArn); err != nil {
-		if isNotFoundErr(err) {
+		var se *snsErr
+		if errors.As(err, &se) {
+			writeError(w, se.status, se.code, se.msg)
+		} else if strings.Contains(strings.ToLower(err.Error()), "not found") {
 			writeError(w, http.StatusNotFound, "NotFound", err.Error())
-			return
+		} else {
+			writeError(w, http.StatusBadRequest, "InvalidParameter", err.Error())
 		}
-		writeError(w, http.StatusBadRequest, "InvalidParameter", err.Error())
 		return
 	}
-
-	emptyOK(w, "DeleteTopic")
+	writeResult(w, action, inner)
 }
 
-func (h *Handler) listTopics(w http.ResponseWriter) {
-	topics := h.svc.ListTopics()
-	var members strings.Builder
-	for i, topic := range topics {
-		_, _ = fmt.Fprintf(&members, `<member><TopicArn>%s</TopicArn></member>`, xmlEscape(topic.TopicArn))
-		if i+1 < len(topics) {
-			members.WriteString("\n")
-		}
-	}
-
-	body := fmt.Sprintf(`<ListTopicsResponse xmlns="%s"><ListTopicsResult><Topics>%s</Topics></ListTopicsResult><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></ListTopicsResponse>`, xmlNS, members.String(), requestID())
-	writeXML(w, http.StatusOK, body)
-}
-
-func (h *Handler) getTopicAttributes(w http.ResponseWriter, r *http.Request) {
-	topicArn := strings.TrimSpace(r.FormValue("TopicArn"))
-	if topicArn == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "TopicArn is required")
-		return
-	}
-	attrs, err := h.svc.GetTopicAttributes(topicArn)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "NotFound", err.Error())
-		return
-	}
-
-	body := fmt.Sprintf(`<GetTopicAttributesResponse xmlns="%s"><GetTopicAttributesResult><Attributes>%s</Attributes></GetTopicAttributesResult><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></GetTopicAttributesResponse>`, xmlNS, xmlAttributes(attrs), requestID())
-	writeXML(w, http.StatusOK, body)
-}
-
-func (h *Handler) setTopicAttributes(w http.ResponseWriter, r *http.Request) {
-	topicArn := strings.TrimSpace(r.FormValue("TopicArn"))
-	name := strings.TrimSpace(r.FormValue("AttributeName"))
-	value := r.FormValue("AttributeValue")
-	if topicArn == "" || name == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "TopicArn and AttributeName are required")
-		return
-	}
-	if err := h.svc.SetTopicAttribute(topicArn, name, value); err != nil {
-		if isNotFoundErr(err) {
-			writeError(w, http.StatusNotFound, "NotFound", err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, "InvalidParameter", err.Error())
-		return
-	}
-
-	emptyOK(w, "SetTopicAttributes")
-}
-
-func (h *Handler) subscribe(w http.ResponseWriter, r *http.Request) {
-	topicArn := strings.TrimSpace(r.FormValue("TopicArn"))
-	protocol := strings.TrimSpace(r.FormValue("Protocol"))
-	endpoint := strings.TrimSpace(r.FormValue("Endpoint"))
-	if topicArn == "" || protocol == "" || endpoint == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "TopicArn, Protocol and Endpoint are required")
-		return
-	}
-
-	sub, err := h.svc.Subscribe(topicArn, protocol, endpoint, parseAttributes(r))
-	if err != nil {
-		if isNotFoundErr(err) {
-			writeError(w, http.StatusNotFound, "NotFound", err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, "InvalidParameter", err.Error())
-		return
-	}
-
-	body := fmt.Sprintf(`<SubscribeResponse xmlns="%s"><SubscribeResult><SubscriptionArn>%s</SubscriptionArn></SubscribeResult><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></SubscribeResponse>`, xmlNS, xmlEscape(sub.SubscriptionArn), requestID())
-	writeXML(w, http.StatusOK, body)
-}
-
-func (h *Handler) unsubscribe(w http.ResponseWriter, r *http.Request) {
-	subArn := strings.TrimSpace(r.FormValue("SubscriptionArn"))
-	if subArn == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "SubscriptionArn is required")
-		return
-	}
-	if err := h.svc.Unsubscribe(subArn); err != nil {
-		if isNotFoundErr(err) {
-			writeError(w, http.StatusNotFound, "NotFound", err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, "InvalidParameter", err.Error())
-		return
-	}
-
-	emptyOK(w, "Unsubscribe")
-}
-
-func (h *Handler) listSubscriptions(w http.ResponseWriter) {
-	subs := h.svc.ListSubscriptions()
-	body := fmt.Sprintf(`<ListSubscriptionsResponse xmlns="%s"><ListSubscriptionsResult><Subscriptions>%s</Subscriptions></ListSubscriptionsResult><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></ListSubscriptionsResponse>`, xmlNS, xmlSubscriptions(subs), requestID())
-	writeXML(w, http.StatusOK, body)
-}
-
-func (h *Handler) listSubscriptionsByTopic(w http.ResponseWriter, r *http.Request) {
-	topicArn := strings.TrimSpace(r.FormValue("TopicArn"))
-	if topicArn == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "TopicArn is required")
-		return
-	}
-	subs, err := h.svc.ListSubscriptionsByTopic(topicArn)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "NotFound", err.Error())
-		return
-	}
-
-	body := fmt.Sprintf(`<ListSubscriptionsByTopicResponse xmlns="%s"><ListSubscriptionsByTopicResult><Subscriptions>%s</Subscriptions></ListSubscriptionsByTopicResult><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></ListSubscriptionsByTopicResponse>`, xmlNS, xmlSubscriptions(subs), requestID())
-	writeXML(w, http.StatusOK, body)
-}
-
-func (h *Handler) getSubscriptionAttributes(w http.ResponseWriter, r *http.Request) {
-	subArn := strings.TrimSpace(r.FormValue("SubscriptionArn"))
-	if subArn == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "SubscriptionArn is required")
-		return
-	}
-	attrs, err := h.svc.GetSubscriptionAttributes(subArn)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "NotFound", err.Error())
-		return
-	}
-
-	body := fmt.Sprintf(`<GetSubscriptionAttributesResponse xmlns="%s"><GetSubscriptionAttributesResult><Attributes>%s</Attributes></GetSubscriptionAttributesResult><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></GetSubscriptionAttributesResponse>`, xmlNS, xmlAttributes(attrs), requestID())
-	writeXML(w, http.StatusOK, body)
-}
-
-func (h *Handler) setSubscriptionAttributes(w http.ResponseWriter, r *http.Request) {
-	subArn := strings.TrimSpace(r.FormValue("SubscriptionArn"))
-	name := strings.TrimSpace(r.FormValue("AttributeName"))
-	value := r.FormValue("AttributeValue")
-	if subArn == "" || name == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "SubscriptionArn and AttributeName are required")
-		return
-	}
-	if err := h.svc.SetSubscriptionAttribute(subArn, name, value); err != nil {
-		if isNotFoundErr(err) {
-			writeError(w, http.StatusNotFound, "NotFound", err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, "InvalidParameter", err.Error())
-		return
-	}
-
-	emptyOK(w, "SetSubscriptionAttributes")
-}
-
-func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) publish(r *http.Request) (string, error) {
 	msg := r.FormValue("Message")
 	if strings.TrimSpace(msg) == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "Message is required")
-		return
+		return "", invalidParam("Message is required")
 	}
-
-	messageStructure := strings.TrimSpace(r.FormValue("MessageStructure"))
-	if strings.EqualFold(messageStructure, "json") {
-		var envelope map[string]string
-		if err := json.Unmarshal([]byte(msg), &envelope); err != nil {
-			writeError(w, http.StatusBadRequest, "InvalidParameter", "Message must be valid JSON when MessageStructure=json")
-			return
+	msgStruct := strings.TrimSpace(r.FormValue("MessageStructure"))
+	if strings.EqualFold(msgStruct, "json") {
+		var env map[string]string
+		if err := json.Unmarshal([]byte(msg), &env); err != nil {
+			return "", invalidParam("Message must be valid JSON when MessageStructure=json")
 		}
-		if def, ok := envelope["default"]; ok {
+		if def, ok := env["default"]; ok {
 			msg = def
 		}
 	}
-
 	out, err := h.svc.Publish(r.Context(), snssvc.PublishInput{
 		TopicArn:               strings.TrimSpace(r.FormValue("TopicArn")),
 		TargetArn:              strings.TrimSpace(r.FormValue("TargetArn")),
 		Message:                msg,
 		Subject:                r.FormValue("Subject"),
-		MessageStructure:       messageStructure,
+		MessageStructure:       msgStruct,
 		MessageGroupID:         strings.TrimSpace(r.FormValue("MessageGroupId")),
 		MessageDeduplicationID: strings.TrimSpace(r.FormValue("MessageDeduplicationId")),
 		MessageAttributes:      parseMessageAttributes(r),
 	})
 	if err != nil {
-		if isNotFoundErr(err) {
-			writeError(w, http.StatusNotFound, "NotFound", err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, "InvalidParameter", err.Error())
-		return
+		return "", err
 	}
-
-	body := fmt.Sprintf(`<PublishResponse xmlns="%s"><PublishResult><MessageId>%s</MessageId></PublishResult><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></PublishResponse>`, xmlNS, xmlEscape(out.MessageID), requestID())
-	writeXML(w, http.StatusOK, body)
+	return "<MessageId>" + xmlEscape(out.MessageID) + "</MessageId>", nil
 }
 
-func (h *Handler) publishBatch(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) publishBatch(r *http.Request) (string, error) {
 	topicArn := strings.TrimSpace(r.FormValue("TopicArn"))
 	if topicArn == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "TopicArn is required")
-		return
+		return "", invalidParam("TopicArn is required")
 	}
-
-	type batchEntry struct {
-		id    string
-		input snssvc.PublishInput
-	}
-	var entries []batchEntry
+	var successful, failed strings.Builder
+	count := 0
 	for i := 1; i <= 100; i++ {
 		prefix := fmt.Sprintf("PublishBatchRequestEntries.member.%d.", i)
 		id := strings.TrimSpace(r.FormValue(prefix + "Id"))
 		if id == "" {
 			break
 		}
-		entries = append(entries, batchEntry{
-			id: id,
-			input: snssvc.PublishInput{
-				TopicArn:               topicArn,
-				Message:                r.FormValue(prefix + "Message"),
-				MessageGroupID:         strings.TrimSpace(r.FormValue(prefix + "MessageGroupId")),
-				MessageDeduplicationID: strings.TrimSpace(r.FormValue(prefix + "MessageDeduplicationId")),
-			},
+		count++
+		out, err := h.svc.Publish(r.Context(), snssvc.PublishInput{
+			TopicArn:               topicArn,
+			Message:                r.FormValue(prefix + "Message"),
+			MessageGroupID:         strings.TrimSpace(r.FormValue(prefix + "MessageGroupId")),
+			MessageDeduplicationID: strings.TrimSpace(r.FormValue(prefix + "MessageDeduplicationId")),
 		})
-	}
-
-	if len(entries) == 0 {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "At least one entry is required")
-		return
-	}
-
-	var successful strings.Builder
-	var failed strings.Builder
-	for _, entry := range entries {
-		out, err := h.svc.Publish(r.Context(), entry.input)
 		if err != nil {
-			fmt.Fprintf(&failed, `<member><Id>%s</Id><Code>InternalError</Code><Message>%s</Message><SenderFault>false</SenderFault></member>`,
-				xmlEscape(entry.id), xmlEscape(err.Error()))
-			continue
+			fmt.Fprintf(&failed, `<member><Id>%s</Id><Code>InternalError</Code><Message>%s</Message><SenderFault>false</SenderFault></member>`, xmlEscape(id), xmlEscape(err.Error()))
+		} else {
+			fmt.Fprintf(&successful, `<member><Id>%s</Id><MessageId>%s</MessageId></member>`, xmlEscape(id), xmlEscape(out.MessageID))
 		}
-		fmt.Fprintf(&successful, `<member><Id>%s</Id><MessageId>%s</MessageId></member>`,
-			xmlEscape(entry.id), xmlEscape(out.MessageID))
 	}
-
-	body := fmt.Sprintf(`<PublishBatchResponse xmlns="%s"><PublishBatchResult><Successful>%s</Successful><Failed>%s</Failed></PublishBatchResult><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></PublishBatchResponse>`,
-		xmlNS, successful.String(), failed.String(), requestID())
-	writeXML(w, http.StatusOK, body)
+	if count == 0 {
+		return "", invalidParam("At least one entry is required")
+	}
+	return "<Successful>" + successful.String() + "</Successful><Failed>" + failed.String() + "</Failed>", nil
 }
 
-func (h *Handler) tagResource(w http.ResponseWriter, r *http.Request) {
-	resourceArn := strings.TrimSpace(r.FormValue("ResourceArn"))
-	if resourceArn == "" {
-		resourceArn = strings.TrimSpace(r.FormValue("TopicArn"))
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
 	}
-	if resourceArn == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "ResourceArn is required")
-		return
-	}
-
-	if err := h.svc.TagTopic(resourceArn, parseTags(r)); err != nil {
-		if isNotFoundErr(err) {
-			writeError(w, http.StatusNotFound, "NotFound", err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, "InvalidParameter", err.Error())
-		return
-	}
-
-	emptyOK(w, "TagResource")
+	return b
 }
 
-func (h *Handler) untagResource(w http.ResponseWriter, r *http.Request) {
-	resourceArn := strings.TrimSpace(r.FormValue("ResourceArn"))
-	if resourceArn == "" {
-		resourceArn = strings.TrimSpace(r.FormValue("TopicArn"))
-	}
-	if resourceArn == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "ResourceArn is required")
-		return
-	}
-
-	if err := h.svc.UntagTopic(resourceArn, parseTagKeys(r)); err != nil {
-		if isNotFoundErr(err) {
-			writeError(w, http.StatusNotFound, "NotFound", err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, "InvalidParameter", err.Error())
-		return
-	}
-
-	emptyOK(w, "UntagResource")
-}
-
-func (h *Handler) listTagsForResource(w http.ResponseWriter, r *http.Request) {
-	resourceArn := strings.TrimSpace(r.FormValue("ResourceArn"))
-	if resourceArn == "" {
-		resourceArn = strings.TrimSpace(r.FormValue("TopicArn"))
-	}
-	if resourceArn == "" {
-		writeError(w, http.StatusBadRequest, "InvalidParameter", "ResourceArn is required")
-		return
-	}
-
-	tags, err := h.svc.ListTopicTags(resourceArn)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "NotFound", err.Error())
-		return
-	}
-
-	keys := make([]string, 0, len(tags))
-	for key := range tags {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	var members strings.Builder
-	for i, key := range keys {
-		_, _ = fmt.Fprintf(&members, `<member><Key>%s</Key><Value>%s</Value></member>`, xmlEscape(key), xmlEscape(tags[key]))
-		if i+1 < len(keys) {
-			members.WriteString("\n")
-		}
-	}
-
-	body := fmt.Sprintf(`<ListTagsForResourceResponse xmlns="%s"><ListTagsForResourceResult><Tags>%s</Tags></ListTagsForResourceResult><ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></ListTagsForResourceResponse>`, xmlNS, members.String(), requestID())
-	writeXML(w, http.StatusOK, body)
-}
-
-func parseAttributes(r *http.Request) map[string]string {
-	out := make(map[string]string)
-	for i := 1; i <= 100; i++ {
-		key := strings.TrimSpace(r.FormValue(fmt.Sprintf("Attributes.entry.%d.key", i)))
-		if key == "" {
-			key = strings.TrimSpace(r.FormValue(fmt.Sprintf("Attributes.entry.%d.Key", i)))
-		}
-		if key == "" {
-			continue
-		}
-		value := r.FormValue(fmt.Sprintf("Attributes.entry.%d.value", i))
-		if value == "" {
-			value = r.FormValue(fmt.Sprintf("Attributes.entry.%d.Value", i))
-		}
-		out[key] = value
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+func parseAttrs(r *http.Request) map[string]string {
+	return parseKV(r, "Attributes.entry.%d.key", "Attributes.entry.%d.value", "Attributes.entry.%d.Key", "Attributes.entry.%d.Value")
 }
 
 func parseTags(r *http.Request) map[string]string {
+	return parseKV(r, "Tags.member.%d.Key", "Tags.member.%d.Value", "Tag.%d.Key", "Tag.%d.Value")
+}
+
+func parseKV(r *http.Request, k1, v1, k2, v2 string) map[string]string {
 	out := make(map[string]string)
 	for i := 1; i <= 100; i++ {
-		key := strings.TrimSpace(r.FormValue(fmt.Sprintf("Tags.member.%d.Key", i)))
-		if key == "" {
-			key = strings.TrimSpace(r.FormValue(fmt.Sprintf("Tag.%d.Key", i)))
+		if k := firstNonEmpty(strings.TrimSpace(r.FormValue(fmt.Sprintf(k1, i))), strings.TrimSpace(r.FormValue(fmt.Sprintf(k2, i)))); k != "" {
+			out[k] = firstNonEmpty(r.FormValue(fmt.Sprintf(v1, i)), r.FormValue(fmt.Sprintf(v2, i)))
 		}
-		if key == "" {
-			continue
-		}
-		value := r.FormValue(fmt.Sprintf("Tags.member.%d.Value", i))
-		if value == "" {
-			value = r.FormValue(fmt.Sprintf("Tag.%d.Value", i))
-		}
-		out[key] = value
 	}
 	if len(out) == 0 {
 		return nil
-	}
-	return out
-}
-
-func parseTagKeys(r *http.Request) []string {
-	out := make([]string, 0)
-	for i := 1; i <= 100; i++ {
-		key := strings.TrimSpace(r.FormValue(fmt.Sprintf("TagKeys.member.%d", i)))
-		if key == "" {
-			key = strings.TrimSpace(r.FormValue(fmt.Sprintf("TagKey.%d", i)))
-		}
-		if key == "" {
-			continue
-		}
-		out = append(out, key)
 	}
 	return out
 }
@@ -534,15 +290,11 @@ func parseMessageAttributes(r *http.Request) map[string]types.SNSMessageAttribut
 		if name == "" {
 			continue
 		}
-		attr := types.SNSMessageAttribute{
-			DataType:    strings.TrimSpace(r.FormValue(fmt.Sprintf("MessageAttributes.entry.%d.Value.DataType", i))),
+		out[name] = types.SNSMessageAttribute{
+			DataType:    firstNonEmpty(strings.TrimSpace(r.FormValue(fmt.Sprintf("MessageAttributes.entry.%d.Value.DataType", i))), "String"),
 			StringValue: r.FormValue(fmt.Sprintf("MessageAttributes.entry.%d.Value.StringValue", i)),
 			BinaryValue: r.FormValue(fmt.Sprintf("MessageAttributes.entry.%d.Value.BinaryValue", i)),
 		}
-		if attr.DataType == "" {
-			attr.DataType = "String"
-		}
-		out[name] = attr
 	}
 	if len(out) == 0 {
 		return nil
@@ -552,73 +304,53 @@ func parseMessageAttributes(r *http.Request) map[string]types.SNSMessageAttribut
 
 func xmlSubscriptions(subs []*types.SNSSubscription) string {
 	var b strings.Builder
-	for i, sub := range subs {
-		b.WriteString(`<member>`)
-		b.WriteString(`<SubscriptionArn>` + xmlEscape(sub.SubscriptionArn) + `</SubscriptionArn>`)
-		b.WriteString(`<TopicArn>` + xmlEscape(sub.TopicArn) + `</TopicArn>`)
-		b.WriteString(`<Protocol>` + xmlEscape(sub.Protocol) + `</Protocol>`)
-		b.WriteString(`<Endpoint>` + xmlEscape(sub.Endpoint) + `</Endpoint>`)
-		b.WriteString(`<Owner>` + xmlEscape(sub.Owner) + `</Owner>`)
-		b.WriteString(`</member>`)
+	for i, s := range subs {
+		fmt.Fprintf(&b, "<member><SubscriptionArn>%s</SubscriptionArn><TopicArn>%s</TopicArn><Protocol>%s</Protocol><Endpoint>%s</Endpoint><Owner>%s</Owner></member>",
+			xmlEscape(s.SubscriptionArn), xmlEscape(s.TopicArn), xmlEscape(s.Protocol), xmlEscape(s.Endpoint), xmlEscape(s.Owner))
 		if i+1 < len(subs) {
-			b.WriteString("\n")
+			b.WriteByte('\n')
 		}
 	}
 	return b.String()
 }
 
-func xmlAttributes(attrs map[string]string) string {
-	if len(attrs) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(attrs))
-	for key := range attrs {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
+func xmlAttributes(attrs map[string]string) string { return xmlMap(attrs, "entry", "key", "value") }
 
+func xmlMap(m map[string]string, elem, kTag, vTag string) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
 	var b strings.Builder
-	for i, key := range keys {
-		b.WriteString(`<entry><key>` + xmlEscape(key) + `</key><value>` + xmlEscape(attrs[key]) + `</value></entry>`)
+	for i, k := range keys {
+		fmt.Fprintf(&b, "<%s><%s>%s</%s><%s>%s</%s></%s>", elem, kTag, xmlEscape(k), kTag, vTag, xmlEscape(m[k]), vTag, elem)
 		if i+1 < len(keys) {
-			b.WriteString("\n")
+			b.WriteByte('\n')
 		}
 	}
 	return b.String()
 }
 
-func requestID() string { return uuid.NewString() }
-
-func writeXML(w http.ResponseWriter, status int, body string) {
-	w.Header().Set("Content-Type", "text/xml")
-	w.WriteHeader(status)
-	_, _ = fmt.Fprint(w, `<?xml version="1.0"?>`)
-	_, _ = fmt.Fprint(w, body)
+func writeResult(w http.ResponseWriter, action, inner string) {
+	result := fmt.Sprintf("<%sResult/>", action)
+	if inner != "" {
+		result = fmt.Sprintf("<%sResult>%s</%sResult>", action, inner, action)
+	}
+	w.Header().Set("Content-Type", awsproto.ContentTextXML)
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprintf(w, `<?xml version="1.0"?><%sResponse xmlns="%s">%s<ResponseMetadata><RequestId>%s</RequestId></ResponseMetadata></%sResponse>`,
+		action, xmlNS, result, uuid.NewString(), action)
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	if status < 400 {
 		status = http.StatusBadRequest
 	}
-	w.Header().Set("Content-Type", "text/xml")
+	w.Header().Set("Content-Type", awsproto.ContentTextXML)
 	w.WriteHeader(status)
-	_, _ = fmt.Fprintf(w, `<?xml version="1.0"?><ErrorResponse xmlns="%s"><Error><Type>Sender</Type><Code>%s</Code><Message>%s</Message></Error><RequestId>%s</RequestId></ErrorResponse>`, xmlNS, xmlEscape(code), xmlEscape(message), requestID())
+	fmt.Fprintf(w, `<?xml version="1.0"?><ErrorResponse xmlns="%s"><Error><Type>Sender</Type><Code>%s</Code><Message>%s</Message></Error><RequestId>%s</RequestId></ErrorResponse>`,
+		xmlNS, xmlEscape(code), xmlEscape(message), uuid.NewString())
 }
 
-func xmlEscape(s string) string {
-	replacer := strings.NewReplacer(
-		"&", "&amp;",
-		"<", "&lt;",
-		">", "&gt;",
-		`"`, "&quot;",
-		"'", "&apos;",
-	)
-	return replacer.Replace(s)
-}
-
-func isNotFoundErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	return strings.Contains(strings.ToLower(err.Error()), "not found")
-}
+func xmlEscape(s string) string { return xmlReplacer.Replace(s) }

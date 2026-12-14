@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,15 +22,16 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const (
+	kmsFlushPendingWindowDays = 7
+	ecsFlushTargetPrefix      = "AmazonEC2ContainerServiceV20141113."
+)
+
 var cliHTTPClient = http.DefaultClient
 
 type flushOptions struct {
-	TagFilter             string
-	Group                 string
-	DryRun                bool
-	Storage               bool
-	AccountID             string
-	PruneLambdaContainers bool
+	TagFilter, Group, AccountID            string
+	DryRun, Storage, PruneLambdaContainers bool
 }
 
 type flushDockerClient interface {
@@ -38,131 +40,168 @@ type flushDockerClient interface {
 	Close() error
 }
 
-var newFlushDockerClient = func() (flushDockerClient, error) {
-	return client.New(client.FromEnv)
-}
+var newFlushDockerClient = func() (flushDockerClient, error) { return client.New(client.FromEnv) }
 
-type ecsFlushCluster struct {
-	Name        string            `json:"name"`
-	Arn         string            `json:"arn"`
-	ClusterName string            `json:"clusterName"`
-	ClusterArn  string            `json:"clusterArn"`
-	Tags        map[string]string `json:"tags"`
-}
-
-type ecsFlushService struct {
-	Name              string            `json:"name"`
-	Arn               string            `json:"arn"`
-	ServiceName       string            `json:"serviceName"`
-	ServiceArn        string            `json:"serviceArn"`
-	Cluster           string            `json:"cluster"`
-	ClusterName       string            `json:"clusterName"`
-	ClusterArn        string            `json:"clusterArn"`
-	TaskDefinition    string            `json:"taskDefinition"`
-	TaskDefinitionArn string            `json:"taskDefinitionArn"`
-	Tags              map[string]string `json:"tags"`
-}
-
-type ecsFlushTask struct {
-	Name              string            `json:"name"`
-	Arn               string            `json:"arn"`
-	TaskArn           string            `json:"taskArn"`
-	Cluster           string            `json:"cluster"`
-	ClusterName       string            `json:"clusterName"`
-	ClusterArn        string            `json:"clusterArn"`
-	TaskDefinition    string            `json:"taskDefinition"`
-	TaskDefinitionArn string            `json:"taskDefinitionArn"`
-	Status            string            `json:"status"`
-	LastStatus        string            `json:"lastStatus"`
-	DesiredStatus     string            `json:"desiredStatus"`
-	Group             string            `json:"group"`
-	Tags              map[string]string `json:"tags"`
-}
-
-type ecsFlushTaskDefinition struct {
-	Name              string            `json:"name"`
-	Arn               string            `json:"arn"`
-	TaskDefinition    string            `json:"taskDefinition"`
-	TaskDefinitionArn string            `json:"taskDefinitionArn"`
-	Family            string            `json:"family"`
-	Revision          int               `json:"revision"`
-	Status            string            `json:"status"`
-	Tags              map[string]string `json:"tags"`
-}
-
-type ecsFlushOverview struct {
-	Clusters        []ecsFlushCluster        `json:"clusters"`
-	Services        []ecsFlushService        `json:"services"`
-	Tasks           []ecsFlushTask           `json:"tasks"`
-	TaskDefinitions []ecsFlushTaskDefinition `json:"taskDefinitions"`
-}
-
-type flushOverview struct {
-	Config struct {
-		AccountID string `json:"accountId"`
-	} `json:"config"`
-	Gateways []struct {
+type (
+	ecsFlushCluster struct {
+		Name        string            `json:"name"`
+		Arn         string            `json:"arn"`
+		ClusterName string            `json:"clusterName"`
+		ClusterArn  string            `json:"clusterArn"`
+		Tags        map[string]string `json:"tags"`
+	}
+	ecsWorkloadRef struct {
+		Name              string            `json:"name"`
+		Arn               string            `json:"arn"`
+		Cluster           string            `json:"cluster"`
+		ClusterName       string            `json:"clusterName"`
+		ClusterArn        string            `json:"clusterArn"`
+		TaskDefinition    string            `json:"taskDefinition"`
+		TaskDefinitionArn string            `json:"taskDefinitionArn"`
+		Tags              map[string]string `json:"tags"`
+	}
+	ecsFlushService struct {
+		ecsWorkloadRef
+		ServiceName string `json:"serviceName"`
+		ServiceArn  string `json:"serviceArn"`
+	}
+	ecsFlushTask struct {
+		ecsWorkloadRef
+		TaskArn    string `json:"taskArn"`
+		Status     string `json:"status"`
+		LastStatus string `json:"lastStatus"`
+		Group      string `json:"group"`
+	}
+	ecsFlushTaskDefinition struct {
+		Name              string            `json:"name"`
+		Arn               string            `json:"arn"`
+		TaskDefinition    string            `json:"taskDefinition"`
+		TaskDefinitionArn string            `json:"taskDefinitionArn"`
+		Family            string            `json:"family"`
+		Revision          int               `json:"revision"`
+		Tags              map[string]string `json:"tags"`
+	}
+	ecsFlushOverview struct {
+		Clusters        []ecsFlushCluster        `json:"clusters"`
+		Services        []ecsFlushService        `json:"services"`
+		Tasks           []ecsFlushTask           `json:"tasks"`
+		TaskDefinitions []ecsFlushTaskDefinition `json:"taskDefinitions"`
+	}
+	flushGateway struct {
 		APIID   string            `json:"apiId"`
 		Name    string            `json:"name"`
 		Tags    map[string]string `json:"tags"`
 		Version string            `json:"version"`
-	} `json:"gateways"`
-	Functions []struct {
-		Name string            `json:"name"`
-		Tags map[string]string `json:"tags"`
-	} `json:"functions"`
-	Queues []struct {
-		Name string            `json:"name"`
-		URL  string            `json:"url"`
-		Tags map[string]string `json:"tags"`
-	} `json:"queues"`
-	Topics []struct {
+	}
+	flushNamed struct {
 		Name string            `json:"name"`
 		Arn  string            `json:"arn"`
+		URL  string            `json:"url"`
 		Tags map[string]string `json:"tags"`
-	} `json:"topics"`
-	Subscriptions []struct {
+	}
+	flushSubscription struct {
 		SubscriptionArn string `json:"subscriptionArn"`
 		TopicArn        string `json:"topicArn"`
 		TopicName       string `json:"topicName"`
 		Protocol        string `json:"protocol"`
 		Endpoint        string `json:"endpoint"`
-	} `json:"subscriptions"`
-	Secrets []struct {
-		Name string            `json:"name"`
-		Tags map[string]string `json:"tags"`
-	} `json:"secrets"`
-	EventSourceMappings []struct {
+	}
+	flushMapping struct {
 		UUID         string `json:"uuid"`
 		QueueName    string `json:"queueName"`
 		FunctionName string `json:"functionName"`
-	} `json:"eventSourceMappings"`
-	EventBridgeRules []eventBridgeFlushRule `json:"eventBridgeRules"`
-	EventBuses       []eventBridgeFlushBus  `json:"eventBuses"`
-	Buckets          []struct {
+	}
+	flushBucket struct {
 		Name             string `json:"name"`
 		Objects          int    `json:"objects"`
 		TotalSize        int64  `json:"totalSize"`
 		HasNotifications bool   `json:"hasNotifications"`
-	} `json:"buckets"`
-	StateMachines []struct {
+	}
+	eventBridgeFlushTarget struct {
+		ID  string `json:"id"`
+		Arn string `json:"arn"`
+	}
+	eventBridgeFlushRule struct {
+		Name         string                   `json:"name"`
+		EventBusName string                   `json:"eventBusName"`
+		Targets      []eventBridgeFlushTarget `json:"targets"`
+	}
+	cognitoFlushPool struct {
+		ID   string            `json:"id"`
 		Name string            `json:"name"`
-		Arn  string            `json:"arn"`
 		Tags map[string]string `json:"tags"`
-	} `json:"stateMachines"`
-	CognitoPools       []cognitoFlushPool       `json:"cognitoPools"`
-	DynamoDBTables     []dynamodbFlushTable     `json:"dynamodbTables"`
-	KMSKeys            []kmsFlushKey            `json:"kmsKeys"`
-	ECS                *ecsFlushOverview        `json:"ecs,omitempty"`
-	ECSClusters        []ecsFlushCluster        `json:"ecsClusters"`
-	ECSServices        []ecsFlushService        `json:"ecsServices"`
-	ECSTasks           []ecsFlushTask           `json:"ecsTasks"`
-	ECSTaskDefinitions []ecsFlushTaskDefinition `json:"ecsTaskDefinitions"`
+	}
+	dynamodbFlushTable struct {
+		Name      string `json:"name"`
+		ItemCount int64  `json:"itemCount"`
+	}
+	kmsFlushKeyRef struct {
+		Kind string `json:"kind"`
+		Name string `json:"name"`
+		ID   string `json:"id"`
+	}
+	kmsFlushKey struct {
+		ID          string            `json:"id"`
+		Description string            `json:"description"`
+		State       string            `json:"state"`
+		Manager     string            `json:"manager"`
+		Aliases     []string          `json:"aliases"`
+		Tags        map[string]string `json:"tags"`
+		UsedBy      []kmsFlushKeyRef  `json:"usedBy"`
+	}
+	flushOverview struct {
+		Gateways            []flushGateway           `json:"gateways"`
+		Functions           []flushNamed             `json:"functions"`
+		Queues              []flushNamed             `json:"queues"`
+		Topics              []flushNamed             `json:"topics"`
+		Subscriptions       []flushSubscription      `json:"subscriptions"`
+		Secrets             []flushNamed             `json:"secrets"`
+		EventSourceMappings []flushMapping           `json:"eventSourceMappings"`
+		EventBridgeRules    []eventBridgeFlushRule   `json:"eventBridgeRules"`
+		EventBuses          []flushNamed             `json:"eventBuses"`
+		Buckets             []flushBucket            `json:"buckets"`
+		StateMachines       []flushNamed             `json:"stateMachines"`
+		CognitoPools        []cognitoFlushPool       `json:"cognitoPools"`
+		DynamoDBTables      []dynamodbFlushTable     `json:"dynamodbTables"`
+		KMSKeys             []kmsFlushKey            `json:"kmsKeys"`
+		ECS                 *ecsFlushOverview        `json:"ecs,omitempty"`
+		ECSClusters         []ecsFlushCluster        `json:"ecsClusters"`
+		ECSServices         []ecsFlushService        `json:"ecsServices"`
+		ECSTasks            []ecsFlushTask           `json:"ecsTasks"`
+		ECSTaskDefinitions  []ecsFlushTaskDefinition `json:"ecsTaskDefinitions"`
+	}
+)
+
+func (c ecsFlushCluster) name() string { return firstNonEmpty(c.Name, c.ClusterName) }
+func (c ecsFlushCluster) ref() string {
+	return firstNonEmpty(c.Arn, c.ClusterArn, c.Name, c.ClusterName)
+}
+func (w ecsWorkloadRef) clusterRef() string {
+	return firstNonEmpty(w.Cluster, w.ClusterArn, w.ClusterName)
+}
+func (w ecsWorkloadRef) tdRef() string { return firstNonEmpty(w.TaskDefinition, w.TaskDefinitionArn) }
+func (s ecsFlushService) name() string { return firstNonEmpty(s.Name, s.ServiceName) }
+func (s ecsFlushService) ref() string {
+	return firstNonEmpty(s.Arn, s.ServiceArn, s.Name, s.ServiceName)
+}
+func (t ecsFlushTask) name() string   { return firstNonEmpty(t.Name, t.Arn, t.TaskArn) }
+func (t ecsFlushTask) ref() string    { return firstNonEmpty(t.Arn, t.TaskArn, t.Name) }
+func (t ecsFlushTask) status() string { return firstNonEmpty(t.LastStatus, t.Status) }
+func (td ecsFlushTaskDefinition) name() string {
+	return firstNonEmpty(td.Name, td.Family, td.TaskDefinition, td.TaskDefinitionArn, td.Arn)
+}
+func (td ecsFlushTaskDefinition) ref() string {
+	if r := firstNonEmpty(td.Arn, td.TaskDefinitionArn, td.TaskDefinition); r != "" {
+		return r
+	}
+	if td.Family != "" && td.Revision > 0 {
+		return fmt.Sprintf("%s:%d", td.Family, td.Revision)
+	}
+	return td.Family
 }
 
 func newFlushCmd() *cobra.Command {
 	var opts flushOptions
-
 	cmd := &cobra.Command{
 		Use:   "flush",
 		Short: "Delete provisioned resources from the current Tarn instance",
@@ -186,24 +225,24 @@ a non-default --account.`,
   tarn flush --group multi-delete --storage
   tarn flush --prune-lambda-containers --dry-run
   tarn flush --tag r10 --dry-run`,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runFlush(cmd, os.Stdout, opts)
-		},
+		RunE: func(cmd *cobra.Command, args []string) error { return runFlush(cmd, os.Stdout, opts) },
 	}
-
-	cmd.Flags().StringVar(&opts.TagFilter, "tag", "", "Filter resources by tag query, e.g. feature=r10 or r10")
-	cmd.Flags().StringVar(&opts.Group, "group", "", "Filter resources by name prefix/substring, e.g. cert-delete")
-	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Print resources that would be deleted without deleting them")
-	cmd.Flags().BoolVar(&opts.Storage, "storage", false, "Also flush S3 buckets and objects, and DynamoDB tables")
-	cmd.Flags().BoolVar(&opts.PruneLambdaContainers, "prune-lambda-containers", false, "Also remove stopped Tarn Lambda Docker containers")
-	cmd.Flags().StringVar(&opts.AccountID, "account", "", "12-digit account ID to flush (overrides TARN_ACCOUNT_ID)")
+	f := cmd.Flags()
+	f.StringVar(&opts.TagFilter, "tag", "", "Filter resources by tag query, e.g. feature=r10 or r10")
+	f.StringVar(&opts.Group, "group", "", "Filter resources by name prefix/substring, e.g. cert-delete")
+	f.BoolVar(&opts.DryRun, "dry-run", false, "Print resources that would be deleted without deleting them")
+	f.BoolVar(&opts.Storage, "storage", false, "Also flush S3 buckets and objects, and DynamoDB tables")
+	f.BoolVar(&opts.PruneLambdaContainers, "prune-lambda-containers", false, "Also remove stopped Tarn Lambda Docker containers")
+	f.StringVar(&opts.AccountID, "account", "", "12-digit account ID to flush (overrides TARN_ACCOUNT_ID)")
 	return cmd
 }
 
 func runFlush(cmd *cobra.Command, out io.Writer, opts flushOptions) error {
-	endpoint := getCLIEndpoint(cmd)
-
-	accountID := resolveFlushAccountID(opts.AccountID)
+	endpoint := common.Endpoint(cmd)
+	accountID := opts.AccountID
+	if accountID == "" {
+		accountID = common.AccountID()
+	}
 	if opts.PruneLambdaContainers {
 		if strings.TrimSpace(opts.TagFilter) != "" {
 			return fmt.Errorf("--prune-lambda-containers cannot be combined with --tag: Docker containers have no function tags")
@@ -214,10 +253,7 @@ func runFlush(cmd *cobra.Command, out io.Writer, opts flushOptions) error {
 	}
 	if accountID != "000000000000" {
 		saved := cliHTTPClient
-		cliHTTPClient = &http.Client{Transport: &accountRoundTripper{
-			base:      http.DefaultTransport,
-			accountID: accountID,
-		}}
+		cliHTTPClient = &http.Client{Transport: &accountRoundTripper{base: http.DefaultTransport, accountID: accountID}}
 		defer func() { cliHTTPClient = saved }()
 	}
 
@@ -226,114 +262,78 @@ func runFlush(cmd *cobra.Command, out io.Writer, opts flushOptions) error {
 		return err
 	}
 
-	// A resource is in scope when it matches the tag query (if any) AND the group
-	// name filter (if any). Associations (mappings/rules/subscriptions) are
-	// narrowed to the selected queues/functions/topics whenever either selector
-	// is active; with no selector, everything is flushed.
 	narrow := strings.TrimSpace(opts.TagFilter) != "" || strings.TrimSpace(opts.Group) != ""
-
-	filteredGateways := filterGateways(overview.Gateways, opts.TagFilter, opts.Group)
-	filteredFunctions := filterFunctions(overview.Functions, opts.TagFilter, opts.Group)
-	filteredQueues := filterQueues(overview.Queues, opts.TagFilter, opts.Group)
-	filteredTopics := filterTopics(overview.Topics, opts.TagFilter, opts.Group)
-	filteredSubscriptions := filterSubscriptions(overview.Subscriptions, narrow, filteredTopics, filteredQueues, filteredFunctions)
-	filteredSecrets := filterSecrets(overview.Secrets, opts.TagFilter, opts.Group)
-	allQueueNames := make(map[string]struct{}, len(overview.Queues))
-	for _, queue := range overview.Queues {
-		allQueueNames[queue.Name] = struct{}{}
+	matchTagged := func(name string, tags map[string]string) bool {
+		return matchesTagSelector(tags, opts.TagFilter) && matchesGroupName(name, opts.Group)
 	}
-	allFunctionNames := make(map[string]struct{}, len(overview.Functions))
-	for _, fn := range overview.Functions {
-		allFunctionNames[fn.Name] = struct{}{}
-		allFunctionNames[normalizeLambdaRef(fn.Name)] = struct{}{}
-	}
-	filteredMappings := filterEventSourceMappings(overview.EventSourceMappings, narrow, filteredQueues, filteredFunctions, allQueueNames, allFunctionNames)
-	filteredEventBuses := filterEventBuses(overview.EventBuses, narrow, opts.TagFilter, opts.Group)
-	filteredEventBridgeRules := filterEventBridgeRules(overview.EventBridgeRules, narrow, filteredFunctions, filteredQueues, filteredEventBuses)
-	filteredNotificationBuckets := []struct {
-		Name      string
-		Objects   int
-		TotalSize int64
-	}{}
-	filteredBuckets := []struct {
-		Name      string
-		Objects   int
-		TotalSize int64
-	}{}
-	if !opts.Storage {
-		// Only include buckets that actually have Lambda notification configs so
-		// that an empty-but-existing bucket does not appear as an unflushed trigger
-		// on every subsequent flush call.
-		for _, b := range overview.Buckets {
-			if !b.HasNotifications {
-				continue
-			}
-			if matchesBucketSelector(b.Name, opts.TagFilter) && matchesGroupName(b.Name, opts.Group) {
-				filteredNotificationBuckets = append(filteredNotificationBuckets, struct {
-					Name      string
-					Objects   int
-					TotalSize int64
-				}{Name: b.Name, Objects: b.Objects, TotalSize: b.TotalSize})
-			}
-		}
-	}
-	if opts.Storage {
-		filteredBuckets = filterBuckets(overview.Buckets, opts.TagFilter, opts.Group)
+	matchNamed := func(n flushNamed) bool { return matchTagged(n.Name, n.Tags) }
+	matchName := func(name string) bool {
+		return matchesBucketSelector(name, opts.TagFilter) && matchesGroupName(name, opts.Group)
 	}
 
-	filteredStateMachines := filterStateMachines(overview.StateMachines, opts.TagFilter, opts.Group)
-	filteredCognitoPools := filterCognitoPools(overview.CognitoPools, opts.TagFilter, opts.Group)
-	var filteredDynamoDBTables []dynamodbFlushTable
+	gateways := filterSlice(overview.Gateways, func(g flushGateway) bool { return matchTagged(g.Name, g.Tags) })
+	functions := filterSlice(overview.Functions, matchNamed)
+	queues := filterSlice(overview.Queues, matchNamed)
+	topics := filterSlice(overview.Topics, matchNamed)
+	secrets := filterSlice(overview.Secrets, matchNamed)
+	stateMachines := filterSlice(overview.StateMachines, matchNamed)
+	cognitoPools := filterSlice(overview.CognitoPools, func(p cognitoFlushPool) bool { return matchTagged(p.Name, p.Tags) })
+
+	subscriptions := filterSubscriptions(overview.Subscriptions, narrow, topics, queues, functions)
+	mappings := filterEventSourceMappings(overview.EventSourceMappings, narrow, queues, functions, overview.Queues, overview.Functions)
+	eventBuses := filterSlice(overview.EventBuses, func(b flushNamed) bool {
+		return b.Name != "" && b.Name != "default" && (!narrow || matchNamed(b))
+	})
+	eventBridgeRules := filterEventBridgeRules(overview.EventBridgeRules, narrow, functions, queues, eventBuses)
+
+	var notificationBuckets, buckets []flushBucket
+	var dynamoTables []dynamodbFlushTable
 	if opts.Storage {
-		filteredDynamoDBTables = filterDynamoDBTables(overview.DynamoDBTables, opts.TagFilter, opts.Group)
+		buckets = filterSlice(overview.Buckets, func(b flushBucket) bool { return matchName(b.Name) })
+		dynamoTables = filterSlice(overview.DynamoDBTables, func(t dynamodbFlushTable) bool { return matchName(t.Name) })
+	} else {
+		notificationBuckets = filterSlice(overview.Buckets, func(b flushBucket) bool { return b.HasNotifications && matchName(b.Name) })
 	}
-	flushedKeyUsers := flushedKMSUsers{}
-	for _, fn := range filteredFunctions {
-		flushedKeyUsers.add("function", fn.Name)
-		flushedKeyUsers.add("function", normalizeLambdaRef(fn.Name))
+
+	flushedUsers := flushedKMSUsers{}
+	for _, fn := range functions {
+		flushedUsers.add("function", fn.Name, normalizeLambdaRef(fn.Name))
 	}
-	for _, secret := range filteredSecrets {
-		flushedKeyUsers.add("secret", secret.Name)
+	for _, s := range secrets {
+		flushedUsers.add("secret", s.Name)
 	}
-	for _, queue := range filteredQueues {
-		flushedKeyUsers.add("queue", queue.Name)
+	for _, q := range queues {
+		flushedUsers.add("queue", q.Name)
 	}
-	for _, topic := range filteredTopics {
-		flushedKeyUsers.add("topic", topic.Name)
+	for _, t := range topics {
+		flushedUsers.add("topic", t.Name)
 	}
-	for _, table := range filteredDynamoDBTables {
-		flushedKeyUsers.add("table", table.Name)
+	for _, tb := range dynamoTables {
+		flushedUsers.add("table", tb.Name)
 	}
-	for _, pool := range filteredCognitoPools {
-		flushedKeyUsers.add("userpool", pool.Name)
-		flushedKeyUsers.add("userpool", pool.ID)
+	for _, p := range cognitoPools {
+		flushedUsers.add("userpool", p.Name, p.ID)
 	}
-	filteredKMSKeys := selectKMSFlushKeys(overview.KMSKeys, narrow, opts.TagFilter, opts.Group, flushedKeyUsers)
-	ecsClusters := overview.ECSClusters
-	ecsServices := overview.ECSServices
-	ecsTasks := overview.ECSTasks
-	ecsTaskDefinitions := overview.ECSTaskDefinitions
+	kmsKeys := selectKMSFlushKeys(overview.KMSKeys, narrow, opts.TagFilter, opts.Group, flushedUsers)
+
+	ecs := ecsFlushOverview{overview.ECSClusters, overview.ECSServices, overview.ECSTasks, overview.ECSTaskDefinitions}
 	if overview.ECS != nil {
-		ecsClusters = overview.ECS.Clusters
-		ecsServices = overview.ECS.Services
-		ecsTasks = overview.ECS.Tasks
-		ecsTaskDefinitions = overview.ECS.TaskDefinitions
+		ecs = *overview.ECS
 	}
-	filteredECSClusters, filteredECSServices, filteredECSTasks, filteredECSTaskDefinitions := selectECSFlushResources(
-		ecsClusters,
-		ecsServices,
-		ecsTasks,
-		ecsTaskDefinitions,
-		narrow,
-		opts.TagFilter,
-		opts.Group,
-	)
-	filteredECSClusters = withoutImplicitDefaultCluster(filteredECSClusters)
+	ecsClusters, ecsServices, ecsTasks, ecsTaskDefs := selectECSFlushResources(ecs, narrow, opts.TagFilter, opts.Group)
+	ecsClusters = filterSlice(ecsClusters, func(c ecsFlushCluster) bool {
+		name := c.name()
+		if name == "" {
+			ref := c.ref()
+			name = ref[strings.LastIndex(ref, "/")+1:]
+		}
+		return !strings.EqualFold(name, "default")
+	})
+
 	var docker flushDockerClient
 	var lambdaContainers []container.Summary
 	if opts.PruneLambdaContainers {
-		docker, err = newFlushDockerClient()
-		if err != nil {
+		if docker, err = newFlushDockerClient(); err != nil {
 			return fmt.Errorf("connect to Docker for Lambda container pruning: %w", err)
 		}
 		defer docker.Close()
@@ -345,7 +345,11 @@ func runFlush(cmd *cobra.Command, out io.Writer, opts flushOptions) error {
 		}
 	}
 
-	total := len(filteredGateways) + len(filteredFunctions) + len(filteredQueues) + len(filteredTopics) + len(filteredSubscriptions) + len(filteredSecrets) + len(filteredMappings) + len(filteredEventBridgeRules) + len(filteredEventBuses) + len(filteredNotificationBuckets) + len(filteredBuckets) + len(filteredStateMachines) + len(filteredECSClusters) + len(filteredECSServices) + len(filteredECSTasks) + len(filteredECSTaskDefinitions) + len(filteredCognitoPools) + len(filteredDynamoDBTables) + len(filteredKMSKeys) + len(lambdaContainers)
+	total := len(gateways) + len(functions) + len(queues) + len(topics) + len(subscriptions) +
+		len(secrets) + len(mappings) + len(eventBridgeRules) + len(eventBuses) +
+		len(notificationBuckets) + len(buckets) + len(stateMachines) +
+		len(ecsClusters) + len(ecsServices) + len(ecsTasks) + len(ecsTaskDefs) +
+		len(cognitoPools) + len(dynamoTables) + len(kmsKeys) + len(lambdaContainers)
 	selectorDesc := flushSelectorDescription(opts)
 	if total == 0 {
 		if selectorDesc != "" {
@@ -362,27 +366,37 @@ func runFlush(cmd *cobra.Command, out io.Writer, opts flushOptions) error {
 	}
 	_, _ = fmt.Fprintln(out)
 
-	if err := printFlushPlan(out, filteredGateways, filteredFunctions, filteredQueues, filteredTopics, filteredSubscriptions, filteredSecrets, filteredMappings, filteredEventBridgeRules, filteredEventBuses, filteredNotificationBuckets, filteredBuckets); err != nil {
-		return err
-	}
-	if len(filteredStateMachines) > 0 {
-		if _, err := fmt.Fprintln(out, "Step Functions State Machines:"); err != nil {
+	nameOf := func(n flushNamed) string { return n.Name }
+	for _, err := range []error{
+		printSection(out, "API Gateways:", gateways, func(g flushGateway) string { return fmt.Sprintf("%s (%s)", g.Name, g.APIID) }),
+		printSection(out, "Lambda Functions:", functions, nameOf),
+		printSection(out, "SQS Queues:", queues, nameOf),
+		printSection(out, "SNS Topics:", topics, nameOf),
+		printSection(out, "SNS Subscriptions:", subscriptions, func(s flushSubscription) string {
+			return fmt.Sprintf("%s (%s -> %s)", s.SubscriptionArn, s.Protocol, s.Endpoint)
+		}),
+		printSection(out, "Secrets:", secrets, nameOf),
+		printSection(out, "Event Source Mappings:", mappings, func(m flushMapping) string { return fmt.Sprintf("%s (%s -> %s)", m.UUID, m.QueueName, m.FunctionName) }),
+		printSection(out, "EventBridge Rules:", eventBridgeRules, func(r eventBridgeFlushRule) string {
+			return fmt.Sprintf("%s (%d targets)", eventBridgeRuleLabel(r), len(r.Targets))
+		}),
+		printSection(out, "EventBridge Buses:", eventBuses, nameOf),
+		printSection(out, "S3 Trigger Configs:", notificationBuckets, func(b flushBucket) string { return b.Name }),
+		printSection(out, "S3 Buckets:", buckets, func(b flushBucket) string {
+			return fmt.Sprintf("%s (%d objects, %d bytes)", b.Name, b.Objects, b.TotalSize)
+		}),
+		printSection(out, "Step Functions State Machines:", stateMachines, nameOf),
+		printSection(out, "ECS Clusters:", ecsClusters, func(c ecsFlushCluster) string { return c.name() }),
+		printSection(out, "ECS Services:", ecsServices, func(s ecsFlushService) string { return s.name() }),
+		printSection(out, "ECS Tasks:", ecsTasks, func(t ecsFlushTask) string { return t.ref() }),
+		printSection(out, "ECS Task Definitions:", ecsTaskDefs, func(td ecsFlushTaskDefinition) string { return td.ref() }),
+		printSection(out, "Cognito User Pools:", cognitoPools, func(p cognitoFlushPool) string { return fmt.Sprintf("%s (%s)", p.Name, p.ID) }),
+		printSection(out, "DynamoDB Tables:", dynamoTables, func(t dynamodbFlushTable) string { return fmt.Sprintf("%s (%d items)", t.Name, t.ItemCount) }),
+		printSection(out, fmt.Sprintf("KMS Keys (scheduled for deletion in %d days):", kmsFlushPendingWindowDays), kmsKeys, kmsKeyLabel),
+		printSection(out, "Stopped Lambda Docker Containers:", lambdaContainers, func(c container.Summary) string { return fmt.Sprintf("%s (%s)", c.Names[0], c.ID[:min(12, len(c.ID))]) }),
+	} {
+		if err != nil {
 			return err
-		}
-		for _, sm := range filteredStateMachines {
-			if _, err := fmt.Fprintf(out, "  - %s\n", sm.Name); err != nil {
-				return err
-			}
-		}
-	}
-	if err := printECSFlushPlan(out, filteredECSClusters, filteredECSServices, filteredECSTasks, filteredECSTaskDefinitions); err != nil {
-		return err
-	}
-	printStoreFlushPlan(out, filteredCognitoPools, filteredDynamoDBTables, filteredKMSKeys)
-	if len(lambdaContainers) > 0 {
-		_, _ = fmt.Fprintln(out, "Stopped Lambda Docker Containers:")
-		for _, c := range lambdaContainers {
-			_, _ = fmt.Fprintf(out, "  - %s (%s)\n", c.Names[0], c.ID[:min(12, len(c.ID))])
 		}
 	}
 	if opts.DryRun {
@@ -390,189 +404,149 @@ func runFlush(cmd *cobra.Command, out io.Writer, opts flushOptions) error {
 		return nil
 	}
 
-	failures := make([]string, 0)
-	recordFailure := func(kind, name string, err error) {
-		msg := fmt.Sprintf("%s %s: %v", kind, name, err)
-		failures = append(failures, msg)
-		_, _ = fmt.Fprintf(out, "Warning: failed to delete %s %s: %v\n", kind, name, err)
+	var failures int
+	doEach := func(kind, verb, name string, err error, label string) {
+		if err != nil {
+			failures++
+			_, _ = fmt.Fprintf(out, "Warning: failed to delete %s %s: %v\n", kind, name, err)
+			return
+		}
+		_, _ = fmt.Fprintf(out, "%s: %s\n", verb, label)
 	}
+	snsMissing := []string{"notfound", "invalidparameter", "invalidparametervalue", "does not exist"}
 
-	// Delete state machines first so the orchestration is torn down before the
-	// Lambdas it targets.
-	for _, sm := range filteredStateMachines {
-		if err := deleteStateMachine(endpoint, sm.Arn); err != nil {
-			recordFailure("state machine", sm.Name, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted State Machine: %s\n", sm.Name)
+	// Dependency order: orchestrators/ECS -> triggers/rules/buses -> APIs/messaging/secrets/pools -> Lambdas -> storage -> KMS -> Docker.
+	for _, sm := range stateMachines {
+		doEach("state machine", "Deleted State Machine", sm.Name, deleteStateMachine(endpoint, sm.Arn), sm.Name)
 	}
-	for _, task := range filteredECSTasks {
-		taskRef := ecsTaskRef(task)
-		if taskRef == "" || strings.EqualFold(ecsTaskStatus(task), "STOPPED") {
-			continue
+	for _, t := range ecsTasks {
+		if ref := t.ref(); ref != "" && !strings.EqualFold(t.status(), "STOPPED") {
+			doEach("ECS task", "Stopped ECS Task", ref, callECSAction(endpoint, "StopTask", map[string]string{"Cluster": t.clusterRef(), "Task": ref, "Reason": "tarn flush"}), ref)
 		}
-		if err := stopECSTask(endpoint, ecsTaskClusterRef(task), taskRef); err != nil {
-			recordFailure("ECS task", taskRef, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Stopped ECS Task: %s\n", taskRef)
 	}
-	for _, svc := range filteredECSServices {
-		serviceRef := ecsServiceRef(svc)
-		if serviceRef == "" {
-			continue
+	for _, s := range ecsServices {
+		if ref := s.ref(); ref != "" {
+			doEach("ECS service", "Deleted ECS Service", ref, callECSAction(endpoint, "DeleteService", map[string]any{"Cluster": s.clusterRef(), "Service": ref, "Force": true}), ref)
 		}
-		if err := deleteECSService(endpoint, ecsServiceClusterRef(svc), serviceRef); err != nil {
-			recordFailure("ECS service", serviceRef, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted ECS Service: %s\n", serviceRef)
 	}
-	for _, td := range filteredECSTaskDefinitions {
-		taskDefinitionRef := ecsTaskDefinitionRef(td)
-		if taskDefinitionRef == "" {
-			continue
+	for _, td := range ecsTaskDefs {
+		if ref := td.ref(); ref != "" {
+			doEach("ECS task definition", "Deregistered ECS Task Definition", ref, callECSAction(endpoint, "DeregisterTaskDefinition", map[string]string{"TaskDefinition": ref}), ref)
 		}
-		if err := deregisterECSTaskDefinition(endpoint, taskDefinitionRef); err != nil {
-			recordFailure("ECS task definition", taskDefinitionRef, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deregistered ECS Task Definition: %s\n", taskDefinitionRef)
 	}
-	for _, cluster := range filteredECSClusters {
-		clusterRef := ecsClusterRef(cluster)
-		if clusterRef == "" {
-			continue
+	for _, c := range ecsClusters {
+		if ref := c.ref(); ref != "" {
+			doEach("ECS cluster", "Deleted ECS Cluster", ref, callECSAction(endpoint, "DeleteCluster", map[string]string{"Cluster": ref}), ref)
 		}
-		if err := deleteECSCluster(endpoint, clusterRef); err != nil {
-			recordFailure("ECS cluster", clusterRef, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted ECS Cluster: %s\n", clusterRef)
 	}
-	for _, mapping := range filteredMappings {
-		if err := deleteEventSourceMapping(endpoint, mapping.UUID); err != nil {
-			recordFailure("trigger", mapping.UUID, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted Trigger: %s (%s -> %s)\n", mapping.UUID, mapping.QueueName, mapping.FunctionName)
+	for _, m := range mappings {
+		doEach("trigger", "Deleted Trigger", m.UUID, flushDelete(endpoint+"/2015-03-31/event-source-mappings/"+m.UUID), fmt.Sprintf("%s (%s -> %s)", m.UUID, m.QueueName, m.FunctionName))
 	}
-	for _, rule := range filteredEventBridgeRules {
-		if err := removeEventBridgeTargets(endpoint, rule.EventBusName, rule.Name, rule.Targets); err != nil {
-			recordFailure("eventbridge targets", rule.Name, err)
+	for _, r := range eventBridgeRules {
+		if err := removeEventBridgeTargets(endpoint, r.EventBusName, r.Name, r.Targets); err != nil {
+			doEach("eventbridge targets", "", r.Name, err, "")
 			continue
 		}
-		if err := deleteEventBridgeRule(endpoint, rule.EventBusName, rule.Name); err != nil {
-			recordFailure("eventbridge rule", rule.Name, err)
-			continue
+		req := map[string]any{"Name": r.Name}
+		if r.EventBusName != "" {
+			req["EventBusName"] = r.EventBusName
 		}
-		_, _ = fmt.Fprintf(out, "Deleted EventBridge Rule: %s\n", eventBridgeRuleLabel(rule))
+		_, _, err := callFlushJSONAction(endpoint, "application/x-amz-json-1.1", "AWSEvents.DeleteRule", req)
+		doEach("eventbridge rule", "Deleted EventBridge Rule", r.Name, err, eventBridgeRuleLabel(r))
 	}
-	// Buses go after their rules: DeleteEventBus refuses while rules remain.
-	for _, bus := range filteredEventBuses {
-		if err := deleteEventBus(endpoint, bus.Name); err != nil {
-			recordFailure("eventbridge bus", bus.Name, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted EventBridge Bus: %s\n", bus.Name)
+	for _, b := range eventBuses {
+		_, _, err := callFlushJSONAction(endpoint, "application/x-amz-json-1.1", "AWSEvents.DeleteEventBus", map[string]any{"Name": b.Name})
+		doEach("eventbridge bus", "Deleted EventBridge Bus", b.Name, err, b.Name)
 	}
-	for _, bucket := range filteredNotificationBuckets {
-		if err := clearS3BucketNotifications(endpoint, bucket.Name); err != nil {
-			recordFailure("s3 trigger", bucket.Name, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Cleared S3 Trigger Config: %s\n", bucket.Name)
+	for _, b := range notificationBuckets {
+		doEach("s3 trigger", "Cleared S3 Trigger Config", b.Name, clearS3BucketNotifications(endpoint, b.Name), b.Name)
 	}
-	for _, api := range filteredGateways {
-		if err := deleteAPIGateway(endpoint, api.APIID, api.Version); err != nil {
-			recordFailure("api gateway", api.Name, err)
-			continue
+	for _, g := range gateways {
+		prefix := "/v2/apis/"
+		if g.Version == "v1" {
+			prefix = "/restapis/"
 		}
-		_, _ = fmt.Fprintf(out, "Deleted API Gateway: %s\n", api.Name)
+		doEach("api gateway", "Deleted API Gateway", g.Name, flushDelete(endpoint+prefix+g.APIID), g.Name)
 	}
-	for _, sub := range filteredSubscriptions {
-		if err := deleteSNSSubscription(endpoint, sub.SubscriptionArn); err != nil {
-			recordFailure("subscription", sub.SubscriptionArn, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted Subscription: %s\n", sub.SubscriptionArn)
+	for _, s := range subscriptions {
+		doEach("subscription", "Deleted Subscription", s.SubscriptionArn,
+			flushForm(endpoint, url.Values{"Action": {"Unsubscribe"}, "SubscriptionArn": {s.SubscriptionArn}}, snsMissing...), s.SubscriptionArn)
 	}
-	for _, topic := range filteredTopics {
-		if err := deleteSNSTopic(endpoint, topic.Arn); err != nil {
-			recordFailure("topic", topic.Name, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted Topic: %s\n", topic.Name)
+	for _, t := range topics {
+		doEach("topic", "Deleted Topic", t.Name,
+			flushForm(endpoint, url.Values{"Action": {"DeleteTopic"}, "TopicArn": {t.Arn}}, snsMissing...), t.Name)
 	}
-	for _, queue := range filteredQueues {
-		if err := deleteQueue(queue.URL); err != nil {
-			recordFailure("queue", queue.Name, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted Queue: %s\n", queue.Name)
+	for _, q := range queues {
+		doEach("queue", "Deleted Queue", q.Name, deleteQueue(q.URL), q.Name)
 	}
-	for _, secret := range filteredSecrets {
-		if err := deleteSecret(endpoint, secret.Name); err != nil {
-			recordFailure("secret", secret.Name, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted Secret: %s\n", secret.Name)
+	for _, s := range secrets {
+		_, _, err := callFlushJSONAction(endpoint, "application/x-amz-json-1.1", "secretsmanager.DeleteSecret", map[string]any{"SecretId": s.Name, "ForceDeleteWithoutRecovery": true})
+		doEach("secret", "Deleted Secret", s.Name, err, s.Name)
 	}
-	for _, pool := range filteredCognitoPools {
-		if err := deleteCognitoPool(endpoint, pool.ID); err != nil {
-			recordFailure("cognito user pool", pool.Name, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted Cognito User Pool: %s (%s)\n", pool.Name, pool.ID)
+	for _, p := range cognitoPools {
+		doEach("cognito user pool", "Deleted Cognito User Pool", p.Name, deleteCognitoPool(endpoint, p.ID), fmt.Sprintf("%s (%s)", p.Name, p.ID))
 	}
-	for _, fn := range filteredFunctions {
-		if err := deleteFunction(endpoint, fn.Name); err != nil {
-			recordFailure("lambda", fn.Name, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted Lambda: %s\n", fn.Name)
+	for _, fn := range functions {
+		doEach("lambda", "Deleted Lambda", fn.Name, flushDelete(endpoint+"/2015-03-31/functions/"+fn.Name), fn.Name)
 	}
-	for _, bucket := range filteredBuckets {
-		if err := flushS3Bucket(endpoint, bucket.Name); err != nil {
-			recordFailure("s3 bucket", bucket.Name, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted S3 Bucket: %s\n", bucket.Name)
+	for _, b := range buckets {
+		doEach("s3 bucket", "Deleted S3 Bucket", b.Name, flushS3Bucket(endpoint, b.Name), b.Name)
 	}
-	for _, table := range filteredDynamoDBTables {
-		if err := deleteDynamoDBTable(endpoint, table.Name); err != nil {
-			recordFailure("dynamodb table", table.Name, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Deleted DynamoDB Table: %s\n", table.Name)
+	for _, tb := range dynamoTables {
+		doEach("dynamodb table", "Deleted DynamoDB Table", tb.Name, deleteDynamoDBTable(endpoint, tb.Name), tb.Name)
 	}
-	// Keys go last: everything encrypted with them is gone by now.
-	for _, key := range filteredKMSKeys {
-		if err := scheduleKMSKeyDeletion(endpoint, key); err != nil {
-			recordFailure("kms key", key.ID, err)
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Scheduled KMS Key Deletion: %s\n", kmsKeyLabel(key))
+	for _, k := range kmsKeys {
+		doEach("kms key", "Scheduled KMS Key Deletion", k.ID, scheduleKMSKeyDeletion(endpoint, k), kmsKeyLabel(k))
 	}
 	for _, c := range lambdaContainers {
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
-		// Docker rejects removal if this container started after the list call.
 		_, err := docker.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{})
 		cancel()
-		if err != nil && !cerrdefs.IsNotFound(err) {
-			recordFailure("Lambda Docker container", c.Names[0], err)
-			continue
+		if err != nil && cerrdefs.IsNotFound(err) {
+			err = nil
 		}
-		_, _ = fmt.Fprintf(out, "Removed Lambda Docker Container: %s\n", c.Names[0])
+		doEach("Lambda Docker container", "Removed Lambda Docker Container", c.Names[0], err, c.Names[0])
 	}
 
-	if len(failures) == 0 {
+	if failures == 0 {
 		_, _ = fmt.Fprintln(out, "Flush complete.")
 		return nil
 	}
+	_, _ = fmt.Fprintf(out, "Flush completed with %d warning(s).\n", failures)
+	return fmt.Errorf("flush completed with %d warning(s)", failures)
+}
 
-	_, _ = fmt.Fprintf(out, "Flush completed with %d warning(s).\n", len(failures))
-	return fmt.Errorf("flush completed with %d warning(s)", len(failures))
+func filterSlice[T any](items []T, keep func(T) bool) []T {
+	var out []T
+	for _, item := range items {
+		if keep(item) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func nameSet(items []flushNamed) map[string]bool {
+	s := make(map[string]bool, len(items))
+	for _, item := range items {
+		s[item.Name] = true
+	}
+	return s
+}
+
+func printSection[T any](out io.Writer, title string, items []T, label func(T) string) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if _, err := fmt.Fprintln(out, title); err != nil {
+		return err
+	}
+	for _, item := range items {
+		if _, err := fmt.Fprintf(out, "  - %s\n", label(item)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func listStoppedLambdaContainers(ctx context.Context, docker flushDockerClient, group string) ([]container.Summary, error) {
@@ -580,12 +554,9 @@ func listStoppedLambdaContainers(ctx context.Context, docker flushDockerClient, 
 	if err != nil {
 		return nil, fmt.Errorf("list Docker containers for Lambda pruning: %w", err)
 	}
-	selected := make([]container.Summary, 0)
+	var selected []container.Summary
 	for _, c := range all.Items {
-		if c.State != "exited" && c.State != "dead" && c.State != "created" {
-			continue
-		}
-		if !strings.HasPrefix(c.Image, "public.ecr.aws/lambda/") {
+		if (c.State != "exited" && c.State != "dead" && c.State != "created") || !strings.HasPrefix(c.Image, "public.ecr.aws/lambda/") {
 			continue
 		}
 		for _, name := range c.Names {
@@ -600,21 +571,10 @@ func listStoppedLambdaContainers(ctx context.Context, docker flushDockerClient, 
 }
 
 func fetchFlushOverview(endpoint string) (*flushOverview, error) {
-	req, err := http.NewRequest(http.MethodGet, endpoint+"/_tarn/admin/overview", nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := cliHTTPClient.Do(req)
+	body, _, err := flushHTTP(http.MethodGet, endpoint+"/_tarn/admin/overview", "", "", nil, http.StatusOK)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to Tarn at %s: %w", endpoint, err)
 	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("error (%d): %s", resp.StatusCode, string(body))
-	}
-
 	var overview flushOverview
 	if err := json.Unmarshal(body, &overview); err != nil {
 		return nil, fmt.Errorf("failed to parse overview response: %w", err)
@@ -622,295 +582,124 @@ func fetchFlushOverview(endpoint string) (*flushOverview, error) {
 	return &overview, nil
 }
 
-func selectECSFlushResources(
-	clusters []ecsFlushCluster,
-	services []ecsFlushService,
-	tasks []ecsFlushTask,
-	taskDefinitions []ecsFlushTaskDefinition,
-	narrow bool,
-	query, group string,
-) ([]ecsFlushCluster, []ecsFlushService, []ecsFlushTask, []ecsFlushTaskDefinition) {
+func selectECSFlushResources(ecs ecsFlushOverview, narrow bool, query, group string) ([]ecsFlushCluster, []ecsFlushService, []ecsFlushTask, []ecsFlushTaskDefinition) {
 	if !narrow {
-		return clusters, services, tasks, ecsFlushTaskDefinitions(taskDefinitions, services, tasks)
+		return ecs.Clusters, ecs.Services, ecs.Tasks, ecsFlushTaskDefinitions(ecs.TaskDefinitions, ecs.Services, ecs.Tasks)
 	}
+	cSel, sSel, tSel, tdSel := make([]bool, len(ecs.Clusters)), make([]bool, len(ecs.Services)), make([]bool, len(ecs.Tasks)), make([]bool, len(ecs.TaskDefinitions))
+	cRefs, tdRefs, svcNames := ecsRefSet{}, ecsRefSet{}, map[string]bool{}
 
-	clusterSelected := make([]bool, len(clusters))
-	serviceSelected := make([]bool, len(services))
-	taskSelected := make([]bool, len(tasks))
-	taskDefinitionSelected := make([]bool, len(taskDefinitions))
-
-	clusterRefs := make(map[string]bool)
-	taskDefinitionRefs := make(map[string]bool)
-	serviceNames := make(map[string]bool)
-
-	for i, cluster := range clusters {
-		if matchesECSResource(query, group, cluster.Tags, ecsClusterName(cluster), ecsClusterRef(cluster)) {
-			clusterSelected[i] = true
-			addECSRef(clusterRefs, ecsClusterRef(cluster))
+	for i, c := range ecs.Clusters {
+		if matchesECSResource(query, group, c.Tags, c.name(), c.ref()) {
+			cSel[i] = true
+			cRefs.add(c.ref())
 		}
 	}
-	for i, td := range taskDefinitions {
-		if matchesECSResource(query, group, td.Tags, ecsTaskDefinitionName(td), ecsTaskDefinitionRef(td)) {
-			taskDefinitionSelected[i] = true
-			addECSRef(taskDefinitionRefs, ecsTaskDefinitionRef(td))
+	for i, td := range ecs.TaskDefinitions {
+		if matchesECSResource(query, group, td.Tags, td.name(), td.ref()) {
+			tdSel[i] = true
+			tdRefs.add(td.ref())
 		}
 	}
-	for i, svc := range services {
-		if matchesECSResource(query, group, svc.Tags, ecsServiceName(svc), ecsServiceRef(svc)) {
-			serviceSelected[i] = true
-			serviceNames[strings.ToLower(ecsServiceName(svc))] = true
+	for i, s := range ecs.Services {
+		if matchesECSResource(query, group, s.Tags, s.name(), s.ref()) {
+			sSel[i], svcNames[strings.ToLower(s.name())] = true, true
 		}
 	}
-	for i, task := range tasks {
-		if matchesECSResource(query, group, task.Tags, ecsTaskName(task), ecsTaskRef(task)) {
-			taskSelected[i] = true
-		}
+	for i, t := range ecs.Tasks {
+		tSel[i] = matchesECSResource(query, group, t.Tags, t.name(), t.ref())
 	}
 
-	// Select associated ECS records together. This makes --tag and --group
-	// useful for untagged tasks whose names are generated ARNs, while keeping
-	// unrelated clusters, services, and tasks out of a targeted flush.
-	changed := true
-	for changed {
+	for changed := true; changed; {
 		changed = false
-		for i, svc := range services {
-			if serviceSelected[i] {
-				continue
+		for i, s := range ecs.Services {
+			if !sSel[i] && (cRefs.has(s.clusterRef()) || tdRefs.has(s.tdRef())) {
+				sSel[i], svcNames[strings.ToLower(s.name())], changed = true, true, true
 			}
-			if hasECSRef(clusterRefs, ecsServiceClusterRef(svc)) ||
-				hasECSRef(taskDefinitionRefs, ecsServiceTaskDefinitionRef(svc)) {
-				serviceSelected[i] = true
-				serviceNames[strings.ToLower(ecsServiceName(svc))] = true
-				changed = true
+			if sSel[i] {
+				changed = cRefs.add(s.clusterRef()) || tdRefs.add(s.tdRef()) || changed
 			}
 		}
-		for i, task := range tasks {
-			if taskSelected[i] {
-				continue
+		for i, t := range ecs.Tasks {
+			svcName := ""
+			if strings.HasPrefix(strings.ToLower(t.Group), "service:") {
+				svcName = strings.ToLower(t.Group[len("service:"):])
 			}
-			serviceName := ecsServiceNameFromGroup(task.Group)
-			if hasECSRef(clusterRefs, ecsTaskClusterRef(task)) ||
-				hasECSRef(taskDefinitionRefs, ecsTaskDefinitionRefForTask(task)) ||
-				serviceNames[strings.ToLower(serviceName)] {
-				taskSelected[i] = true
-				changed = true
+			if !tSel[i] && (cRefs.has(t.clusterRef()) || tdRefs.has(t.tdRef()) || svcNames[svcName]) {
+				tSel[i], changed = true, true
 			}
-		}
-		for i, svc := range services {
-			if !serviceSelected[i] {
-				continue
-			}
-			if addECSRef(clusterRefs, ecsServiceClusterRef(svc)) {
-				changed = true
-			}
-			if addECSRef(taskDefinitionRefs, ecsServiceTaskDefinitionRef(svc)) {
-				changed = true
+			if tSel[i] {
+				changed = cRefs.add(t.clusterRef()) || tdRefs.add(t.tdRef()) || changed
 			}
 		}
-		for i, task := range tasks {
-			if !taskSelected[i] {
-				continue
-			}
-			if addECSRef(clusterRefs, ecsTaskClusterRef(task)) {
-				changed = true
-			}
-			if addECSRef(taskDefinitionRefs, ecsTaskDefinitionRefForTask(task)) {
-				changed = true
+		for i, c := range ecs.Clusters {
+			if !cSel[i] && cRefs.has(c.ref()) {
+				cSel[i], changed = true, true
 			}
 		}
-		for i, cluster := range clusters {
-			if !clusterSelected[i] && hasECSRef(clusterRefs, ecsClusterRef(cluster)) {
-				clusterSelected[i] = true
-				changed = true
-			}
-		}
-		for i, td := range taskDefinitions {
-			if !taskDefinitionSelected[i] && hasECSRef(taskDefinitionRefs, ecsTaskDefinitionRef(td)) {
-				taskDefinitionSelected[i] = true
-				changed = true
+		for i, td := range ecs.TaskDefinitions {
+			if !tdSel[i] && tdRefs.has(td.ref()) {
+				tdSel[i], changed = true, true
 			}
 		}
 	}
 
-	selectedClusters := make([]ecsFlushCluster, 0, len(clusters))
-	for i, cluster := range clusters {
-		if clusterSelected[i] {
-			selectedClusters = append(selectedClusters, cluster)
-		}
-	}
-	selectedServices := make([]ecsFlushService, 0, len(services))
-	for i, svc := range services {
-		if serviceSelected[i] {
-			selectedServices = append(selectedServices, svc)
-		}
-	}
-	selectedTasks := make([]ecsFlushTask, 0, len(tasks))
-	for i, task := range tasks {
-		if taskSelected[i] {
-			selectedTasks = append(selectedTasks, task)
-		}
-	}
-	selectedTaskDefinitions := make([]ecsFlushTaskDefinition, 0, len(taskDefinitions))
-	for i, td := range taskDefinitions {
-		if taskDefinitionSelected[i] {
-			selectedTaskDefinitions = append(selectedTaskDefinitions, td)
-		}
-	}
-	return selectedClusters, selectedServices, selectedTasks, ecsFlushTaskDefinitions(selectedTaskDefinitions, selectedServices, selectedTasks)
+	selC, selS, selT, selTD := pickMarked(ecs.Clusters, cSel), pickMarked(ecs.Services, sSel), pickMarked(ecs.Tasks, tSel), pickMarked(ecs.TaskDefinitions, tdSel)
+	return selC, selS, selT, ecsFlushTaskDefinitions(selTD, selS, selT)
 }
 
-// withoutImplicitDefaultCluster drops the "default" cluster. Tarn recreates it
-// whenever clusters are listed, as AWS does, so deleting it achieves nothing
-// and would make every flush report it again.
-func withoutImplicitDefaultCluster(clusters []ecsFlushCluster) []ecsFlushCluster {
-	out := clusters[:0:0]
-	for _, cluster := range clusters {
-		name := ecsClusterName(cluster)
-		if name == "" {
-			ref := ecsClusterRef(cluster)
-			name = ref[strings.LastIndex(ref, "/")+1:]
+func pickMarked[T any](items []T, mask []bool) []T {
+	out := make([]T, 0, len(items))
+	for i, item := range items {
+		if mask[i] {
+			out = append(out, item)
 		}
-		if strings.EqualFold(name, "default") {
-			continue
-		}
-		out = append(out, cluster)
 	}
 	return out
 }
 
 func matchesECSResource(query, group string, tags map[string]string, names ...string) bool {
-	matchedName := false
-	for _, name := range names {
-		if strings.TrimSpace(name) == "" {
-			continue
-		}
-		if matchesGroupName(name, group) && (query == "" || matchesTagSelector(tags, query) || matchesBucketSelector(name, query)) {
-			matchedName = true
-			break
-		}
-	}
-	return matchedName
+	return slices.ContainsFunc(names, func(n string) bool {
+		return strings.TrimSpace(n) != "" && matchesGroupName(n, group) &&
+			(query == "" || matchesTagSelector(tags, query) || matchesBucketSelector(n, query))
+	})
 }
 
 func ecsFlushTaskDefinitions(explicit []ecsFlushTaskDefinition, services []ecsFlushService, tasks []ecsFlushTask) []ecsFlushTaskDefinition {
-	seen := make(map[string]bool)
-	out := make([]ecsFlushTaskDefinition, 0, len(explicit)+len(services)+len(tasks))
-	appendDefinition := func(td ecsFlushTaskDefinition) {
-		ref := ecsTaskDefinitionRef(td)
-		if ref == "" {
-			return
+	seen := map[string]bool{}
+	var out []ecsFlushTaskDefinition
+	add := func(td ecsFlushTaskDefinition) {
+		if ref := td.ref(); ref != "" && !seen[strings.ToLower(ref)] {
+			seen[strings.ToLower(ref)] = true
+			out = append(out, td)
 		}
-		key := strings.ToLower(ref)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		out = append(out, td)
 	}
 	for _, td := range explicit {
-		appendDefinition(td)
+		add(td)
 	}
-	for _, svc := range services {
-		if ref := ecsServiceTaskDefinitionRef(svc); ref != "" {
-			appendDefinition(ecsFlushTaskDefinition{TaskDefinitionArn: ref})
-		}
+	for _, s := range services {
+		add(ecsFlushTaskDefinition{TaskDefinitionArn: s.tdRef()})
 	}
-	for _, task := range tasks {
-		if ref := ecsTaskDefinitionRefForTask(task); ref != "" {
-			appendDefinition(ecsFlushTaskDefinition{TaskDefinitionArn: ref})
-		}
+	for _, t := range tasks {
+		add(ecsFlushTaskDefinition{TaskDefinitionArn: t.tdRef()})
 	}
 	return out
 }
 
-func ecsClusterName(cluster ecsFlushCluster) string {
-	return firstNonEmpty(cluster.Name, cluster.ClusterName)
-}
+type ecsRefSet map[string]bool
 
-func ecsClusterRef(cluster ecsFlushCluster) string {
-	return firstNonEmpty(cluster.Arn, cluster.ClusterArn, cluster.Name, cluster.ClusterName)
-}
-
-func ecsServiceName(service ecsFlushService) string {
-	return firstNonEmpty(service.Name, service.ServiceName)
-}
-
-func ecsServiceRef(service ecsFlushService) string {
-	return firstNonEmpty(service.Arn, service.ServiceArn, service.Name, service.ServiceName)
-}
-
-func ecsServiceClusterRef(service ecsFlushService) string {
-	return firstNonEmpty(service.Cluster, service.ClusterArn, service.ClusterName)
-}
-
-func ecsServiceTaskDefinitionRef(service ecsFlushService) string {
-	return firstNonEmpty(service.TaskDefinition, service.TaskDefinitionArn)
-}
-
-func ecsTaskName(task ecsFlushTask) string {
-	return firstNonEmpty(task.Name, task.Arn, task.TaskArn)
-}
-
-func ecsTaskRef(task ecsFlushTask) string {
-	return firstNonEmpty(task.Arn, task.TaskArn, task.Name)
-}
-
-func ecsTaskClusterRef(task ecsFlushTask) string {
-	return firstNonEmpty(task.Cluster, task.ClusterArn, task.ClusterName)
-}
-
-func ecsTaskDefinitionRefForTask(task ecsFlushTask) string {
-	return firstNonEmpty(task.TaskDefinition, task.TaskDefinitionArn)
-}
-
-func ecsTaskStatus(task ecsFlushTask) string {
-	return firstNonEmpty(task.LastStatus, task.Status)
-}
-
-func ecsTaskDefinitionName(td ecsFlushTaskDefinition) string {
-	return firstNonEmpty(td.Name, td.Family, td.TaskDefinition, td.TaskDefinitionArn, td.Arn)
-}
-
-func ecsTaskDefinitionRef(td ecsFlushTaskDefinition) string {
-	if ref := firstNonEmpty(td.Arn, td.TaskDefinitionArn, td.TaskDefinition); ref != "" {
-		return ref
-	}
-	if td.Family != "" && td.Revision > 0 {
-		return fmt.Sprintf("%s:%d", td.Family, td.Revision)
-	}
-	return td.Family
-}
-
-func ecsServiceNameFromGroup(group string) string {
-	const prefix = "service:"
-	if strings.HasPrefix(strings.ToLower(group), prefix) {
-		return group[len(prefix):]
-	}
-	return ""
-}
-
-func addECSRef(refs map[string]bool, ref string) bool {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return false
-	}
+func (r ecsRefSet) add(ref string) bool {
 	changed := false
-	for _, key := range ecsRefKeys(ref) {
-		if !refs[key] {
-			refs[key] = true
-			changed = true
+	for _, k := range ecsRefKeys(ref) {
+		if !r[k] {
+			r[k], changed = true, true
 		}
 	}
 	return changed
 }
 
-func hasECSRef(refs map[string]bool, ref string) bool {
-	for _, key := range ecsRefKeys(ref) {
-		if refs[key] {
-			return true
-		}
-	}
-	return false
+func (r ecsRefSet) has(ref string) bool {
+	return slices.ContainsFunc(ecsRefKeys(ref), func(k string) bool { return r[k] })
 }
 
 func ecsRefKeys(ref string) []string {
@@ -918,710 +707,150 @@ func ecsRefKeys(ref string) []string {
 	if ref == "" {
 		return nil
 	}
-	keys := []string{ref}
 	if idx := strings.LastIndexByte(ref, '/'); idx >= 0 && idx+1 < len(ref) {
-		keys = append(keys, ref[idx+1:])
+		return []string{ref, ref[idx+1:]}
 	}
-	return keys
+	return []string{ref}
 }
 
 func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
 		}
 	}
 	return ""
 }
 
-func printECSFlushPlan(out io.Writer, clusters []ecsFlushCluster, services []ecsFlushService, tasks []ecsFlushTask, taskDefinitions []ecsFlushTaskDefinition) error {
-	if len(clusters) > 0 {
-		if _, err := fmt.Fprintln(out, "ECS Clusters:"); err != nil {
-			return err
-		}
-		for _, cluster := range clusters {
-			if _, err := fmt.Fprintf(out, "  - %s\n", ecsClusterName(cluster)); err != nil {
-				return err
-			}
-		}
-	}
-	if len(services) > 0 {
-		if _, err := fmt.Fprintln(out, "ECS Services:"); err != nil {
-			return err
-		}
-		for _, service := range services {
-			if _, err := fmt.Fprintf(out, "  - %s\n", ecsServiceName(service)); err != nil {
-				return err
-			}
-		}
-	}
-	if len(tasks) > 0 {
-		if _, err := fmt.Fprintln(out, "ECS Tasks:"); err != nil {
-			return err
-		}
-		for _, task := range tasks {
-			if _, err := fmt.Fprintf(out, "  - %s\n", ecsTaskRef(task)); err != nil {
-				return err
-			}
-		}
-	}
-	if len(taskDefinitions) > 0 {
-		if _, err := fmt.Fprintln(out, "ECS Task Definitions:"); err != nil {
-			return err
-		}
-		for _, td := range taskDefinitions {
-			if _, err := fmt.Fprintf(out, "  - %s\n", ecsTaskDefinitionRef(td)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func printFlushPlan(out io.Writer, gateways []struct {
-	APIID   string
-	Name    string
-	Tags    map[string]string
-	Version string
-}, functions []struct {
-	Name string
-	Tags map[string]string
-}, queues []struct {
-	Name string
-	URL  string
-	Tags map[string]string
-}, topics []struct {
-	Name string
-	Arn  string
-	Tags map[string]string
-}, subscriptions []struct {
-	SubscriptionArn string
-	TopicArn        string
-	TopicName       string
-	Protocol        string
-	Endpoint        string
-}, secrets []struct {
-	Name string
-	Tags map[string]string
-}, mappings []struct {
-	UUID         string
-	QueueName    string
-	FunctionName string
-}, eventBridgeRules []eventBridgeFlushRule, eventBuses []eventBridgeFlushBus, notificationBuckets []struct {
-	Name      string
-	Objects   int
-	TotalSize int64
-}, buckets []struct {
-	Name      string
-	Objects   int
-	TotalSize int64
-}) error {
-	if len(gateways) > 0 {
-		if _, err := fmt.Fprintln(out, "API Gateways:"); err != nil {
-			return err
-		}
-		for _, api := range gateways {
-			if _, err := fmt.Fprintf(out, "  - %s (%s)\n", api.Name, api.APIID); err != nil {
-				return err
-			}
-		}
-	}
-	if len(functions) > 0 {
-		if _, err := fmt.Fprintln(out, "Lambda Functions:"); err != nil {
-			return err
-		}
-		for _, fn := range functions {
-			if _, err := fmt.Fprintf(out, "  - %s\n", fn.Name); err != nil {
-				return err
-			}
-		}
-	}
-	if len(queues) > 0 {
-		if _, err := fmt.Fprintln(out, "SQS Queues:"); err != nil {
-			return err
-		}
-		for _, queue := range queues {
-			if _, err := fmt.Fprintf(out, "  - %s\n", queue.Name); err != nil {
-				return err
-			}
-		}
-	}
-	if len(topics) > 0 {
-		if _, err := fmt.Fprintln(out, "SNS Topics:"); err != nil {
-			return err
-		}
-		for _, topic := range topics {
-			if _, err := fmt.Fprintf(out, "  - %s\n", topic.Name); err != nil {
-				return err
-			}
-		}
-	}
-	if len(subscriptions) > 0 {
-		if _, err := fmt.Fprintln(out, "SNS Subscriptions:"); err != nil {
-			return err
-		}
-		for _, sub := range subscriptions {
-			if _, err := fmt.Fprintf(out, "  - %s (%s -> %s)\n", sub.SubscriptionArn, sub.Protocol, sub.Endpoint); err != nil {
-				return err
-			}
-		}
-	}
-	if len(secrets) > 0 {
-		if _, err := fmt.Fprintln(out, "Secrets:"); err != nil {
-			return err
-		}
-		for _, secret := range secrets {
-			if _, err := fmt.Fprintf(out, "  - %s\n", secret.Name); err != nil {
-				return err
-			}
-		}
-	}
-	if len(mappings) > 0 {
-		if _, err := fmt.Fprintln(out, "Event Source Mappings:"); err != nil {
-			return err
-		}
-		for _, mapping := range mappings {
-			if _, err := fmt.Fprintf(out, "  - %s (%s -> %s)\n", mapping.UUID, mapping.QueueName, mapping.FunctionName); err != nil {
-				return err
-			}
-		}
-	}
-	if len(eventBridgeRules) > 0 {
-		if _, err := fmt.Fprintln(out, "EventBridge Rules:"); err != nil {
-			return err
-		}
-		for _, rule := range eventBridgeRules {
-			if _, err := fmt.Fprintf(out, "  - %s (%d targets)\n", eventBridgeRuleLabel(rule), len(rule.Targets)); err != nil {
-				return err
-			}
-		}
-	}
-	if len(eventBuses) > 0 {
-		if _, err := fmt.Fprintln(out, "EventBridge Buses:"); err != nil {
-			return err
-		}
-		for _, bus := range eventBuses {
-			if _, err := fmt.Fprintf(out, "  - %s\n", bus.Name); err != nil {
-				return err
-			}
-		}
-	}
-	if len(notificationBuckets) > 0 {
-		if _, err := fmt.Fprintln(out, "S3 Trigger Configs:"); err != nil {
-			return err
-		}
-		for _, bucket := range notificationBuckets {
-			if _, err := fmt.Fprintf(out, "  - %s\n", bucket.Name); err != nil {
-				return err
-			}
-		}
-	}
-	if len(buckets) > 0 {
-		if _, err := fmt.Fprintln(out, "S3 Buckets:"); err != nil {
-			return err
-		}
-		for _, bucket := range buckets {
-			if _, err := fmt.Fprintf(out, "  - %s (%d objects, %d bytes)\n", bucket.Name, bucket.Objects, bucket.TotalSize); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func filterGateways(items []struct {
-	APIID   string            `json:"apiId"`
-	Name    string            `json:"name"`
-	Tags    map[string]string `json:"tags"`
-	Version string            `json:"version"`
-}, query, group string) []struct {
-	APIID   string
-	Name    string
-	Tags    map[string]string
-	Version string
-} {
-	var out []struct {
-		APIID   string
-		Name    string
-		Tags    map[string]string
-		Version string
-	}
-	for _, item := range items {
-		if matchesTagSelector(item.Tags, query) && matchesGroupName(item.Name, group) {
-			out = append(out, struct {
-				APIID   string
-				Name    string
-				Tags    map[string]string
-				Version string
-			}{APIID: item.APIID, Name: item.Name, Tags: item.Tags, Version: item.Version})
-		}
-	}
-	return out
-}
-
-func filterFunctions(items []struct {
-	Name string            `json:"name"`
-	Tags map[string]string `json:"tags"`
-}, query, group string) []struct {
-	Name string
-	Tags map[string]string
-} {
-	var out []struct {
-		Name string
-		Tags map[string]string
-	}
-	for _, item := range items {
-		if matchesTagSelector(item.Tags, query) && matchesGroupName(item.Name, group) {
-			out = append(out, struct {
-				Name string
-				Tags map[string]string
-			}{Name: item.Name, Tags: item.Tags})
-		}
-	}
-	return out
-}
-
-func filterQueues(items []struct {
-	Name string            `json:"name"`
-	URL  string            `json:"url"`
-	Tags map[string]string `json:"tags"`
-}, query, group string) []struct {
-	Name string
-	URL  string
-	Tags map[string]string
-} {
-	var out []struct {
-		Name string
-		URL  string
-		Tags map[string]string
-	}
-	for _, item := range items {
-		if matchesTagSelector(item.Tags, query) && matchesGroupName(item.Name, group) {
-			out = append(out, struct {
-				Name string
-				URL  string
-				Tags map[string]string
-			}{Name: item.Name, URL: item.URL, Tags: item.Tags})
-		}
-	}
-	return out
-}
-
-func filterTopics(items []struct {
-	Name string            `json:"name"`
-	Arn  string            `json:"arn"`
-	Tags map[string]string `json:"tags"`
-}, query, group string) []struct {
-	Name string
-	Arn  string
-	Tags map[string]string
-} {
-	var out []struct {
-		Name string
-		Arn  string
-		Tags map[string]string
-	}
-	for _, item := range items {
-		if matchesTagSelector(item.Tags, query) && matchesGroupName(item.Name, group) {
-			out = append(out, struct {
-				Name string
-				Arn  string
-				Tags map[string]string
-			}{Name: item.Name, Arn: item.Arn, Tags: item.Tags})
-		}
-	}
-	return out
-}
-
-func filterSubscriptions(items []struct {
-	SubscriptionArn string `json:"subscriptionArn"`
-	TopicArn        string `json:"topicArn"`
-	TopicName       string `json:"topicName"`
-	Protocol        string `json:"protocol"`
-	Endpoint        string `json:"endpoint"`
-}, narrow bool, topics []struct {
-	Name string
-	Arn  string
-	Tags map[string]string
-}, queues []struct {
-	Name string
-	URL  string
-	Tags map[string]string
-}, functions []struct {
-	Name string
-	Tags map[string]string
-}) []struct {
-	SubscriptionArn string
-	TopicArn        string
-	TopicName       string
-	Protocol        string
-	Endpoint        string
-} {
-	var out []struct {
-		SubscriptionArn string
-		TopicArn        string
-		TopicName       string
-		Protocol        string
-		Endpoint        string
-	}
-
+func filterSubscriptions(items []flushSubscription, narrow bool, topics, queues, functions []flushNamed) []flushSubscription {
 	if !narrow {
-		for _, item := range items {
-			out = append(out, struct {
-				SubscriptionArn string
-				TopicArn        string
-				TopicName       string
-				Protocol        string
-				Endpoint        string
-			}{
-				SubscriptionArn: item.SubscriptionArn,
-				TopicArn:        item.TopicArn,
-				TopicName:       item.TopicName,
-				Protocol:        item.Protocol,
-				Endpoint:        item.Endpoint,
-			})
-		}
-		return out
+		return slices.Clone(items)
 	}
-
-	selectedTopics := make(map[string]struct{}, len(topics)*2)
-	for _, topic := range topics {
-		selectedTopics[topic.Arn] = struct{}{}
-		selectedTopics[topic.Name] = struct{}{}
+	selTopics := nameSet(topics)
+	for _, t := range topics {
+		selTopics[t.Arn] = true
 	}
-	selectedQueues := make(map[string]struct{}, len(queues))
-	for _, queue := range queues {
-		selectedQueues[queue.Name] = struct{}{}
-	}
-	selectedFunctions := make(map[string]struct{}, len(functions))
-	for _, fn := range functions {
-		selectedFunctions[fn.Name] = struct{}{}
-	}
-
-	for _, item := range items {
-		_, topicMatchArn := selectedTopics[item.TopicArn]
-		_, topicMatchName := selectedTopics[item.TopicName]
-		_, queueMatch := selectedQueues[queueNameFromEndpoint(item.Endpoint)]
-		_, fnMatch := selectedFunctions[normalizeLambdaRef(item.Endpoint)]
-		if topicMatchArn || topicMatchName || queueMatch || fnMatch {
-			out = append(out, struct {
-				SubscriptionArn string
-				TopicArn        string
-				TopicName       string
-				Protocol        string
-				Endpoint        string
-			}{
-				SubscriptionArn: item.SubscriptionArn,
-				TopicArn:        item.TopicArn,
-				TopicName:       item.TopicName,
-				Protocol:        item.Protocol,
-				Endpoint:        item.Endpoint,
-			})
-		}
-	}
-	return out
+	selQueues, selFns := nameSet(queues), nameSet(functions)
+	return filterSlice(items, func(s flushSubscription) bool {
+		return selTopics[s.TopicArn] || selTopics[s.TopicName] ||
+			selQueues[queueNameFromEndpoint(s.Endpoint)] || selFns[normalizeLambdaRef(s.Endpoint)]
+	})
 }
 
-func filterSecrets(items []struct {
-	Name string            `json:"name"`
-	Tags map[string]string `json:"tags"`
-}, query, group string) []struct {
-	Name string
-	Tags map[string]string
-} {
-	var out []struct {
-		Name string
-		Tags map[string]string
+func filterEventSourceMappings(items []flushMapping, narrow bool, queues, functions, allQueues, allFunctions []flushNamed) []flushMapping {
+	if !narrow {
+		return slices.Clone(items)
 	}
-	for _, item := range items {
-		if matchesTagSelector(item.Tags, query) && matchesGroupName(item.Name, group) {
-			out = append(out, struct {
-				Name string
-				Tags map[string]string
-			}{Name: item.Name, Tags: item.Tags})
-		}
+	selQueues, selFns, existQueues, existFns := nameSet(queues), nameSet(functions), nameSet(allQueues), nameSet(allFunctions)
+	for _, fn := range allFunctions {
+		existFns[normalizeLambdaRef(fn.Name)] = true
 	}
-	return out
+	return filterSlice(items, func(m flushMapping) bool {
+		norm := normalizeLambdaRef(m.FunctionName)
+		return selQueues[m.QueueName] || selFns[m.FunctionName] || selFns[norm] || !existQueues[m.QueueName] || !existFns[norm]
+	})
 }
 
-func filterStateMachines(items []struct {
-	Name string            `json:"name"`
-	Arn  string            `json:"arn"`
-	Tags map[string]string `json:"tags"`
-}, query, group string) []struct {
-	Name string
-	Arn  string
-	Tags map[string]string
-} {
-	var out []struct {
-		Name string
-		Arn  string
-		Tags map[string]string
+func eventBridgeRuleLabel(r eventBridgeFlushRule) string {
+	if r.EventBusName == "" || r.EventBusName == "default" {
+		return r.Name
 	}
-	for _, item := range items {
-		if matchesTagSelector(item.Tags, query) && matchesGroupName(item.Name, group) {
-			out = append(out, struct {
-				Name string
-				Arn  string
-				Tags map[string]string
-			}{Name: item.Name, Arn: item.Arn, Tags: item.Tags})
-		}
-	}
-	return out
+	return r.EventBusName + "/" + r.Name
 }
 
-func filterBuckets(items []struct {
-	Name             string `json:"name"`
-	Objects          int    `json:"objects"`
-	TotalSize        int64  `json:"totalSize"`
-	HasNotifications bool   `json:"hasNotifications"`
-}, query, group string) []struct {
-	Name      string
-	Objects   int
-	TotalSize int64
-} {
-	var out []struct {
-		Name      string
-		Objects   int
-		TotalSize int64
+func filterEventBridgeRules(items []eventBridgeFlushRule, narrow bool, functions, queues, buses []flushNamed) []eventBridgeFlushRule {
+	if !narrow {
+		return slices.Clone(items)
 	}
-	for _, item := range items {
-		if matchesBucketSelector(item.Name, query) && matchesGroupName(item.Name, group) {
-			out = append(out, struct {
-				Name      string
-				Objects   int
-				TotalSize int64
-			}{Name: item.Name, Objects: item.Objects, TotalSize: item.TotalSize})
+	fnNames, qNames, busNames := nameSet(functions), nameSet(queues), nameSet(buses)
+	return filterSlice(items, func(r eventBridgeFlushRule) bool {
+		if busNames[r.EventBusName] {
+			return true
+		}
+		return slices.ContainsFunc(r.Targets, func(t eventBridgeFlushTarget) bool {
+			if qName, ok := sqsQueueNameFromTargetARN(t.Arn); ok {
+				return qNames[qName]
+			}
+			return fnNames[normalizeLambdaRef(t.Arn)]
+		})
+	})
+}
+
+type flushedKMSUsers map[string]bool
+
+func (f flushedKMSUsers) add(kind string, names ...string) {
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" {
+			f[strings.ToLower(kind+":"+name)] = true
 		}
 	}
-	return out
+}
+
+func (f flushedKMSUsers) has(ref kmsFlushKeyRef) bool {
+	return f[strings.ToLower(ref.Kind+":"+strings.TrimSpace(ref.Name))] ||
+		(ref.ID != "" && f[strings.ToLower(ref.Kind+":"+strings.TrimSpace(ref.ID))])
+}
+
+func selectKMSFlushKeys(keys []kmsFlushKey, narrow bool, query, group string, flushed flushedKMSUsers) []kmsFlushKey {
+	return filterSlice(keys, func(k kmsFlushKey) bool {
+		if !strings.EqualFold(k.Manager, "CUSTOMER") || strings.EqualFold(k.State, "PendingDeletion") {
+			return false
+		}
+		if slices.ContainsFunc(k.UsedBy, func(r kmsFlushKeyRef) bool { return !flushed.has(r) }) {
+			return false
+		}
+		return !(narrow && len(k.UsedBy) == 0 && !matchesKMSKey(k, query, group))
+	})
+}
+
+func matchesKMSKey(key kmsFlushKey, query, group string) bool {
+	var names []string
+	for _, name := range append(slices.Clone(key.Aliases), key.Description) {
+		if name = strings.TrimSpace(strings.TrimPrefix(name, "alias/")); name != "" {
+			names = append(names, name)
+		}
+	}
+	if strings.TrimSpace(group) != "" && !slices.ContainsFunc(names, func(n string) bool { return matchesGroupName(n, group) }) {
+		return false
+	}
+	if strings.TrimSpace(query) == "" || matchesTagSelector(key.Tags, query) {
+		return true
+	}
+	return slices.ContainsFunc(names, func(n string) bool { return matchesBucketSelector(n, query) })
+}
+
+func kmsKeyLabel(k kmsFlushKey) string {
+	if len(k.Aliases) > 0 {
+		return fmt.Sprintf("%s (%s)", k.ID, strings.Join(k.Aliases, ", "))
+	}
+	return k.ID
 }
 
 func matchesBucketSelector(name, query string) bool {
-	nameLower := strings.ToLower(strings.TrimSpace(name))
-	normalized := strings.ToLower(strings.TrimSpace(query))
-	if normalized == "" {
+	nameLower, norm := strings.ToLower(strings.TrimSpace(name)), strings.ToLower(strings.TrimSpace(query))
+	if norm == "" || strings.Contains(nameLower, norm) {
 		return true
 	}
-	if strings.Contains(nameLower, normalized) {
-		return true
-	}
-	if key, value, ok := splitTagSelector(normalized); ok {
-		if key != "" && strings.Contains(nameLower, key) {
-			return true
-		}
-		if value != "" && strings.Contains(nameLower, value) {
-			return true
-		}
-	}
-	return false
+	key, val, ok := splitTagSelector(norm)
+	return ok && ((key != "" && strings.Contains(nameLower, key)) || (val != "" && strings.Contains(nameLower, val)))
 }
 
 func splitTagSelector(query string) (key, value string, ok bool) {
 	query = strings.TrimSpace(query)
-	if query == "" {
-		return "", "", false
-	}
-	var sep string
-	if strings.Contains(query, ":") {
-		sep = ":"
-	} else if strings.Contains(query, "=") {
-		sep = "="
-	}
-	if sep == "" {
-		return "", "", false
-	}
-	parts := strings.SplitN(query, sep, 2)
-	if len(parts) != 2 {
-		return "", "", false
-	}
-	key = strings.TrimSpace(parts[0])
-	value = strings.TrimSpace(parts[1])
-	ok = key != "" || value != ""
-	return
-}
-
-func filterEventSourceMappings(items []struct {
-	UUID         string `json:"uuid"`
-	QueueName    string `json:"queueName"`
-	FunctionName string `json:"functionName"`
-}, narrow bool, queues []struct {
-	Name string
-	URL  string
-	Tags map[string]string
-}, functions []struct {
-	Name string
-	Tags map[string]string
-}, allQueueNames map[string]struct{}, allFunctionNames map[string]struct{}) []struct {
-	UUID         string
-	QueueName    string
-	FunctionName string
-} {
-	var out []struct {
-		UUID         string
-		QueueName    string
-		FunctionName string
-	}
-
-	// Without a tag filter, flush all mappings.
-	if !narrow {
-		for _, item := range items {
-			out = append(out, struct {
-				UUID         string
-				QueueName    string
-				FunctionName string
-			}{
-				UUID:         item.UUID,
-				QueueName:    item.QueueName,
-				FunctionName: item.FunctionName,
-			})
-		}
-		return out
-	}
-
-	// With a tag filter, mappings are selected when attached to a selected
-	// queue or function. Event source mappings are currently untagged.
-	//
-	// Additionally include orphaned mappings (missing queue/function in the
-	// current overview) so flush can clean stale pollers after partial deletes.
-	queueNames := make(map[string]struct{}, len(queues))
-	for _, queue := range queues {
-		queueNames[queue.Name] = struct{}{}
-	}
-	functionNames := make(map[string]struct{}, len(functions))
-	for _, fn := range functions {
-		functionNames[fn.Name] = struct{}{}
-	}
-
-	for _, item := range items {
-		_, queueMatch := queueNames[item.QueueName]
-
-		normalizedFunctionName := normalizeLambdaRef(item.FunctionName)
-		_, functionMatch := functionNames[item.FunctionName]
-		if !functionMatch {
-			_, functionMatch = functionNames[normalizedFunctionName]
-		}
-
-		_, queueExists := allQueueNames[item.QueueName]
-		_, functionExists := allFunctionNames[normalizedFunctionName]
-		orphaned := !queueExists || !functionExists
-
-		if queueMatch || functionMatch || orphaned {
-			out = append(out, struct {
-				UUID         string
-				QueueName    string
-				FunctionName string
-			}{
-				UUID:         item.UUID,
-				QueueName:    item.QueueName,
-				FunctionName: item.FunctionName,
-			})
+	for _, sep := range []string{":", "="} {
+		if k, v, found := strings.Cut(query, sep); found {
+			key, value = strings.TrimSpace(k), strings.TrimSpace(v)
+			return key, value, key != "" || value != ""
 		}
 	}
-
-	return out
+	return "", "", false
 }
 
-type eventBridgeFlushTarget struct {
-	ID  string `json:"id"`
-	Arn string `json:"arn"`
-}
-
-type eventBridgeFlushRule struct {
-	Name         string                   `json:"name"`
-	EventBusName string                   `json:"eventBusName"`
-	Targets      []eventBridgeFlushTarget `json:"targets"`
-}
-
-type eventBridgeFlushBus struct {
-	Name string            `json:"name"`
-	Tags map[string]string `json:"tags"`
-}
-
-func eventBridgeRuleLabel(rule eventBridgeFlushRule) string {
-	if rule.EventBusName == "" || rule.EventBusName == "default" {
-		return rule.Name
-	}
-	return rule.EventBusName + "/" + rule.Name
-}
-
-// filterEventBuses selects custom event buses: all of them without a
-// selector, otherwise those whose tags and name match it.
-func filterEventBuses(items []eventBridgeFlushBus, narrow bool, query, group string) []eventBridgeFlushBus {
-	var out []eventBridgeFlushBus
-	for _, bus := range items {
-		if bus.Name == "" || bus.Name == "default" {
-			continue
-		}
-		if narrow && !(matchesTagSelector(bus.Tags, query) && matchesGroupName(bus.Name, group)) {
-			continue
-		}
-		out = append(out, bus)
-	}
-	return out
-}
-
-func filterEventBridgeRules(items []eventBridgeFlushRule, narrow bool, functions []struct {
-	Name string
-	Tags map[string]string
-}, queues []struct {
-	Name string
-	URL  string
-	Tags map[string]string
-}, buses []eventBridgeFlushBus) []eventBridgeFlushRule {
-	// Without tag filters, flush all rules.
-	if !narrow {
-		return append([]eventBridgeFlushRule(nil), items...)
-	}
-
-	// With tag filters, EventBridge rules are selected when they live on a
-	// selected event bus, or when at least one target points to a filtered
-	// Lambda function or SQS queue (rules are currently untagged). Matching
-	// queue targets keeps a rule from outliving the queue it delivers to.
-	functionNames := make(map[string]struct{}, len(functions))
-	for _, fn := range functions {
-		functionNames[fn.Name] = struct{}{}
-	}
-	queueNames := make(map[string]struct{}, len(queues))
-	for _, queue := range queues {
-		queueNames[queue.Name] = struct{}{}
-	}
-	busNames := make(map[string]struct{}, len(buses))
-	for _, bus := range buses {
-		busNames[bus.Name] = struct{}{}
-	}
-	var out []eventBridgeFlushRule
-	for _, item := range items {
-		_, matched := busNames[item.EventBusName]
-		for _, target := range item.Targets {
-			if matched {
-				break
-			}
-			if queueName, ok := sqsQueueNameFromTargetARN(target.Arn); ok {
-				_, matched = queueNames[queueName]
-				continue
-			}
-			_, matched = functionNames[normalizeLambdaRef(target.Arn)]
-		}
-		if matched {
-			out = append(out, item)
-		}
-	}
-	return out
-}
-
-// matchesGroupName reports whether a resource name matches the --group filter
-// (case-insensitive substring). An empty group matches everything.
 func matchesGroupName(name, group string) bool {
 	group = strings.TrimSpace(strings.ToLower(group))
-	if group == "" {
-		return true
-	}
-	return strings.Contains(strings.ToLower(name), group)
+	return group == "" || strings.Contains(strings.ToLower(name), group)
 }
 
-// flushSelectorDescription renders a short human description of the active
-// tag/group selectors for status messages.
 func flushSelectorDescription(opts flushOptions) string {
 	var parts []string
 	if strings.TrimSpace(opts.TagFilter) != "" {
@@ -1634,448 +863,31 @@ func flushSelectorDescription(opts flushOptions) string {
 }
 
 func matchesTagSelector(tags map[string]string, query string) bool {
-	normalized := strings.TrimSpace(strings.ToLower(query))
-	if normalized == "" {
+	norm := strings.TrimSpace(strings.ToLower(query))
+	if norm == "" {
 		return true
 	}
 	if len(tags) == 0 {
 		return false
 	}
-
-	pairSeparator := ""
-	switch {
-	case strings.Contains(normalized, ":"):
-		pairSeparator = ":"
-	case strings.Contains(normalized, "="):
-		pairSeparator = "="
-	}
-
-	if pairSeparator != "" {
-		parts := strings.Split(normalized, pairSeparator)
-		keyQuery := strings.TrimSpace(parts[0])
-		valueQuery := strings.TrimSpace(strings.Join(parts[1:], pairSeparator))
-		for key, value := range tags {
-			keyLower := strings.ToLower(key)
-			valueLower := strings.ToLower(value)
-			if keyQuery != "" && !strings.Contains(keyLower, keyQuery) {
-				continue
+	if keyQuery, valQuery, ok := splitTagSelector(norm); ok {
+		for k, v := range tags {
+			if (keyQuery == "" || strings.Contains(strings.ToLower(k), keyQuery)) &&
+				(valQuery == "" || strings.Contains(strings.ToLower(v), valQuery)) {
+				return true
 			}
-			if valueQuery != "" && !strings.Contains(valueLower, valueQuery) {
-				continue
-			}
-			return true
 		}
 		return false
 	}
-
-	for key, value := range tags {
-		keyLower := strings.ToLower(key)
-		valueLower := strings.ToLower(value)
-		if strings.Contains(keyLower, normalized) ||
-			strings.Contains(valueLower, normalized) ||
-			strings.Contains(keyLower+":"+valueLower, normalized) {
+	for k, v := range tags {
+		kl, vl := strings.ToLower(k), strings.ToLower(v)
+		if strings.Contains(kl, norm) || strings.Contains(vl, norm) || strings.Contains(kl+":"+vl, norm) {
 			return true
 		}
 	}
 	return false
 }
 
-func deleteAPIGateway(endpoint, apiID, version string) error {
-	path := "/v2/apis/" + apiID
-	if version == "v1" {
-		path = "/restapis/" + apiID
-	}
-	req, err := http.NewRequest(http.MethodDelete, endpoint+path, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("error (%d): %s", resp.StatusCode, string(body))
-	}
-	return nil
-}
-
-func deleteFunction(endpoint, name string) error {
-	req, err := http.NewRequest(http.MethodDelete, endpoint+"/2015-03-31/functions/"+name, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("error (%d): %s", resp.StatusCode, string(body))
-	}
-	return nil
-}
-
-func deleteQueue(queueURL string) error {
-	form := url.Values{
-		"Action":   {"DeleteQueue"},
-		"QueueUrl": {queueURL},
-	}
-	req, err := http.NewRequest(http.MethodPost, queueURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-
-	// Deleting a queue should be idempotent for flush purposes.
-	// If the queue already disappeared, continue as success.
-	if resp.StatusCode == http.StatusBadRequest {
-		bodyText := string(body)
-		if strings.Contains(bodyText, "AWS.SimpleQueueService.NonExistentQueue") ||
-			strings.Contains(bodyText, "QueueDoesNotExist") {
-			return nil
-		}
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("error (%d): %s", resp.StatusCode, string(body))
-	}
-	return nil
-}
-
-func deleteSNSSubscription(endpoint, subscriptionArn string) error {
-	form := url.Values{
-		"Action":          {"Unsubscribe"},
-		"SubscriptionArn": {subscriptionArn},
-	}
-	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-
-	// Treat missing subscriptions as success so flush can proceed idempotently.
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
-		bodyText := string(body)
-		if strings.Contains(bodyText, "NotFound") ||
-			strings.Contains(bodyText, "InvalidParameter") ||
-			strings.Contains(bodyText, "InvalidParameterValue") ||
-			strings.Contains(bodyText, "does not exist") {
-			return nil
-		}
-	}
-
-	return fmt.Errorf("error (%d): %s", resp.StatusCode, string(body))
-}
-
-func deleteSNSTopic(endpoint, topicArn string) error {
-	form := url.Values{
-		"Action":   {"DeleteTopic"},
-		"TopicArn": {topicArn},
-	}
-	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-
-	// Treat missing topics as success so flush remains resilient after partial applies.
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
-		bodyText := string(body)
-		if strings.Contains(bodyText, "NotFound") ||
-			strings.Contains(bodyText, "InvalidParameter") ||
-			strings.Contains(bodyText, "InvalidParameterValue") ||
-			strings.Contains(bodyText, "does not exist") {
-			return nil
-		}
-	}
-
-	return fmt.Errorf("error (%d): %s", resp.StatusCode, string(body))
-}
-
-func deleteSecret(endpoint, name string) error {
-	body, _ := json.Marshal(map[string]any{
-		"SecretId":                   name,
-		"ForceDeleteWithoutRecovery": true,
-	})
-	req, err := http.NewRequest(http.MethodPost, endpoint+"/", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-	req.Header.Set("X-Amz-Target", "secretsmanager.DeleteSecret")
-
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("error (%d): %s", resp.StatusCode, string(respBody))
-	}
-	return nil
-}
-
-func deleteEventSourceMapping(endpoint, uuid string) error {
-	req, err := http.NewRequest(http.MethodDelete, endpoint+"/2015-03-31/event-source-mappings/"+uuid, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("error (%d): %s", resp.StatusCode, string(body))
-	}
-	return nil
-}
-
-func removeEventBridgeTargets(endpoint, eventBusName, ruleName string, targets []eventBridgeFlushTarget) error {
-	if len(targets) == 0 {
-		return nil
-	}
-	ids := make([]string, 0, len(targets))
-	for _, target := range targets {
-		if strings.TrimSpace(target.ID) == "" {
-			continue
-		}
-		ids = append(ids, target.ID)
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-
-	request := map[string]any{
-		"Rule": ruleName,
-		"Ids":  ids,
-	}
-	if eventBusName != "" {
-		request["EventBusName"] = eventBusName
-	}
-	reqBody, _ := json.Marshal(request)
-	req, err := http.NewRequest(http.MethodPost, endpoint+"/", bytes.NewReader(reqBody))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-	req.Header.Set("X-Amz-Target", "AWSEvents.RemoveTargets")
-
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("error (%d): %s", resp.StatusCode, string(body))
-	}
-	return nil
-}
-
-func deleteEventBridgeRule(endpoint, eventBusName, ruleName string) error {
-	request := map[string]any{"Name": ruleName}
-	if eventBusName != "" {
-		request["EventBusName"] = eventBusName
-	}
-	return postEventBridge(endpoint, "DeleteRule", request)
-}
-
-func deleteEventBus(endpoint, name string) error {
-	return postEventBridge(endpoint, "DeleteEventBus", map[string]any{"Name": name})
-}
-
-func postEventBridge(endpoint, action string, request map[string]any) error {
-	reqBody, _ := json.Marshal(request)
-	req, err := http.NewRequest(http.MethodPost, endpoint+"/", bytes.NewReader(reqBody))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-	req.Header.Set("X-Amz-Target", "AWSEvents."+action)
-
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("error (%d): %s", resp.StatusCode, string(body))
-	}
-	return nil
-}
-
-func deleteStateMachine(endpoint, arn string) error {
-	reqBody, _ := json.Marshal(map[string]any{"stateMachineArn": arn})
-	req, err := http.NewRequest(http.MethodPost, endpoint+"/", bytes.NewReader(reqBody))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/x-amz-json-1.0")
-	req.Header.Set("X-Amz-Target", "AWSStepFunctions.DeleteStateMachine")
-
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-
-	// Idempotent: treat an already-deleted / unknown state machine as success.
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
-		bodyText := string(body)
-		if strings.Contains(bodyText, "StateMachineDoesNotExist") ||
-			strings.Contains(bodyText, "NotFound") ||
-			strings.Contains(bodyText, "does not exist") ||
-			strings.Contains(bodyText, "not found") {
-			return nil
-		}
-	}
-
-	return fmt.Errorf("error (%d): %s", resp.StatusCode, string(body))
-}
-
-const ecsFlushTargetPrefix = "AmazonEC2ContainerServiceV20141113."
-
-func callECSFlushAction(endpoint, action string, input any) ([]byte, int, error) {
-	body, err := json.Marshal(input)
-	if err != nil {
-		return nil, 0, err
-	}
-	req, err := http.NewRequest(http.MethodPost, endpoint+"/", bytes.NewReader(body))
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Header.Set("Content-Type", "application/x-amz-json-1.1")
-	req.Header.Set("X-Amz-Target", ecsFlushTargetPrefix+action)
-
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-
-	responseBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return responseBody, resp.StatusCode, fmt.Errorf("error (%d): %s", resp.StatusCode, string(responseBody))
-	}
-	return responseBody, resp.StatusCode, nil
-}
-
-func stopECSTask(endpoint, cluster, task string) error {
-	body, status, err := callECSFlushAction(endpoint, "StopTask", map[string]string{
-		"Cluster": cluster,
-		"Task":    task,
-		"Reason":  "tarn flush",
-	})
-	if err != nil && isMissingECSResource(status, body) {
-		return nil
-	}
-	return err
-}
-
-func deleteECSService(endpoint, cluster, service string) error {
-	body, status, err := callECSFlushAction(endpoint, "DeleteService", map[string]any{
-		"Cluster": cluster,
-		"Service": service,
-		"Force":   true,
-	})
-	if err != nil && isMissingECSResource(status, body) {
-		return nil
-	}
-	return err
-}
-
-func deregisterECSTaskDefinition(endpoint, taskDefinition string) error {
-	body, status, err := callECSFlushAction(endpoint, "DeregisterTaskDefinition", map[string]string{
-		"TaskDefinition": taskDefinition,
-	})
-	if err != nil && isMissingECSResource(status, body) {
-		return nil
-	}
-	return err
-}
-
-func deleteECSCluster(endpoint, cluster string) error {
-	body, status, err := callECSFlushAction(endpoint, "DeleteCluster", map[string]string{
-		"Cluster": cluster,
-	})
-	if err != nil && isMissingECSResource(status, body) {
-		return nil
-	}
-	return err
-}
-
-func isMissingECSResource(status int, body []byte) bool {
-	if status != http.StatusBadRequest && status != http.StatusNotFound {
-		return false
-	}
-	message := strings.ToLower(string(body))
-	for _, marker := range []string{
-		"not found",
-		"does not exist",
-		"resourcenotfound",
-		"clusternotfound",
-		"servicenotfound",
-		"tasknotfound",
-	} {
-		if strings.Contains(message, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-// sqsQueueNameFromTargetARN returns the queue name of an SQS queue ARN
-// (arn:aws:sqs:<region>:<account>:<name>).
 func sqsQueueNameFromTargetARN(arn string) (string, bool) {
 	parts := strings.SplitN(strings.TrimSpace(arn), ":", 6)
 	if len(parts) != 6 || parts[0] != "arn" || parts[2] != "sqs" || parts[5] == "" {
@@ -2086,237 +898,241 @@ func sqsQueueNameFromTargetARN(arn string) (string, bool) {
 
 func normalizeLambdaRef(ref string) string {
 	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return ref
-	}
-
-	const marker = ":function:"
 	if !strings.HasPrefix(ref, "arn:") {
 		return ref
 	}
-	i := strings.Index(ref, marker)
-	if i == -1 {
-		return ref
-	}
-
-	name := ref[i+len(marker):]
-	if j := strings.IndexByte(name, ':'); j != -1 {
-		name = name[:j]
-	}
-	if name == "" {
-		return ref
-	}
-	return name
-}
-
-func queueNameFromEndpoint(endpoint string) string {
-	endpoint = strings.TrimSpace(endpoint)
-	if endpoint == "" {
-		return endpoint
-	}
-	if strings.HasPrefix(endpoint, "arn:aws:sqs:") {
-		parts := strings.Split(endpoint, ":")
-		if len(parts) > 0 {
-			return parts[len(parts)-1]
+	if _, rest, ok := strings.Cut(ref, ":function:"); ok {
+		if name, _, _ := strings.Cut(rest, ":"); name != "" {
+			return name
 		}
 	}
-	if idx := strings.LastIndex(endpoint, "/"); idx >= 0 && idx+1 < len(endpoint) {
-		return endpoint[idx+1:]
+	return ref
+}
+
+func queueNameFromEndpoint(ep string) string {
+	ep = strings.TrimSpace(ep)
+	if strings.HasPrefix(ep, "arn:aws:sqs:") {
+		if idx := strings.LastIndexByte(ep, ':'); idx >= 0 {
+			return ep[idx+1:]
+		}
 	}
-	return endpoint
+	if idx := strings.LastIndexByte(ep, '/'); idx >= 0 && idx+1 < len(ep) {
+		return ep[idx+1:]
+	}
+	return ep
 }
 
-type listBucketResult struct {
-	XMLName               xml.Name `xml:"ListBucketResult"`
-	IsTruncated           bool     `xml:"IsTruncated"`
-	NextContinuationToken string   `xml:"NextContinuationToken"`
-	Contents              []struct {
-		Key string `xml:"Key"`
-	} `xml:"Contents"`
+func flushHTTP(method, urlStr, contentType, target string, body io.Reader, okStatus int) ([]byte, int, error) {
+	req, err := http.NewRequest(method, urlStr, body)
+	if err != nil {
+		return nil, 0, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if target != "" {
+		req.Header.Set("X-Amz-Target", target)
+	}
+	resp, err := cliHTTPClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != okStatus {
+		return respBody, resp.StatusCode, fmt.Errorf("error (%d): %s", resp.StatusCode, string(respBody))
+	}
+	return respBody, resp.StatusCode, nil
 }
 
-type deleteObjectsRequest struct {
-	XMLName xml.Name `xml:"Delete"`
-	Objects []struct {
-		Key string `xml:"Key"`
-	} `xml:"Object"`
+func flushDelete(urlStr string) error {
+	_, _, err := flushHTTP(http.MethodDelete, urlStr, "", "", nil, http.StatusNoContent)
+	return err
+}
+
+func flushErrorMentions(body []byte, markers ...string) bool {
+	msg := strings.ToLower(string(body))
+	return slices.ContainsFunc(markers, func(m string) bool { return strings.Contains(msg, m) })
+}
+
+func isIgnorableStatus(status int) bool {
+	return status == http.StatusBadRequest || status == http.StatusNotFound
+}
+
+func flushForm(urlStr string, form url.Values, ignoreMarkers ...string) error {
+	body, status, err := flushHTTP(http.MethodPost, urlStr, "application/x-www-form-urlencoded", "", strings.NewReader(form.Encode()), http.StatusOK)
+	if err != nil && isIgnorableStatus(status) && flushErrorMentions(body, ignoreMarkers...) {
+		return nil
+	}
+	return err
+}
+
+func callFlushJSONAction(endpoint, contentType, target string, input any) ([]byte, int, error) {
+	body, err := json.Marshal(input)
+	if err != nil {
+		return nil, 0, err
+	}
+	return flushHTTP(http.MethodPost, endpoint+"/", contentType, target, bytes.NewReader(body), http.StatusOK)
+}
+
+func deleteQueue(queueURL string) error {
+	body, status, err := flushHTTP(http.MethodPost, queueURL, "application/x-www-form-urlencoded", "",
+		strings.NewReader(url.Values{"Action": {"DeleteQueue"}, "QueueUrl": {queueURL}}.Encode()), http.StatusOK)
+	if err != nil && status == http.StatusBadRequest && flushErrorMentions(body, "aws.simplequeueservice.nonexistentqueue", "queuedoesnotexist") {
+		return nil
+	}
+	return err
+}
+
+func removeEventBridgeTargets(endpoint, busName, ruleName string, targets []eventBridgeFlushTarget) error {
+	var ids []string
+	for _, t := range targets {
+		if strings.TrimSpace(t.ID) != "" {
+			ids = append(ids, t.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	req := map[string]any{"Rule": ruleName, "Ids": ids}
+	if busName != "" {
+		req["EventBusName"] = busName
+	}
+	_, _, err := callFlushJSONAction(endpoint, "application/x-amz-json-1.1", "AWSEvents.RemoveTargets", req)
+	return err
+}
+
+func deleteStateMachine(endpoint, arn string) error {
+	body, status, err := callFlushJSONAction(endpoint, "application/x-amz-json-1.0", "AWSStepFunctions.DeleteStateMachine", map[string]any{"stateMachineArn": arn})
+	if err != nil && isIgnorableStatus(status) && flushErrorMentions(body, "statemachinedoesnotexist", "notfound", "does not exist", "not found") {
+		return nil
+	}
+	return err
+}
+
+func callECSAction(endpoint, action string, input any) error {
+	body, status, err := callFlushJSONAction(endpoint, "application/x-amz-json-1.1", ecsFlushTargetPrefix+action, input)
+	if err != nil && isIgnorableStatus(status) && flushErrorMentions(body, "not found", "does not exist", "resourcenotfound", "clusternotfound", "servicenotfound", "tasknotfound") {
+		return nil
+	}
+	return err
+}
+
+func deleteWithProtectionRetry(endpoint, ct, deleteTarget, updateTarget string, deleteIn, updateIn any, protectMarker string) error {
+	body, _, err := callFlushJSONAction(endpoint, ct, deleteTarget, deleteIn)
+	if err == nil || flushErrorMentions(body, "resourcenotfound") {
+		return nil
+	}
+	if !flushErrorMentions(body, protectMarker) {
+		return err
+	}
+	if _, _, err := callFlushJSONAction(endpoint, ct, updateTarget, updateIn); err != nil {
+		return fmt.Errorf("disable deletion protection: %w", err)
+	}
+	_, _, err = callFlushJSONAction(endpoint, ct, deleteTarget, deleteIn)
+	return err
+}
+
+func deleteCognitoPool(endpoint, poolID string) error {
+	return deleteWithProtectionRetry(endpoint, "application/x-amz-json-1.1",
+		"AWSCognitoIdentityProviderService.DeleteUserPool", "AWSCognitoIdentityProviderService.UpdateUserPool",
+		map[string]string{"UserPoolId": poolID}, map[string]string{"UserPoolId": poolID, "DeletionProtection": "INACTIVE"},
+		"deletion protection")
+}
+
+func deleteDynamoDBTable(endpoint, table string) error {
+	return deleteWithProtectionRetry(endpoint, "application/x-amz-json-1.0",
+		"DynamoDB_20120810.DeleteTable", "DynamoDB_20120810.UpdateTable",
+		map[string]string{"TableName": table}, map[string]any{"TableName": table, "DeletionProtectionEnabled": false},
+		"protected against deletion")
+}
+
+func scheduleKMSKeyDeletion(endpoint string, key kmsFlushKey) error {
+	for _, alias := range key.Aliases {
+		if !strings.HasPrefix(alias, "alias/") {
+			alias = "alias/" + alias
+		}
+		body, _, err := callFlushJSONAction(endpoint, "application/x-amz-json-1.1", "TrentService.DeleteAlias", map[string]string{"AliasName": alias})
+		if err != nil && !flushErrorMentions(body, "notfound") {
+			return fmt.Errorf("delete alias %s: %w", alias, err)
+		}
+	}
+	body, _, err := callFlushJSONAction(endpoint, "application/x-amz-json-1.1", "TrentService.ScheduleKeyDeletion", map[string]any{
+		"KeyId": key.ID, "PendingWindowInDays": kmsFlushPendingWindowDays,
+	})
+	if err != nil && flushErrorMentions(body, "notfound", "pending deletion") {
+		return nil
+	}
+	return err
 }
 
 func flushS3Bucket(endpoint, bucket string) error {
 	if err := clearS3BucketNotifications(endpoint, bucket); err != nil {
 		return err
 	}
-
-	keys, err := listAllBucketObjectKeys(endpoint, bucket)
-	if err != nil {
-		return err
-	}
-
-	for start := 0; start < len(keys); start += 1000 {
-		end := start + 1000
-		if end > len(keys) {
-			end = len(keys)
+	escaped := url.PathEscape(bucket)
+	var keys []string
+	for token := ""; ; {
+		q := url.Values{"max-keys": {"1000"}}
+		if token != "" {
+			q.Set("continuation-token", token)
 		}
-		if err := deleteBucketObjectBatch(endpoint, bucket, keys[start:end]); err != nil {
-			return err
-		}
-	}
-
-	return deleteS3Bucket(endpoint, bucket)
-}
-
-func clearS3BucketNotifications(endpoint, bucket string) error {
-	requestURL := endpoint + "/_s3/" + url.PathEscape(bucket) + "?notification"
-	req, err := http.NewRequest(http.MethodPut, requestURL, strings.NewReader(`<NotificationConfiguration/>`))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/xml")
-
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
-		bodyText := string(body)
-		if strings.Contains(bodyText, "NoSuchBucket") ||
-			strings.Contains(bodyText, "NotFound") ||
-			strings.Contains(bodyText, "does not exist") {
-			return nil
-		}
-	}
-
-	return fmt.Errorf("clear bucket notification error (%d): %s", resp.StatusCode, string(body))
-}
-
-func listAllBucketObjectKeys(endpoint, bucket string) ([]string, error) {
-	all := make([]string, 0)
-	token := ""
-
-	for {
-		page, err := listBucketObjectPage(endpoint, bucket, token)
+		body, status, err := flushHTTP(http.MethodGet, endpoint+"/_s3/"+escaped+"?"+q.Encode(), "", "", nil, http.StatusOK)
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("list bucket objects error (%d): %s", status, string(body))
+		}
+		var page struct {
+			XMLName               xml.Name `xml:"ListBucketResult"`
+			IsTruncated           bool     `xml:"IsTruncated"`
+			NextContinuationToken string   `xml:"NextContinuationToken"`
+			Contents              []struct {
+				Key string `xml:"Key"`
+			} `xml:"Contents"`
+		}
+		if err := xml.Unmarshal(body, &page); err != nil {
+			return fmt.Errorf("parse bucket object list: %w", err)
 		}
 		for _, item := range page.Contents {
-			all = append(all, item.Key)
+			keys = append(keys, item.Key)
 		}
 		if !page.IsTruncated || strings.TrimSpace(page.NextContinuationToken) == "" {
 			break
 		}
 		token = page.NextContinuationToken
 	}
-
-	return all, nil
+	for start := 0; start < len(keys); start += 1000 {
+		batch := keys[start:min(start+1000, len(keys))]
+		type delObj struct {
+			Key string `xml:"Key"`
+		}
+		reqBody := struct {
+			XMLName xml.Name `xml:"Delete"`
+			Objects []delObj `xml:"Object"`
+		}{Objects: make([]delObj, len(batch))}
+		for i, k := range batch {
+			reqBody.Objects[i] = delObj{Key: k}
+		}
+		payload, err := xml.Marshal(reqBody)
+		if err != nil {
+			return fmt.Errorf("marshal delete objects request: %w", err)
+		}
+		if body, status, err := flushHTTP(http.MethodPost, endpoint+"/_s3/"+escaped+"?delete", "application/xml", "", bytes.NewReader(payload), http.StatusOK); err != nil {
+			return fmt.Errorf("delete bucket objects error (%d): %s", status, string(body))
+		}
+	}
+	if body, status, err := flushHTTP(http.MethodDelete, endpoint+"/_s3/"+escaped, "", "", nil, http.StatusNoContent); err != nil {
+		return fmt.Errorf("delete bucket error (%d): %s", status, string(body))
+	}
+	return nil
 }
 
-func listBucketObjectPage(endpoint, bucket, continuationToken string) (*listBucketResult, error) {
-	query := url.Values{}
-	query.Set("max-keys", "1000")
-	if continuationToken != "" {
-		query.Set("continuation-token", continuationToken)
-	}
-
-	requestURL := endpoint + "/_s3/" + url.PathEscape(bucket)
-	if encoded := query.Encode(); encoded != "" {
-		requestURL += "?" + encoded
-	}
-
-	req, err := http.NewRequest(http.MethodGet, requestURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("list bucket objects error (%d): %s", resp.StatusCode, string(body))
-	}
-
-	var result listBucketResult
-	if err := xml.Unmarshal(body, &result); err != nil {
-		return nil, fmt.Errorf("parse bucket object list: %w", err)
-	}
-	return &result, nil
-}
-
-func deleteBucketObjectBatch(endpoint, bucket string, keys []string) error {
-	if len(keys) == 0 {
+func clearS3BucketNotifications(endpoint, bucket string) error {
+	body, status, err := flushHTTP(http.MethodPut, endpoint+"/_s3/"+url.PathEscape(bucket)+"?notification",
+		"application/xml", "", strings.NewReader(`<NotificationConfiguration/>`), http.StatusOK)
+	if err == nil || (isIgnorableStatus(status) && flushErrorMentions(body, "nosuchbucket", "notfound", "does not exist")) {
 		return nil
 	}
-
-	reqBody := deleteObjectsRequest{
-		Objects: make([]struct {
-			Key string `xml:"Key"`
-		}, len(keys)),
-	}
-	for i, key := range keys {
-		reqBody.Objects[i] = struct {
-			Key string `xml:"Key"`
-		}{Key: key}
-	}
-
-	payload, err := xml.Marshal(reqBody)
-	if err != nil {
-		return fmt.Errorf("marshal delete objects request: %w", err)
-	}
-
-	requestURL := endpoint + "/_s3/" + url.PathEscape(bucket) + "?delete"
-	req, err := http.NewRequest(http.MethodPost, requestURL, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/xml")
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("delete bucket objects error (%d): %s", resp.StatusCode, string(body))
-	}
-	return nil
-}
-
-func deleteS3Bucket(endpoint, bucket string) error {
-	req, err := http.NewRequest(http.MethodDelete, endpoint+"/_s3/"+url.PathEscape(bucket), nil)
-	if err != nil {
-		return err
-	}
-	resp, err := cliHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("delete bucket error (%d): %s", resp.StatusCode, string(body))
-	}
-	return nil
-}
-
-func resolveFlushAccountID(flagValue string) string {
-	if flagValue != "" {
-		return flagValue
-	}
-	if v := os.Getenv("TARN_ACCOUNT_ID"); v != "" {
-		return v
-	}
-	return "000000000000"
+	return fmt.Errorf("clear bucket notification error (%d): %s", status, string(body))
 }
 
 type accountRoundTripper struct {
@@ -2326,13 +1142,6 @@ type accountRoundTripper struct {
 
 func (t *accountRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
-	req.Header.Set("Authorization", fmt.Sprintf(
-		"AWS4-HMAC-SHA256 Credential=%s/20000101/us-east-1/tarn/aws4_request, SignedHeaders=host, Signature=0",
-		t.accountID,
-	))
+	common.SetAccountHeaderForAccount(req, t.accountID)
 	return t.base.RoundTrip(req)
-}
-
-func getCLIEndpoint(cmd *cobra.Command) string {
-	return common.Endpoint(cmd)
 }

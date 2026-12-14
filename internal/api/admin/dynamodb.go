@@ -1,14 +1,16 @@
 package admin
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/aircwo-systems/tarn/internal/api/awsproto"
 	dynamodbsvc "github.com/aircwo-systems/tarn/internal/dynamodb"
 	"github.com/aircwo-systems/tarn/pkg/types"
 )
@@ -118,22 +120,6 @@ type dynamoLambdaIntegration struct {
 	LogGroup     string `json:"logGroup,omitempty"`
 }
 
-type dynamoECSIntegration struct {
-	Kind              string `json:"kind"` // "service" | "task-definition"
-	Name              string `json:"name"`
-	Arn               string `json:"arn"`
-	ClusterArn        string `json:"clusterArn,omitempty"`
-	ClusterName       string `json:"clusterName,omitempty"`
-	TaskDefinitionArn string `json:"taskDefinitionArn"`
-	ContainerName     string `json:"containerName"`
-	EnvKey            string `json:"envKey"`
-	MatchType         string `json:"matchType"`
-	Status            string `json:"status"`
-	DesiredCount      int    `json:"desiredCount,omitempty"`
-	RunningCount      int    `json:"runningCount,omitempty"`
-	LogGroup          string `json:"logGroup,omitempty"`
-}
-
 type dynamoStepFunctionIntegration struct {
 	Name       string   `json:"name"`
 	Arn        string   `json:"arn"`
@@ -154,7 +140,7 @@ type dynamoKMSIntegration struct {
 type dynamoIntegrations struct {
 	Triggers      []dynamoTriggerIntegration      `json:"triggers"`
 	Lambdas       []dynamoLambdaIntegration       `json:"lambdas"`
-	ECS           []dynamoECSIntegration          `json:"ecs"`
+	ECS           []ecsRefIntegration             `json:"ecs"`
 	StepFunctions []dynamoStepFunctionIntegration `json:"stepFunctions"`
 	KMSKey        *dynamoKMSIntegration           `json:"kmsKey,omitempty"`
 }
@@ -190,191 +176,129 @@ type dynamoTableDetailResponse struct {
 	Integrations        dynamoIntegrations         `json:"integrations"`
 }
 
-// DynamoTableDetail returns schema, indexes, TTL, backups, stream shards, tags,
-// and deployed-infrastructure integrations for a single DynamoDB table.
+// DynamoTableDetail returns schema, indexes, TTL, backups, stream shards, tags, and integrations.
 func (h *Handler) DynamoTableDetail(w http.ResponseWriter, r *http.Request) {
 	name, ok := h.requireDynamoTable(w, r)
 	if !ok {
 		return
 	}
-
 	table, err := h.dynamodb.DescribeTable(name)
 	if err != nil {
 		writeDynamoError(w, err)
 		return
 	}
 
-	var resp dynamoTableDetailResponse
-	resp.Table.Name = table.TableName
-	resp.Table.Arn = table.TableArn
-	resp.Table.ID = table.TableId
-	resp.Table.Status = table.TableStatus
-	resp.Table.CreatedDate = formatUnixFloatRFC3339(table.CreationDateTime)
+	resp := dynamoTableDetailResponse{
+		TTL:                 dynamoTTLDetail{Status: "DISABLED"},
+		ContinuousBackups:   dynamoBackupsDetail{Status: "DISABLED", PointInTimeRecoveryStatus: "DISABLED"},
+		KinesisDestinations: []dynamoKinesisDestination{},
+		Tags:                map[string]string{},
+	}
+	t := &resp.Table
+	t.Name, t.Arn, t.ID, t.Status = table.TableName, table.TableArn, table.TableId, table.TableStatus
+	t.CreatedDate = formatUnixFloatRFC3339(table.CreationDateTime)
 	if table.BillingModeSummary != nil {
-		resp.Table.BillingMode = table.BillingModeSummary.BillingMode
+		t.BillingMode = table.BillingModeSummary.BillingMode
 	}
 	if table.TableClassSummary != nil {
-		resp.Table.TableClass = table.TableClassSummary.TableClass
+		t.TableClass = table.TableClassSummary.TableClass
 	}
-	resp.Table.ItemCount = table.ItemCount
-	resp.Table.TableSizeBytes = table.TableSizeBytes
-	resp.Table.DeletionProtectionEnabled = table.DeletionProtectionEnabled
-
-	resp.Table.AttributeDefinitions = make([]dynamoAttributeDefinition, 0, len(table.AttributeDefinitions))
+	t.ItemCount, t.TableSizeBytes, t.DeletionProtectionEnabled = table.ItemCount, table.TableSizeBytes, table.DeletionProtectionEnabled
+	t.AttributeDefinitions = make([]dynamoAttributeDefinition, 0, len(table.AttributeDefinitions))
 	for _, ad := range table.AttributeDefinitions {
-		resp.Table.AttributeDefinitions = append(resp.Table.AttributeDefinitions, dynamoAttributeDefinition{
-			AttributeName: ad.AttributeName,
-			AttributeType: ad.AttributeType,
-		})
+		t.AttributeDefinitions = append(t.AttributeDefinitions, dynamoAttributeDefinition{AttributeName: ad.AttributeName, AttributeType: ad.AttributeType})
 	}
-	resp.Table.KeySchema = toDynamoKeySchema(table.KeySchema)
-	if table.ProvisionedThroughput != nil {
-		resp.Table.ProvisionedThroughput = &dynamoThroughput{
-			ReadCapacityUnits:      table.ProvisionedThroughput.ReadCapacityUnits,
-			WriteCapacityUnits:     table.ProvisionedThroughput.WriteCapacityUnits,
-			NumberOfDecreasesToday: table.ProvisionedThroughput.NumberOfDecreasesToday,
-		}
-	}
-
-	resp.Table.LocalSecondaryIndexes = make([]dynamoLSIDetail, 0, len(table.LocalSecondaryIndexes))
+	t.KeySchema = toDynamoKeySchema(table.KeySchema)
+	t.ProvisionedThroughput = toDynamoThroughput(table.ProvisionedThroughput)
+	t.LocalSecondaryIndexes = make([]dynamoLSIDetail, 0, len(table.LocalSecondaryIndexes))
 	for _, lsi := range table.LocalSecondaryIndexes {
-		resp.Table.LocalSecondaryIndexes = append(resp.Table.LocalSecondaryIndexes, dynamoLSIDetail{
-			IndexName: lsi.IndexName,
-			IndexArn:  lsi.IndexArn,
-			KeySchema: toDynamoKeySchema(lsi.KeySchema),
-			Projection: dynamoProjection{
-				ProjectionType:   lsi.Projection.ProjectionType,
-				NonKeyAttributes: lsi.Projection.NonKeyAttributes,
-			},
-			ItemCount:      lsi.ItemCount,
-			IndexSizeBytes: lsi.IndexSizeBytes,
+		t.LocalSecondaryIndexes = append(t.LocalSecondaryIndexes, dynamoLSIDetail{
+			IndexName: lsi.IndexName, IndexArn: lsi.IndexArn, KeySchema: toDynamoKeySchema(lsi.KeySchema),
+			Projection: dynamoProjection{ProjectionType: lsi.Projection.ProjectionType, NonKeyAttributes: lsi.Projection.NonKeyAttributes},
+			ItemCount:  lsi.ItemCount, IndexSizeBytes: lsi.IndexSizeBytes,
 		})
 	}
-
-	resp.Table.GlobalSecondaryIndexes = make([]dynamoGSIDetail, 0, len(table.GlobalSecondaryIndexes))
+	t.GlobalSecondaryIndexes = make([]dynamoGSIDetail, 0, len(table.GlobalSecondaryIndexes))
 	for _, gsi := range table.GlobalSecondaryIndexes {
-		var pt *dynamoThroughput
-		if gsi.ProvisionedThroughput != nil {
-			pt = &dynamoThroughput{
-				ReadCapacityUnits:      gsi.ProvisionedThroughput.ReadCapacityUnits,
-				WriteCapacityUnits:     gsi.ProvisionedThroughput.WriteCapacityUnits,
-				NumberOfDecreasesToday: gsi.ProvisionedThroughput.NumberOfDecreasesToday,
-			}
-		}
-		resp.Table.GlobalSecondaryIndexes = append(resp.Table.GlobalSecondaryIndexes, dynamoGSIDetail{
-			IndexName:   gsi.IndexName,
-			IndexArn:    gsi.IndexArn,
-			IndexStatus: gsi.IndexStatus,
-			KeySchema:   toDynamoKeySchema(gsi.KeySchema),
-			Projection: dynamoProjection{
-				ProjectionType:   gsi.Projection.ProjectionType,
-				NonKeyAttributes: gsi.Projection.NonKeyAttributes,
-			},
-			ProvisionedThroughput: pt,
-			ItemCount:             gsi.ItemCount,
-			IndexSizeBytes:        gsi.IndexSizeBytes,
+		t.GlobalSecondaryIndexes = append(t.GlobalSecondaryIndexes, dynamoGSIDetail{
+			IndexName: gsi.IndexName, IndexArn: gsi.IndexArn, IndexStatus: gsi.IndexStatus, KeySchema: toDynamoKeySchema(gsi.KeySchema),
+			Projection:            dynamoProjection{ProjectionType: gsi.Projection.ProjectionType, NonKeyAttributes: gsi.Projection.NonKeyAttributes},
+			ProvisionedThroughput: toDynamoThroughput(gsi.ProvisionedThroughput),
+			ItemCount:             gsi.ItemCount, IndexSizeBytes: gsi.IndexSizeBytes,
 		})
 	}
-
 	if table.StreamSpecification != nil {
-		resp.Table.StreamEnabled = table.StreamSpecification.StreamEnabled
-		resp.Table.StreamViewType = table.StreamSpecification.StreamViewType
+		t.StreamEnabled, t.StreamViewType = table.StreamSpecification.StreamEnabled, table.StreamSpecification.StreamViewType
 	}
-	resp.Table.LatestStreamArn = table.LatestStreamArn
-	resp.Table.LatestStreamLabel = table.LatestStreamLabel
+	t.LatestStreamArn, t.LatestStreamLabel = table.LatestStreamArn, table.LatestStreamLabel
 	if table.SSEDescription != nil {
-		resp.Table.SSEDescription = &dynamoSSEDetail{
-			Status:          table.SSEDescription.Status,
-			SSEType:         table.SSEDescription.SSEType,
-			KMSMasterKeyArn: table.SSEDescription.KMSMasterKeyArn,
+		t.SSEDescription = &dynamoSSEDetail{
+			Status: table.SSEDescription.Status, SSEType: table.SSEDescription.SSEType, KMSMasterKeyArn: table.SSEDescription.KMSMasterKeyArn,
 		}
 	}
 
-	// TTL
-	resp.TTL = dynamoTTLDetail{Status: "DISABLED"}
-	if ttlDesc, ttlErr := h.dynamodb.DescribeTimeToLive(table.TableName); ttlErr == nil {
-		if inner, ok := ttlDesc["TimeToLiveDescription"].(map[string]any); ok {
-			if status, _ := inner["TimeToLiveStatus"].(string); status != "" {
-				resp.TTL.Status = status
+	if ttlDesc, err := h.dynamodb.DescribeTimeToLive(table.TableName); err == nil {
+		if inner := mapField(ttlDesc, "TimeToLiveDescription"); inner != nil {
+			if s := stringField(inner, "TimeToLiveStatus"); s != "" {
+				resp.TTL.Status = s
 			}
-			if attr, _ := inner["AttributeName"].(string); attr != "" {
-				resp.TTL.AttributeName = attr
-			}
+			resp.TTL.AttributeName = stringField(inner, "AttributeName")
 		}
 	}
-
-	// Continuous backups / PITR
-	resp.ContinuousBackups = dynamoBackupsDetail{
-		Status:                    "DISABLED",
-		PointInTimeRecoveryStatus: "DISABLED",
-	}
-	if cbDesc, cbErr := h.dynamodb.DescribeContinuousBackups(table.TableName); cbErr == nil {
-		if inner, ok := cbDesc["ContinuousBackupsDescription"].(map[string]any); ok {
-			if status, _ := inner["ContinuousBackupsStatus"].(string); status != "" {
-				resp.ContinuousBackups.Status = status
+	if cbDesc, err := h.dynamodb.DescribeContinuousBackups(table.TableName); err == nil {
+		if inner := mapField(cbDesc, "ContinuousBackupsDescription"); inner != nil {
+			if s := stringField(inner, "ContinuousBackupsStatus"); s != "" {
+				resp.ContinuousBackups.Status = s
 			}
-			if pitr, ok := inner["PointInTimeRecoveryDescription"].(map[string]any); ok {
-				if ps, _ := pitr["PointInTimeRecoveryStatus"].(string); ps != "" {
-					resp.ContinuousBackups.PointInTimeRecoveryStatus = ps
+			if pitr := mapField(inner, "PointInTimeRecoveryDescription"); pitr != nil {
+				if s := stringField(pitr, "PointInTimeRecoveryStatus"); s != "" {
+					resp.ContinuousBackups.PointInTimeRecoveryStatus = s
 				}
-				if earliest, ok := pitr["EarliestRestorableDateTime"].(float64); ok && earliest > 0 {
-					s := formatUnixFloatRFC3339(earliest)
+				if v, ok := pitr["EarliestRestorableDateTime"].(float64); ok && v > 0 {
+					s := formatUnixFloatRFC3339(v)
 					resp.ContinuousBackups.EarliestRestorableDateTime = &s
 				}
-				if latest, ok := pitr["LatestRestorableDateTime"].(float64); ok && latest > 0 {
-					s := formatUnixFloatRFC3339(latest)
+				if v, ok := pitr["LatestRestorableDateTime"].(float64); ok && v > 0 {
+					s := formatUnixFloatRFC3339(v)
 					resp.ContinuousBackups.LatestRestorableDateTime = &s
 				}
 			}
 		}
 	}
-
-	// Kinesis streaming destinations
-	resp.KinesisDestinations = []dynamoKinesisDestination{}
-	if kinDesc, kinErr := h.dynamodb.DescribeKinesisStreamingDestination(table.TableName); kinErr == nil {
+	if kinDesc, err := h.dynamodb.DescribeKinesisStreamingDestination(table.TableName); err == nil {
 		if dests, ok := kinDesc["KinesisDataStreamDestinations"].([]map[string]any); ok {
 			for _, d := range dests {
-				streamArn, _ := d["StreamArn"].(string)
-				status, _ := d["DestinationStatus"].(string)
-				if streamArn != "" {
+				if arn := stringField(d, "StreamArn"); arn != "" {
 					resp.KinesisDestinations = append(resp.KinesisDestinations, dynamoKinesisDestination{
-						StreamArn:         streamArn,
-						DestinationStatus: status,
+						StreamArn: arn, DestinationStatus: stringField(d, "DestinationStatus"),
 					})
 				}
 			}
 		}
 	}
-
-	// Tags
-	resp.Tags = map[string]string{}
-	if tags, tagErr := h.dynamodb.ListTagsOfResource(table.TableArn); tagErr == nil {
-		for _, t := range tags {
-			if t.Key != "" {
-				resp.Tags[t.Key] = t.Value
+	if tags, err := h.dynamodb.ListTagsOfResource(table.TableArn); err == nil {
+		for _, tag := range tags {
+			if tag.Key != "" {
+				resp.Tags[tag.Key] = tag.Value
 			}
 		}
 	}
-
-	// Stream details
 	if table.LatestStreamArn != "" {
-		if desc, streamErr := h.dynamodb.DescribeStream(table.LatestStreamArn, 100, ""); streamErr == nil {
-			if sd, ok := desc["StreamDescription"].(map[string]any); ok {
+		if desc, err := h.dynamodb.DescribeStream(table.LatestStreamArn, 100, ""); err == nil {
+			if sd := mapField(desc, "StreamDescription"); sd != nil {
 				stream := &dynamoStreamDetail{
-					Arn:      table.LatestStreamArn,
-					Label:    table.LatestStreamLabel,
-					Status:   stringField(sd, "StreamStatus"),
-					ViewType: stringField(sd, "StreamViewType"),
-					Shards:   []dynamoStreamShardDetail{},
+					Arn: table.LatestStreamArn, Label: table.LatestStreamLabel,
+					Status: stringField(sd, "StreamStatus"), ViewType: stringField(sd, "StreamViewType"),
+					Shards: []dynamoStreamShardDetail{},
 				}
 				if shards, ok := sd["Shards"].([]map[string]any); ok {
 					for _, sh := range shards {
-						shard := dynamoStreamShardDetail{ShardID: stringField(sh, "ShardId")}
-						if sr, ok := sh["SequenceNumberRange"].(map[string]any); ok {
-							shard.StartingSequenceNumber = stringField(sr, "StartingSequenceNumber")
-							shard.EndingSequenceNumber = stringField(sr, "EndingSequenceNumber")
-						}
-						stream.Shards = append(stream.Shards, shard)
+						sr := mapField(sh, "SequenceNumberRange")
+						stream.Shards = append(stream.Shards, dynamoStreamShardDetail{
+							ShardID:                stringField(sh, "ShardId"),
+							StartingSequenceNumber: stringField(sr, "StartingSequenceNumber"),
+							EndingSequenceNumber:   stringField(sr, "EndingSequenceNumber"),
+						})
 					}
 				}
 				resp.Stream = stream
@@ -383,15 +307,13 @@ func (h *Handler) DynamoTableDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp.Integrations = h.collectDynamoTableIntegrations(table)
-	writeAdminJSON(w, http.StatusOK, resp)
+	awsproto.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) collectDynamoTableIntegrations(table *types.DynamoDBTable) dynamoIntegrations {
 	out := dynamoIntegrations{
-		Triggers:      []dynamoTriggerIntegration{},
-		Lambdas:       []dynamoLambdaIntegration{},
-		ECS:           []dynamoECSIntegration{},
-		StepFunctions: []dynamoStepFunctionIntegration{},
+		Triggers: []dynamoTriggerIntegration{}, Lambdas: []dynamoLambdaIntegration{},
+		ECS: []ecsRefIntegration{}, StepFunctions: []dynamoStepFunctionIntegration{},
 	}
 	if table == nil {
 		return out
@@ -401,222 +323,102 @@ func (h *Handler) collectDynamoTableIntegrations(table *types.DynamoDBTable) dyn
 	tableArnLower := strings.ToLower(strings.TrimSpace(table.TableArn))
 	streamArnLower := strings.ToLower(strings.TrimSpace(table.LatestStreamArn))
 
-	matchesRef := func(key, value string, requireDynamoKey bool) (string, bool) {
+	matchesRef := func(key, value string) (string, bool) {
 		val := strings.TrimSpace(value)
 		if val == "" {
 			return "", false
 		}
 		lower := strings.ToLower(val)
-		if streamArnLower != "" && lower == streamArnLower {
+		switch {
+		case streamArnLower != "" && lower == streamArnLower:
 			return "stream-arn", true
-		}
-		if tableArnLower != "" && lower == tableArnLower {
+		case tableArnLower != "" && lower == tableArnLower:
 			return "table-arn", true
-		}
-		if strings.HasPrefix(lower, "arn:aws:dynamodb:") {
-			if parsed := dynamoTableNameFromArn(val); strings.EqualFold(parsed, table.TableName) {
+		case strings.HasPrefix(lower, "arn:aws:dynamodb:"):
+			if strings.EqualFold(dynamoTableNameFromArn(val), table.TableName) {
 				if strings.Contains(lower, ":stream/") {
 					return "stream-arn", true
 				}
 				return "table-arn", true
 			}
 			return "", false
-		}
-		if requireDynamoKey && !looksLikeDynamoEnvKey(strings.ToUpper(strings.TrimSpace(key))) {
-			return "", false
-		}
-		if lower == tableNameLower {
+		case looksLikeDynamoEnvKey(strings.ToUpper(strings.TrimSpace(key))) && lower == tableNameLower:
 			return "table-name", true
 		}
 		return "", false
 	}
 
-	// 1. Event Source Mappings (DynamoDB Streams -> Lambda)
 	if h.esm != nil {
 		for _, m := range h.esm.ListMappings("", "") {
 			if normalizeEventSourceType(m) != "dynamodb-stream" {
 				continue
 			}
-			sourceName := eventSourceDisplayName(m)
 			srcLower := strings.ToLower(strings.TrimSpace(m.EventSourceArn))
-			if !strings.EqualFold(sourceName, table.TableName) &&
+			if !strings.EqualFold(eventSourceDisplayName(m), table.TableName) &&
 				(streamArnLower == "" || srcLower != streamArnLower) &&
 				(tableArnLower == "" || !strings.HasPrefix(srcLower, tableArnLower)) {
 				continue
 			}
 			out.Triggers = append(out.Triggers, dynamoTriggerIntegration{
-				UUID:           m.UUID,
-				FunctionName:   m.FunctionName,
-				State:          m.State,
-				BatchSize:      m.BatchSize,
-				EventSourceArn: m.EventSourceArn,
-				LastResult:     m.LastProcessingResult,
-				FilterCriteria: m.FilterCriteria,
-				LogGroup:       "/aws/lambda/" + m.FunctionName,
+				UUID: m.UUID, FunctionName: m.FunctionName, State: m.State, BatchSize: m.BatchSize,
+				EventSourceArn: m.EventSourceArn, LastResult: m.LastProcessingResult,
+				FilterCriteria: m.FilterCriteria, LogGroup: "/aws/lambda/" + m.FunctionName,
 			})
 		}
-		sort.Slice(out.Triggers, func(i, j int) bool {
-			if out.Triggers[i].FunctionName == out.Triggers[j].FunctionName {
-				return out.Triggers[i].UUID < out.Triggers[j].UUID
-			}
-			return out.Triggers[i].FunctionName < out.Triggers[j].FunctionName
+		slices.SortFunc(out.Triggers, func(a, b dynamoTriggerIntegration) int {
+			return cmp.Or(cmp.Compare(a.FunctionName, b.FunctionName), cmp.Compare(a.UUID, b.UUID))
 		})
 	}
 
-	// 2. Lambda environment variable references
 	if h.lambda != nil {
 		if fns, err := h.lambda.ListFunctions(); err == nil {
-			seenLambda := map[string]struct{}{}
+			seen := map[string]struct{}{}
 			for _, fn := range fns {
 				for k, v := range fn.Environment {
-					matchType, ok := matchesRef(k, v, true)
+					mt, ok := matchesRef(k, v)
 					if !ok {
 						continue
 					}
-					dedupe := fn.FunctionName + "|" + k
-					if _, exists := seenLambda[dedupe]; exists {
+					if _, dup := seen[fn.FunctionName+"|"+k]; dup {
 						continue
 					}
-					seenLambda[dedupe] = struct{}{}
+					seen[fn.FunctionName+"|"+k] = struct{}{}
 					out.Lambdas = append(out.Lambdas, dynamoLambdaIntegration{
-						FunctionName: fn.FunctionName,
-						Runtime:      string(fn.Runtime),
-						State:        string(fn.State),
-						EnvKey:       k,
-						MatchType:    matchType,
-						LogGroup:     "/aws/lambda/" + fn.FunctionName,
+						FunctionName: fn.FunctionName, Runtime: string(fn.Runtime), State: string(fn.State),
+						EnvKey: k, MatchType: mt, LogGroup: "/aws/lambda/" + fn.FunctionName,
 					})
 				}
 			}
-			sort.Slice(out.Lambdas, func(i, j int) bool {
-				if out.Lambdas[i].FunctionName == out.Lambdas[j].FunctionName {
-					return out.Lambdas[i].EnvKey < out.Lambdas[j].EnvKey
-				}
-				return out.Lambdas[i].FunctionName < out.Lambdas[j].FunctionName
+			slices.SortFunc(out.Lambdas, func(a, b dynamoLambdaIntegration) int {
+				return cmp.Or(cmp.Compare(a.FunctionName, b.FunctionName), cmp.Compare(a.EnvKey, b.EnvKey))
 			})
 		}
 	}
 
-	// 3. ECS Task Definitions & Services referencing the table
-	if h.ecs != nil {
-		ecsOverview := h.listECSOverview()
-		servicesByTD := map[string][]ecsServiceSummary{}
-		clusterNamesByArn := map[string]string{}
-		for _, c := range ecsOverview.Clusters {
-			clusterNamesByArn[c.Arn] = c.Name
+	out.ECS = h.collectECSRefIntegrations(true, func(env []types.KeyValuePair) []ecsEnvMatch {
+		var hits []ecsEnvMatch
+		for _, e := range env {
+			if mt, ok := matchesRef(e.Name, e.Value); ok {
+				hits = append(hits, ecsEnvMatch{envKey: e.Name, matchType: mt})
+			}
 		}
-		for _, svc := range ecsOverview.Services {
-			servicesByTD[svc.TaskDefinitionArn] = append(servicesByTD[svc.TaskDefinitionArn], svc)
-		}
+		return hits
+	})
+	slices.SortFunc(out.ECS, func(a, b ecsRefIntegration) int {
+		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name), cmp.Compare(a.EnvKey, b.EnvKey))
+	})
 
-		// Inspect the latest revision per family plus any task definition actively bound to a service.
-		inspectTDs := map[string]struct{}{}
-		latestByFamily := map[string]ecsTaskDefinitionSummary{}
-		for _, td := range ecsOverview.TaskDefinitions {
-			prev, exists := latestByFamily[td.Family]
-			if !exists || td.Revision > prev.Revision {
-				latestByFamily[td.Family] = td
-			}
-			if len(servicesByTD[td.TaskDefinitionArn]) > 0 {
-				inspectTDs[td.TaskDefinitionArn] = struct{}{}
-			}
-		}
-		for _, td := range latestByFamily {
-			inspectTDs[td.TaskDefinitionArn] = struct{}{}
-		}
-
-		tdArns := make([]string, 0, len(inspectTDs))
-		for arn := range inspectTDs {
-			tdArns = append(tdArns, arn)
-		}
-		sort.Strings(tdArns)
-
-		for _, tdArn := range tdArns {
-			described, err := h.ecs.DescribeTaskDefinition(tdArn, nil)
-			if err != nil || described == nil || described.TaskDefinition == nil {
-				continue
-			}
-			td := described.TaskDefinition
-			for _, cd := range td.ContainerDefinitions {
-				logGroup := "/ecs/" + td.Family
-				if cd.LogConfiguration != nil {
-					if g := strings.TrimSpace(cd.LogConfiguration.Options["awslogs-group"]); g != "" {
-						logGroup = g
-					}
-				}
-				for _, env := range cd.Environment {
-					matchType, ok := matchesRef(env.Name, env.Value, true)
-					if !ok {
-						continue
-					}
-					svcs := servicesByTD[td.TaskDefinitionArn]
-					if len(svcs) > 0 {
-						for _, svc := range svcs {
-							out.ECS = append(out.ECS, dynamoECSIntegration{
-								Kind:              "service",
-								Name:              svc.Name,
-								Arn:               svc.Arn,
-								ClusterArn:        svc.ClusterArn,
-								ClusterName:       clusterNamesByArn[svc.ClusterArn],
-								TaskDefinitionArn: td.TaskDefinitionArn,
-								ContainerName:     cd.Name,
-								EnvKey:            env.Name,
-								MatchType:         matchType,
-								Status:            svc.Status,
-								DesiredCount:      svc.DesiredCount,
-								RunningCount:      svc.RunningCount,
-								LogGroup:          logGroup,
-							})
-						}
-					} else {
-						out.ECS = append(out.ECS, dynamoECSIntegration{
-							Kind:              "task-definition",
-							Name:              td.Family + ":" + strconv.Itoa(td.Revision),
-							Arn:               td.TaskDefinitionArn,
-							TaskDefinitionArn: td.TaskDefinitionArn,
-							ContainerName:     cd.Name,
-							EnvKey:            env.Name,
-							MatchType:         matchType,
-							Status:            td.Status,
-							LogGroup:          logGroup,
-						})
-					}
-				}
-			}
-		}
-		sort.Slice(out.ECS, func(i, j int) bool {
-			if out.ECS[i].Kind != out.ECS[j].Kind {
-				return out.ECS[i].Kind < out.ECS[j].Kind
-			}
-			if out.ECS[i].Name != out.ECS[j].Name {
-				return out.ECS[i].Name < out.ECS[j].Name
-			}
-			return out.ECS[i].EnvKey < out.ECS[j].EnvKey
-		})
-	}
-
-	// 4. Step Functions state machines referencing DynamoDB APIs & this table
 	if h.stepfunctions != nil {
 		for _, sm := range h.stepfunctions.ListStateMachines() {
-			matchType, stateNames := matchDynamoInASL(sm.Definition, table.TableName, table.TableArn)
-			if matchType == "" {
-				continue
+			if mt, stateNames := matchDynamoInASL(sm.Definition, table.TableName, table.TableArn); mt != "" {
+				out.StepFunctions = append(out.StepFunctions, dynamoStepFunctionIntegration{
+					Name: sm.Name, Arn: sm.Arn, Type: sm.Type, Status: sm.Status, MatchType: mt, StateNames: stateNames,
+				})
 			}
-			out.StepFunctions = append(out.StepFunctions, dynamoStepFunctionIntegration{
-				Name:       sm.Name,
-				Arn:        sm.Arn,
-				Type:       sm.Type,
-				Status:     sm.Status,
-				MatchType:  matchType,
-				StateNames: stateNames,
-			})
 		}
-		sort.Slice(out.StepFunctions, func(i, j int) bool {
-			return out.StepFunctions[i].Name < out.StepFunctions[j].Name
-		})
+		slices.SortFunc(out.StepFunctions, func(a, b dynamoStepFunctionIntegration) int { return cmp.Compare(a.Name, b.Name) })
 	}
 
-	// 5. KMS key for SSE-KMS encrypted tables
 	if h.kms != nil && table.SSEDescription != nil && table.SSEDescription.KMSMasterKeyArn != "" {
 		if keyID, ok := h.kms.LookupKeyID(table.SSEDescription.KMSMasterKeyArn); ok {
 			for _, ks := range h.kms.KeySummaries() {
@@ -626,11 +428,7 @@ func (h *Handler) collectDynamoTableIntegrations(table *types.DynamoDBTable) dyn
 						aliases = []string{}
 					}
 					out.KMSKey = &dynamoKMSIntegration{
-						KeyID:       ks.ID,
-						Arn:         ks.Arn,
-						Aliases:     aliases,
-						Description: ks.Description,
-						State:       ks.State,
+						KeyID: ks.ID, Arn: ks.Arn, Aliases: aliases, Description: ks.Description, State: ks.State,
 					}
 					break
 				}
@@ -642,47 +440,45 @@ func (h *Handler) collectDynamoTableIntegrations(table *types.DynamoDBTable) dyn
 }
 
 func matchDynamoInASL(definition, tableName, tableArn string) (string, []string) {
-	if strings.TrimSpace(definition) == "" {
-		return "", nil
-	}
 	var doc map[string]any
-	if err := json.Unmarshal([]byte(definition), &doc); err != nil {
+	if strings.TrimSpace(definition) == "" || json.Unmarshal([]byte(definition), &doc) != nil {
 		return "", nil
 	}
-	states, ok := doc["States"].(map[string]any)
-	if !ok {
+	states := mapField(doc, "States")
+	if states == nil {
 		return "", nil
 	}
-
+	tableArnLower := strings.ToLower(tableArn)
 	var matchedStates []string
-	matchType := ""
-	var walk func(v any) bool
-	walk = func(v any) bool {
+	var matchType string
+	var walk func(v any, anyStringMatch bool) bool
+	walk = func(v any, anyStringMatch bool) bool {
 		switch node := v.(type) {
 		case map[string]any:
 			for k, val := range node {
-				if strings.EqualFold(k, "TableName") {
-					if str, ok := val.(string); ok {
-						if strings.EqualFold(str, tableName) || (tableArn != "" && strings.EqualFold(str, tableArn)) {
-							if matchType == "" {
-								matchType = "asl-table-name"
-							}
-							return true
+				if !anyStringMatch && strings.EqualFold(k, "TableName") {
+					if str, ok := val.(string); ok && (strings.EqualFold(str, tableName) || (tableArn != "" && strings.EqualFold(str, tableArn))) {
+						if matchType == "" {
+							matchType = "asl-table-name"
 						}
+						return true
 					}
 				}
-				if walk(val) {
+				if walk(val, anyStringMatch) {
 					return true
 				}
 			}
 		case []any:
 			for _, elem := range node {
-				if walk(elem) {
+				if walk(elem, anyStringMatch) {
 					return true
 				}
 			}
 		case string:
-			if tableArn != "" && strings.Contains(strings.ToLower(node), strings.ToLower(tableArn)) {
+			if anyStringMatch {
+				return tableName != "" && strings.EqualFold(strings.TrimSpace(node), tableName)
+			}
+			if tableArnLower != "" && strings.Contains(strings.ToLower(node), tableArnLower) {
 				matchType = "asl-table-arn"
 				return true
 			}
@@ -695,53 +491,16 @@ func matchDynamoInASL(definition, tableName, tableArn string) (string, []string)
 		if !ok {
 			continue
 		}
-		res, _ := stateMap["Resource"].(string)
-		hasDynamoResource := strings.Contains(strings.ToLower(res), ":dynamodb:")
-		if walk(stateMap) || (hasDynamoResource && containsCaseInsensitive(rawState, tableName)) {
-			if hasDynamoResource && matchType == "" {
+		hasDynamoRes := strings.Contains(strings.ToLower(stringField(stateMap, "Resource")), ":dynamodb:")
+		if walk(stateMap, false) || (hasDynamoRes && walk(rawState, true)) {
+			if hasDynamoRes && matchType == "" {
 				matchType = "asl-dynamodb-task"
 			}
 			matchedStates = append(matchedStates, stateName)
 		}
 	}
-	sort.Strings(matchedStates)
+	slices.Sort(matchedStates)
 	return matchType, matchedStates
-}
-
-func containsCaseInsensitive(v any, needle string) bool {
-	if needle == "" {
-		return false
-	}
-	switch node := v.(type) {
-	case string:
-		return strings.EqualFold(strings.TrimSpace(node), needle)
-	case map[string]any:
-		for _, val := range node {
-			if containsCaseInsensitive(val, needle) {
-				return true
-			}
-		}
-	case []any:
-		for _, elem := range node {
-			if containsCaseInsensitive(elem, needle) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-type dynamoReadRequest struct {
-	IndexName                 string            `json:"indexName"`
-	KeyConditionExpression    string            `json:"keyConditionExpression"`
-	FilterExpression          string            `json:"filterExpression"`
-	ProjectionExpression      string            `json:"projectionExpression"`
-	ExpressionAttributeNames  map[string]string `json:"expressionAttributeNames"`
-	ExpressionAttributeValues map[string]any    `json:"expressionAttributeValues"`
-	Limit                     int               `json:"limit"`
-	ExclusiveStartKey         map[string]any    `json:"exclusiveStartKey"`
-	ScanIndexForward          *bool             `json:"scanIndexForward"`
-	Select                    string            `json:"select"`
 }
 
 type dynamoReadResponse struct {
@@ -766,33 +525,20 @@ func (h *Handler) handleDynamoRead(w http.ResponseWriter, r *http.Request, isQue
 	if !ok {
 		return
 	}
-	var req dynamoReadRequest
-	if !decodeJSONBody(w, r, &req, !isQuery) {
+	var input dynamodbsvc.ReadInput
+	if !decodeJSONBody(w, r, &input, !isQuery) {
 		return
 	}
+	input.TableName = name
+	input.IndexName = strings.TrimSpace(input.IndexName)
+	input.Select = strings.TrimSpace(input.Select)
+	input.Limit = clampLimit(input.Limit, defaultDynamoReadLimit, maxDynamoReadLimit)
 
-	input := &dynamodbsvc.ReadInput{
-		TableName:                 name,
-		IndexName:                 strings.TrimSpace(req.IndexName),
-		KeyConditionExpression:    req.KeyConditionExpression,
-		FilterExpression:          req.FilterExpression,
-		ProjectionExpression:      req.ProjectionExpression,
-		ExpressionAttributeNames:  req.ExpressionAttributeNames,
-		ExpressionAttributeValues: req.ExpressionAttributeValues,
-		Limit:                     clampDynamoLimit(req.Limit, defaultDynamoReadLimit, maxDynamoReadLimit),
-		ExclusiveStartKey:         req.ExclusiveStartKey,
-		ScanIndexForward:          req.ScanIndexForward,
-		Select:                    strings.TrimSpace(req.Select),
-	}
-	var (
-		res *dynamodbsvc.ReadResult
-		err error
-	)
+	op := h.dynamodb.Scan
 	if isQuery {
-		res, err = h.dynamodb.Query(input)
-	} else {
-		res, err = h.dynamodb.Scan(input)
+		op = h.dynamodb.Query
 	}
+	res, err := op(&input)
 	if err != nil {
 		writeDynamoError(w, err)
 		return
@@ -801,11 +547,8 @@ func (h *Handler) handleDynamoRead(w http.ResponseWriter, r *http.Request, isQue
 	if items == nil {
 		items = []map[string]any{}
 	}
-	writeAdminJSON(w, http.StatusOK, dynamoReadResponse{
-		Items:            items,
-		Count:            res.Count,
-		ScannedCount:     res.ScannedCount,
-		LastEvaluatedKey: res.LastEvaluatedKey,
+	awsproto.WriteJSON(w, http.StatusOK, dynamoReadResponse{
+		Items: items, Count: res.Count, ScannedCount: res.ScannedCount, LastEvaluatedKey: res.LastEvaluatedKey,
 	})
 }
 
@@ -828,105 +571,40 @@ func (h *Handler) DynamoGetItem(w http.ResponseWriter, r *http.Request) {
 		writeDynamoError(w, err)
 		return
 	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{
-		"item":  item,
-		"found": item != nil,
-	})
+	awsproto.WriteJSON(w, http.StatusOK, map[string]any{"item": item, "found": item != nil})
 }
 
-type dynamoWriteItemRequest struct {
-	Item                      map[string]any    `json:"item"`
-	Key                       map[string]any    `json:"key"`
-	UpdateExpression          string            `json:"updateExpression"`
-	ConditionExpression       string            `json:"conditionExpression"`
-	ExpressionAttributeNames  map[string]string `json:"expressionAttributeNames"`
-	ExpressionAttributeValues map[string]any    `json:"expressionAttributeValues"`
-	ReturnValues              string            `json:"returnValues"`
+func (h *Handler) handleDynamoWrite(w http.ResponseWriter, r *http.Request, op func(*dynamodbsvc.WriteInput) (map[string]any, error)) {
+	name, ok := h.requireDynamoTable(w, r)
+	if !ok {
+		return
+	}
+	var input dynamodbsvc.WriteInput
+	if !decodeJSONBody(w, r, &input, false) {
+		return
+	}
+	input.TableName = name
+	attrs, err := op(&input)
+	if err != nil {
+		writeDynamoError(w, err)
+		return
+	}
+	awsproto.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "attributes": attrs})
 }
 
 // DynamoPutItem creates or replaces an item in a table.
 func (h *Handler) DynamoPutItem(w http.ResponseWriter, r *http.Request) {
-	name, ok := h.requireDynamoTable(w, r)
-	if !ok {
-		return
-	}
-	var req dynamoWriteItemRequest
-	if !decodeJSONBody(w, r, &req, false) {
-		return
-	}
-	attrs, err := h.dynamodb.PutItem(&dynamodbsvc.WriteInput{
-		TableName:                 name,
-		Item:                      req.Item,
-		ConditionExpression:       req.ConditionExpression,
-		ExpressionAttributeNames:  req.ExpressionAttributeNames,
-		ExpressionAttributeValues: req.ExpressionAttributeValues,
-		ReturnValues:              req.ReturnValues,
-	})
-	if err != nil {
-		writeDynamoError(w, err)
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"attributes": attrs,
-	})
+	h.handleDynamoWrite(w, r, h.dynamodb.PutItem)
 }
 
 // DynamoUpdateItem updates an item in a table using UpdateExpression.
 func (h *Handler) DynamoUpdateItem(w http.ResponseWriter, r *http.Request) {
-	name, ok := h.requireDynamoTable(w, r)
-	if !ok {
-		return
-	}
-	var req dynamoWriteItemRequest
-	if !decodeJSONBody(w, r, &req, false) {
-		return
-	}
-	attrs, err := h.dynamodb.UpdateItem(&dynamodbsvc.WriteInput{
-		TableName:                 name,
-		Key:                       req.Key,
-		UpdateExpression:          req.UpdateExpression,
-		ConditionExpression:       req.ConditionExpression,
-		ExpressionAttributeNames:  req.ExpressionAttributeNames,
-		ExpressionAttributeValues: req.ExpressionAttributeValues,
-		ReturnValues:              req.ReturnValues,
-	})
-	if err != nil {
-		writeDynamoError(w, err)
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"attributes": attrs,
-	})
+	h.handleDynamoWrite(w, r, h.dynamodb.UpdateItem)
 }
 
 // DynamoDeleteItem deletes an item from a table by primary key.
 func (h *Handler) DynamoDeleteItem(w http.ResponseWriter, r *http.Request) {
-	name, ok := h.requireDynamoTable(w, r)
-	if !ok {
-		return
-	}
-	var req dynamoWriteItemRequest
-	if !decodeJSONBody(w, r, &req, false) {
-		return
-	}
-	attrs, err := h.dynamodb.DeleteItem(&dynamodbsvc.WriteInput{
-		TableName:                 name,
-		Key:                       req.Key,
-		ConditionExpression:       req.ConditionExpression,
-		ExpressionAttributeNames:  req.ExpressionAttributeNames,
-		ExpressionAttributeValues: req.ExpressionAttributeValues,
-		ReturnValues:              req.ReturnValues,
-	})
-	if err != nil {
-		writeDynamoError(w, err)
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"attributes": attrs,
-	})
+	h.handleDynamoWrite(w, r, h.dynamodb.DeleteItem)
 }
 
 // DynamoStreamRecords fetches stream records for a table's latest stream.
@@ -935,7 +613,6 @@ func (h *Handler) DynamoStreamRecords(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
 	table, err := h.dynamodb.DescribeTable(name)
 	if err != nil {
 		writeDynamoError(w, err)
@@ -948,19 +625,14 @@ func (h *Handler) DynamoStreamRecords(w http.ResponseWriter, r *http.Request) {
 
 	q := r.URL.Query()
 	limit := defaultDynamoStreamLimit
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		if parsed, convErr := strconv.Atoi(raw); convErr == nil {
-			limit = clampDynamoLimit(parsed, defaultDynamoStreamLimit, maxDynamoStreamLimit)
-		}
+	if parsed, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil {
+		limit = clampLimit(parsed, defaultDynamoStreamLimit, maxDynamoStreamLimit)
 	}
-
 	shardID := strings.TrimSpace(q.Get("shardId"))
 	if shardID == "" {
-		if desc, descErr := h.dynamodb.DescribeStream(table.LatestStreamArn, 10, ""); descErr == nil {
-			if sd, ok := desc["StreamDescription"].(map[string]any); ok {
-				if shards, ok := sd["Shards"].([]map[string]any); ok && len(shards) > 0 {
-					shardID = stringField(shards[0], "ShardId")
-				}
+		if desc, err := h.dynamodb.DescribeStream(table.LatestStreamArn, 10, ""); err == nil {
+			if shards, ok := mapField(desc, "StreamDescription")["Shards"].([]map[string]any); ok && len(shards) > 0 {
+				shardID = stringField(shards[0], "ShardId")
 			}
 		}
 	}
@@ -970,13 +642,8 @@ func (h *Handler) DynamoStreamRecords(w http.ResponseWriter, r *http.Request) {
 
 	iterator := strings.TrimSpace(q.Get("shardIterator"))
 	if iterator == "" {
-		iteratorType := strings.ToUpper(strings.TrimSpace(q.Get("iteratorType")))
-		if iteratorType == "" {
-			iteratorType = "TRIM_HORIZON"
-		}
-		seqNum := strings.TrimSpace(q.Get("sequenceNumber"))
-		iterator, err = h.dynamodb.GetShardIterator(table.LatestStreamArn, shardID, iteratorType, seqNum)
-		if err != nil {
+		iteratorType := cmp.Or(strings.ToUpper(strings.TrimSpace(q.Get("iteratorType"))), "TRIM_HORIZON")
+		if iterator, err = h.dynamodb.GetShardIterator(table.LatestStreamArn, shardID, iteratorType, strings.TrimSpace(q.Get("sequenceNumber"))); err != nil {
 			writeDynamoError(w, err)
 			return
 		}
@@ -990,13 +657,9 @@ func (h *Handler) DynamoStreamRecords(w http.ResponseWriter, r *http.Request) {
 	if records == nil {
 		records = []*types.StreamRecord{}
 	}
-	viewType := ""
-	if table.StreamSpecification != nil {
-		viewType = table.StreamSpecification.StreamViewType
-	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{
+	awsproto.WriteJSON(w, http.StatusOK, map[string]any{
 		"streamArn":         table.LatestStreamArn,
-		"streamViewType":    viewType,
+		"streamViewType":    dynamoStreamViewType(table),
 		"shardId":           shardID,
 		"records":           records,
 		"nextShardIterator": nextIterator,
@@ -1004,8 +667,7 @@ func (h *Handler) DynamoStreamRecords(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) requireDynamoTable(w http.ResponseWriter, r *http.Request) (string, bool) {
-	if h.dynamodb == nil {
-		writeError(w, http.StatusServiceUnavailable, "dynamodb service unavailable")
+	if !requireService(w, h.dynamodb != nil, "dynamodb service unavailable") {
 		return "", false
 	}
 	name := strings.TrimSpace(r.PathValue("name"))
@@ -1016,45 +678,37 @@ func (h *Handler) requireDynamoTable(w http.ResponseWriter, r *http.Request) (st
 	return name, true
 }
 
-func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) bool {
-	if allowEmpty && (r.Body == nil || r.ContentLength == 0) {
-		return true
-	}
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request JSON")
-		return false
-	}
-	return true
-}
-
 func toDynamoKeySchema(in []types.DynamoDBKeySchemaElement) []dynamoKeySchemaItem {
 	out := make([]dynamoKeySchemaItem, 0, len(in))
 	for _, ks := range in {
-		out = append(out, dynamoKeySchemaItem{
-			AttributeName: ks.AttributeName,
-			KeyType:       ks.KeyType,
-		})
+		out = append(out, dynamoKeySchemaItem{AttributeName: ks.AttributeName, KeyType: ks.KeyType})
 	}
 	return out
 }
 
-func clampDynamoLimit(value, def, max int) int {
+func toDynamoThroughput(pt *types.DynamoDBProvisionedThroughput) *dynamoThroughput {
+	if pt == nil {
+		return nil
+	}
+	return &dynamoThroughput{
+		ReadCapacityUnits:      pt.ReadCapacityUnits,
+		WriteCapacityUnits:     pt.WriteCapacityUnits,
+		NumberOfDecreasesToday: pt.NumberOfDecreasesToday,
+	}
+}
+
+func clampLimit(value, def, maxVal int) int {
 	if value <= 0 {
 		return def
 	}
-	if value > max {
-		return max
-	}
-	return value
+	return min(value, maxVal)
 }
 
 func formatUnixFloatRFC3339(ts float64) string {
 	if ts <= 0 {
 		return ""
 	}
-	sec := int64(ts)
-	nsec := int64((ts - float64(sec)) * float64(time.Second))
-	return time.Unix(sec, nsec).UTC().Format(time.RFC3339)
+	return dynamoCreationTime(ts).Format(time.RFC3339)
 }
 
 func writeDynamoError(w http.ResponseWriter, err error) {
@@ -1064,17 +718,8 @@ func writeDynamoError(w http.ResponseWriter, err error) {
 		if svcErr.Code == "ResourceNotFoundException" {
 			status = http.StatusNotFound
 		}
-		writeAdminJSON(w, status, map[string]string{
-			"error": svcErr.Message,
-			"code":  svcErr.Code,
-		})
+		awsproto.WriteJSON(w, status, map[string]string{"error": svcErr.Message, "code": svcErr.Code})
 		return
 	}
 	writeError(w, http.StatusInternalServerError, err.Error())
-}
-
-func writeAdminJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
 }

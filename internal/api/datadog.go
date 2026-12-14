@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aircwo-systems/tarn/internal/account"
+	"github.com/aircwo-systems/tarn/internal/api/awsproto"
 	logssvc "github.com/aircwo-systems/tarn/internal/logs"
 	tracesvc "github.com/aircwo-systems/tarn/internal/trace"
 	"github.com/vmihailenco/msgpack/v5"
@@ -31,24 +32,23 @@ const (
 
 var errDatadogTraceBatchSize = errors.New("too many trace chunks or spans")
 
-// newDatadogMux serves the Datadog agent endpoints that tracers and log
-// forwarders call. It is the single list of those routes: requests it matches
-// bypass AWS dispatch and do not count as account activity.
 func (s *Server) newDatadogMux() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /info", s.datadogInfo)
-	for _, path := range []string{datadogV04Path, datadogV07Path} {
+	mux.HandleFunc("GET /info", func(w http.ResponseWriter, _ *http.Request) {
+		awsproto.WriteJSON(w, http.StatusOK, map[string]any{
+			"version": "tarn", "endpoints": []string{datadogV04Path, datadogV07Path}, "client_drop_p0s": false,
+		})
+	})
+	for _, path := range [...]string{datadogV04Path, datadogV07Path} {
 		mux.HandleFunc("PUT "+path, s.datadogTraces)
 		mux.HandleFunc("POST "+path, s.datadogTraces)
 	}
 	mux.HandleFunc("POST /api/v2/logs", s.datadogLogs)
 	mux.HandleFunc("POST /v1/input", s.datadogLogs)
-	// Tracers poll remote configuration; 404 is the agent's "not enabled" reply.
 	mux.HandleFunc("POST /v0.7/config", http.NotFound)
 	return mux
 }
 
-// Both trace protocols carry unsigned 64-bit span IDs and trace ID low bits.
 type datadogSpan struct {
 	TraceID  uint64             `json:"trace_id" msgpack:"trace_id"`
 	SpanID   uint64             `json:"span_id" msgpack:"span_id"`
@@ -64,7 +64,6 @@ type datadogSpan struct {
 	Metrics  map[string]float64 `json:"metrics" msgpack:"metrics"`
 }
 
-// v0.7 wraps span lists in the Datadog Agent's MessagePack TracerPayload.
 type datadogTracerPayload struct {
 	Chunks datadogTraceList[datadogTraceChunk] `msgpack:"chunks"`
 	Tags   map[string]string                   `msgpack:"tags"`
@@ -75,21 +74,20 @@ type datadogTraceChunk struct {
 	Tags  map[string]string             `msgpack:"tags"`
 }
 
-// Decode v0.7 lists incrementally so an array header cannot drive a large allocation.
 type datadogTraceList[T any] []T
 
-func (list *datadogTraceList[T]) DecodeMsgpack(decoder *msgpack.Decoder) error {
-	length, err := decoder.DecodeArrayLen()
-	if err != nil || length < 0 {
+func (list *datadogTraceList[T]) DecodeMsgpack(dec *msgpack.Decoder) error {
+	n, err := dec.DecodeArrayLen()
+	if err != nil || n < 0 {
 		return err
 	}
-	if length > maxDatadogSpans {
+	if n > maxDatadogSpans {
 		return errDatadogTraceBatchSize
 	}
-	items := make([]T, 0, min(length, 64))
-	for range length {
+	items := make([]T, 0, min(n, 64))
+	for range n {
 		var item T
-		if err := decoder.Decode(&item); err != nil {
+		if err := dec.Decode(&item); err != nil {
 			return err
 		}
 		items = append(items, item)
@@ -98,17 +96,12 @@ func (list *datadogTraceList[T]) DecodeMsgpack(decoder *msgpack.Decoder) error {
 	return nil
 }
 
-func (s *Server) datadogInfo(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"version": "tarn", "endpoints": []string{datadogV04Path, datadogV07Path},
-		"client_drop_p0s": false,
-	})
-}
-
 func datadogBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxDatadogBody)
 	var reader io.Reader = r.Body
-	if encoding := strings.ToLower(r.Header.Get("Content-Encoding")); encoding == "gzip" {
+	switch strings.ToLower(r.Header.Get("Content-Encoding")) {
+	case "", "identity":
+	case "gzip":
 		gz, err := gzip.NewReader(r.Body)
 		if err != nil {
 			http.Error(w, "invalid gzip body", http.StatusBadRequest)
@@ -116,7 +109,7 @@ func datadogBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 		}
 		defer gz.Close()
 		reader = gz
-	} else if encoding != "" && encoding != "identity" {
+	default:
 		http.Error(w, "unsupported content encoding", http.StatusUnsupportedMediaType)
 		return nil, false
 	}
@@ -133,8 +126,6 @@ func datadogBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	return body, true
 }
 
-// An explicit account header or signed key wins; uncredentialled tracers can
-// select their account with DD_TAGS=tarn.account_id:<12-digit account>.
 func (s *Server) datadogAccount(r *http.Request, tagged string) (string, error) {
 	explicit := cmp.Or(strings.TrimSpace(r.Header.Get("X-Tarn-Account-Id")), account.FromRequest(r, ""))
 	if explicit != "" && tagged != "" && explicit != tagged {
@@ -147,8 +138,6 @@ func (s *Server) datadogAccount(r *http.Request, tagged string) (string, error) 
 	return id, nil
 }
 
-// datadogAccounts resolves every account in a batch before anything is
-// stored, so a rejected account cannot leave a partial import behind.
 func (s *Server) datadogAccounts(w http.ResponseWriter, accounts map[string]struct{}) (map[string]*HandlerSet, bool) {
 	resolved := make(map[string]*HandlerSet, len(accounts))
 	for id := range accounts {
@@ -175,15 +164,15 @@ func (s *Server) datadogTraces(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	contentType, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
-	isMsgpack := contentType == "application/msgpack" || contentType == "application/x-msgpack"
+	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
+	isMsgpack := ct == "application/msgpack" || ct == "application/x-msgpack"
 	v07 := r.URL.Path == datadogV07Path
 	if !isMsgpack {
 		if v07 {
 			http.Error(w, "expected application/msgpack", http.StatusUnsupportedMediaType)
 			return
 		}
-		if contentType != "application/json" {
+		if ct != awsproto.ContentJSON {
 			http.Error(w, "expected application/msgpack or application/json", http.StatusUnsupportedMediaType)
 			return
 		}
@@ -191,7 +180,7 @@ func (s *Server) datadogTraces(w http.ResponseWriter, r *http.Request) {
 
 	payload, err := decodeDatadogTraces(body, v07, isMsgpack)
 	if errors.Is(err, errDatadogTraceBatchSize) {
-		http.Error(w, errDatadogTraceBatchSize.Error(), http.StatusRequestEntityTooLarge)
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 		return
 	}
 	if err != nil {
@@ -225,35 +214,32 @@ func (s *Server) datadogTraces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.touchAll(accounts)
-	writeJSON(w, http.StatusOK, map[string]any{"rate_by_service": map[string]float64{}})
+	awsproto.WriteJSON(w, http.StatusOK, map[string]any{"rate_by_service": map[string]float64{}})
 }
 
 func decodeDatadogTraces(body []byte, v07, isMsgpack bool) (datadogTracerPayload, error) {
 	var payload datadogTracerPayload
 	if v07 {
 		invalid := errors.New("invalid Datadog v0.7 traces")
-		if len(body) == 0 || !msgpcode.IsFixedMap(body[0]) && body[0] != msgpcode.Map16 && body[0] != msgpcode.Map32 {
+		if len(body) == 0 || (!msgpcode.IsFixedMap(body[0]) && body[0] != msgpcode.Map16 && body[0] != msgpcode.Map32) {
 			return payload, invalid
 		}
-		reader := bytes.NewReader(body)
-		err := msgpack.NewDecoder(reader).Decode(&payload)
+		rd := bytes.NewReader(body)
+		err := msgpack.NewDecoder(rd).Decode(&payload)
 		if errors.Is(err, errDatadogTraceBatchSize) {
 			return payload, err
 		}
-		if err != nil || payload.Chunks == nil || reader.Len() != 0 {
+		if err != nil || payload.Chunks == nil || rd.Len() != 0 {
 			return payload, invalid
 		}
 		return payload, nil
 	}
-
 	var chunks [][]datadogSpan
-	var err error
+	unmarshal := json.Unmarshal
 	if isMsgpack {
-		err = msgpack.Unmarshal(body, &chunks)
-	} else {
-		err = json.Unmarshal(body, &chunks)
+		unmarshal = msgpack.Unmarshal
 	}
-	if err != nil || chunks == nil {
+	if unmarshal(body, &chunks) != nil || chunks == nil {
 		return payload, errors.New("invalid Datadog v0.4 traces")
 	}
 	payload.Chunks = make([]datadogTraceChunk, len(chunks))
@@ -263,8 +249,6 @@ func decodeDatadogTraces(body []byte, v07, isMsgpack bool) (datadogTracerPayload
 	return payload, nil
 }
 
-// datadogChunk converts one tracer chunk: spans of a single trace from one
-// process. Routing and trace ID tags can also appear outside the span in v0.7.
 func (s *Server) datadogChunk(r *http.Request, chunk datadogTraceChunk, payloadTags map[string]string) (*tracesvc.Trace, error) {
 	traceID := chunk.Spans[0].TraceID
 	var tagged, high string
@@ -275,11 +259,11 @@ func (s *Server) datadogChunk(r *http.Request, chunk datadogTraceChunk, payloadT
 			}
 			tagged = id
 		}
-		if value := strings.ToLower(tags["_dd.p.tid"]); value != "" {
-			if _, err := strconv.ParseUint(value, 16, 64); len(value) != 16 || err != nil || high != "" && high != value {
+		if v := strings.ToLower(tags["_dd.p.tid"]); v != "" {
+			if _, err := strconv.ParseUint(v, 16, 64); len(v) != 16 || err != nil || (high != "" && high != v) {
 				return errors.New("invalid 128-bit trace ID")
 			}
-			high = value
+			high = v
 		}
 		return nil
 	}
@@ -306,30 +290,24 @@ func (s *Server) datadogChunk(r *http.Request, chunk datadogTraceChunk, payloadT
 		return nil, err
 	}
 	return &tracesvc.Trace{
-		ID:            fmt.Sprintf("dd:%s:%s%016x", id, cmp.Or(high, "0000000000000000"), traceID),
-		AccountID:     id,
-		CorrelationID: strconv.FormatUint(traceID, 10),
-		Spans:         spans,
+		ID: fmt.Sprintf("dd:%s:%s%016x", id, cmp.Or(high, "0000000000000000"), traceID),
+		AccountID: id, CorrelationID: strconv.FormatUint(traceID, 10), Spans: spans,
 	}, nil
 }
 
 func convertDatadogSpan(sp datadogSpan) tracesvc.Span {
 	meta := make(map[string]string, len(sp.Meta)+4)
-	for key, value := range sp.Meta {
-		// _dd.* tags are tracer bookkeeping (sampling, propagation), not span data.
-		if !strings.HasPrefix(key, "_dd.") {
-			meta[key] = value
+	for k, v := range sp.Meta {
+		if !strings.HasPrefix(k, "_dd.") {
+			meta[k] = v
 		}
 	}
-	for key, value := range sp.Metrics {
-		if !strings.HasPrefix(key, "_") {
-			meta["metric."+key] = strconv.FormatFloat(value, 'g', -1, 64)
+	for k, v := range sp.Metrics {
+		if !strings.HasPrefix(k, "_") {
+			meta["metric."+k] = strconv.FormatFloat(v, 'g', -1, 64)
 		}
 	}
-	meta["operation"] = sp.Name
-	meta["resource"] = sp.Resource
-	meta["source"] = "datadog"
-	meta["logGroup"] = "/services/" + sp.Service
+	meta["operation"], meta["resource"], meta["source"], meta["logGroup"] = sp.Name, sp.Resource, "datadog", "/services/"+sp.Service
 	kind := sp.Type
 	if kind == "" || kind == "web" {
 		kind = "service"
@@ -352,8 +330,6 @@ func convertDatadogSpan(sp datadogSpan) tracesvc.Span {
 	return span
 }
 
-// datadogSpanName says what the span did; the service is kept separately.
-// Request spans often carry only the method as their resource.
 func datadogSpanName(sp datadogSpan) string {
 	name := cmp.Or(sp.Resource, sp.Name, sp.Service)
 	if method := sp.Meta["http.method"]; method != "" && name == method {
@@ -370,11 +346,6 @@ func datadogSpanName(sp datadogSpan) string {
 	return name
 }
 
-type datadogLogIDs struct {
-	TraceID json.RawMessage `json:"trace_id"`
-	SpanID  json.RawMessage `json:"span_id"`
-}
-
 type datadogLog struct {
 	Message   json.RawMessage `json:"message"`
 	Service   string          `json:"service"`
@@ -386,25 +357,25 @@ type datadogLog struct {
 	Timestamp json.RawMessage `json:"timestamp"`
 	TraceID   json.RawMessage `json:"dd.trace_id"`
 	SpanID    json.RawMessage `json:"dd.span_id"`
-	DD        datadogLogIDs   `json:"dd"`
+	DD        struct {
+		TraceID json.RawMessage `json:"trace_id"`
+		SpanID  json.RawMessage `json:"span_id"`
+	} `json:"dd"`
 }
 
-// datadogID normalises a log's trace or span ID to the decimal low 64 bits
-// that imported traces are correlated by. 128-bit trace IDs arrive as 32 hex
-// digits from newer tracers.
 func datadogID(raw json.RawMessage) string {
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return ""
 	}
-	value := strings.Trim(string(raw), `"`)
+	v := strings.Trim(string(raw), `"`)
 	var id uint64
 	var err error
-	if len(value) == 32 {
-		if _, err = strconv.ParseUint(value[:16], 16, 64); err == nil {
-			id, err = strconv.ParseUint(value[16:], 16, 64)
+	if len(v) == 32 {
+		if _, err = strconv.ParseUint(v[:16], 16, 64); err == nil {
+			id, err = strconv.ParseUint(v[16:], 16, 64)
 		}
 	} else {
-		id, err = strconv.ParseUint(value, 10, 64)
+		id, err = strconv.ParseUint(v, 10, 64)
 	}
 	if err != nil || id == 0 {
 		return ""
@@ -416,12 +387,12 @@ func parseDatadogTimestamp(raw json.RawMessage) (time.Time, error) {
 	if len(raw) == 0 {
 		return time.Now().UTC(), nil
 	}
-	value := strings.Trim(string(raw), `"`)
-	if millis, err := strconv.ParseInt(value, 10, 64); err == nil {
-		return time.UnixMilli(millis).UTC(), nil
+	v := strings.Trim(string(raw), `"`)
+	if ms, err := strconv.ParseInt(v, 10, 64); err == nil {
+		return time.UnixMilli(ms).UTC(), nil
 	}
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05"} {
-		if parsed, err := time.Parse(layout, value); err == nil {
+	for _, layout := range [...]string{time.RFC3339Nano, "2006-01-02 15:04:05"} {
+		if parsed, err := time.Parse(layout, v); err == nil {
 			return parsed, nil
 		}
 	}
@@ -447,7 +418,7 @@ func (s *Server) datadogLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var records []json.RawMessage
-	if err := json.Unmarshal(body, &records); err != nil || records == nil || len(records) > 10000 {
+	if err := json.Unmarshal(body, &records); err != nil || records == nil || len(records) > maxDatadogSpans {
 		http.Error(w, "expected a JSON array of Datadog logs", http.StatusBadRequest)
 		return
 	}
@@ -456,15 +427,15 @@ func (s *Server) datadogLogs(w http.ResponseWriter, r *http.Request) {
 	var order []streamKey
 	accounts := make(map[string]struct{})
 	for _, raw := range records {
-		var record datadogLog
-		if err := json.Unmarshal(raw, &record); err != nil || record.Service == "" || strings.ContainsAny(record.Service, "/\\\r\n") {
+		var rec datadogLog
+		if err := json.Unmarshal(raw, &rec); err != nil || rec.Service == "" || strings.ContainsAny(rec.Service, "/\\\r\n") {
 			http.Error(w, "each log requires a service name without path separators", http.StatusBadRequest)
 			return
 		}
 		var tagged string
-		for _, tag := range strings.Split(record.Tags, ",") {
-			if value, ok := strings.CutPrefix(strings.TrimSpace(tag), "tarn.account_id:"); ok {
-				tagged = value
+		for _, tag := range strings.Split(rec.Tags, ",") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(tag), "tarn.account_id:"); ok {
+				tagged = v
 			}
 		}
 		id, err := s.datadogAccount(r, tagged)
@@ -472,26 +443,25 @@ func (s *Server) datadogLogs(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		stamp, err := parseDatadogTimestamp(record.Timestamp)
+		stamp, err := parseDatadogTimestamp(rec.Timestamp)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		// Agents may wrap the original Winston JSON record in message.
 		var inner datadogLog
-		var message string
-		if json.Unmarshal(record.Message, &message) == nil {
-			_ = json.Unmarshal([]byte(message), &inner)
+		var msg string
+		if json.Unmarshal(rec.Message, &msg) == nil {
+			_ = json.Unmarshal([]byte(msg), &inner)
 		}
-		key := streamKey{id, "/services/" + record.Service, cmp.Or(record.Hostname, record.Source, "datadog")}
-		if _, ok := batches[key]; !ok {
+		key := streamKey{id, "/services/" + rec.Service, cmp.Or(rec.Hostname, rec.Source, "datadog")}
+		if _, exists := batches[key]; !exists {
 			order = append(order, key)
 		}
 		accounts[id] = struct{}{}
 		batches[key] = append(batches[key], logssvc.LogEvent{
-			Timestamp: stamp, Message: string(raw), Level: datadogLevel(cmp.Or(record.Status, record.Level)), Source: logssvc.SourceOutput,
-			TraceID: cmp.Or(datadogID(record.TraceID), datadogID(record.DD.TraceID), datadogID(inner.DD.TraceID)),
-			SpanID:  cmp.Or(datadogID(record.SpanID), datadogID(record.DD.SpanID), datadogID(inner.DD.SpanID)),
+			Timestamp: stamp, Message: string(raw), Level: datadogLevel(cmp.Or(rec.Status, rec.Level)), Source: logssvc.SourceOutput,
+			TraceID: cmp.Or(datadogID(rec.TraceID), datadogID(rec.DD.TraceID), datadogID(inner.DD.TraceID)),
+			SpanID:  cmp.Or(datadogID(rec.SpanID), datadogID(rec.DD.SpanID), datadogID(inner.DD.SpanID)),
 		})
 	}
 	resolved, ok := s.datadogAccounts(w, accounts)
@@ -507,8 +477,6 @@ func (s *Server) datadogLogs(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
-// Imported telemetry marks its target accounts active; the request itself is
-// not an AWS call, so withLogging does not touch the caller's account.
 func (s *Server) touchAll(accounts map[string]struct{}) {
 	for id := range accounts {
 		s.registry.Touch(id)
