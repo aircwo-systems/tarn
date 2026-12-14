@@ -1,98 +1,63 @@
-// Package ecs implements the ECS control plane: clusters, task definition
-// registration and revisioning, task records, and service records. It has no
-// Docker involvement whatsoever — actually running containers is owned by the
-// task runner behind types.TaskRunner (see docs/design/ecs-support.md, T7).
 package ecs
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
-
 	"github.com/aircwo-systems/tarn/internal/config"
 	"github.com/aircwo-systems/tarn/pkg/types"
+	"github.com/google/uuid"
 )
 
-const defaultClusterName = "default"
+const (
+	defaultClusterName           = "default"
+	maxTaskDefinitionListResults = 100
+	maxResourceTags              = 50
+)
 
 var resourceNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,255}$`)
 
-const maxTaskDefinitionListResults = 100
-
-// ServiceError is returned for AWS-compatible API failures, following the
-// per-service pattern in internal/eventbridge/service.go.
 type ServiceError struct {
-	Code       string
-	Message    string
-	HTTPStatus int
+	Code, Message string
+	HTTPStatus    int
 }
 
 func (e *ServiceError) Error() string { return e.Message }
-
 func (e *ServiceError) StatusCode() int {
 	if e == nil || e.HTTPStatus == 0 {
 		return 400
 	}
 	return e.HTTPStatus
 }
-
+func svcErr(code, format string, args ...any) *ServiceError {
+	return &ServiceError{Code: code, Message: fmt.Sprintf(format, args...), HTTPStatus: 400}
+}
 func clientError(format string, args ...any) *ServiceError {
-	return &ServiceError{Code: "ClientException", Message: fmt.Sprintf(format, args...), HTTPStatus: 400}
+	return svcErr("ClientException", format, args...)
 }
-
 func invalidParameterError(format string, args ...any) *ServiceError {
-	return &ServiceError{Code: "InvalidParameterException", Message: fmt.Sprintf(format, args...), HTTPStatus: 400}
+	return svcErr("InvalidParameterException", format, args...)
 }
-
 func clusterNotFoundError(ref string) *ServiceError {
-	return &ServiceError{
-		Code:       "ClusterNotFoundException",
-		Message:    fmt.Sprintf("Cluster not found: %s", ref),
-		HTTPStatus: 400,
-	}
+	return svcErr("ClusterNotFoundException", "Cluster not found: %s", ref)
 }
-
-// serviceNotActiveError mirrors AWS's ServiceNotActiveException, which real
-// ECS returns for a mutation (UpdateService, and DeleteService a second time)
-// against a service that is no longer ACTIVE. AWS's own message points the
-// caller at re-creating the service, so this does too.
 func serviceNotActiveError(name string) *ServiceError {
-	return &ServiceError{
-		Code:       "ServiceNotActiveException",
-		Message:    fmt.Sprintf("The service %s is not active. You cannot delete an inactive service. If you have previously deleted this service, you can re-create it with CreateService.", name),
-		HTTPStatus: 400,
-	}
+	return svcErr("ServiceNotActiveException", "The service %s is not active. You cannot delete an inactive service. If you have previously deleted this service, you can re-create it with CreateService.", name)
 }
 
-// Service manages the ECS control plane: clusters, task definitions,
-// services, and task records. It never touches Docker; RunTask/StopTask
-// themselves are implemented by the task runner (T7), which uses the
-// exported record-management methods here to create and update Task rows.
 type Service struct {
-	cfg   *config.Config
-	store *Store
-
-	// serviceChanged is signalled when a service is created or updated.
+	cfg            *config.Config
+	store          *Store
 	serviceChanged chan struct{}
-
-	// taskDrainer is supplied by the runner. Keeping it as a callback avoids a
-	// control-plane -> Docker dependency while still letting Force delete wait
-	// for the actual containers to stop before removing the service record.
-	taskDrainer func(context.Context, *types.Cluster, string) error
-
-	// mu serialises every read-modify-write against the store: NextRevision
-	// followed by SaveTaskDefinition, or GetTask followed by SaveTask, is
-	// otherwise two separate store lock acquisitions and a lost update under
-	// concurrent callers (T7's reconcile loop and log/wait goroutines all
-	// mutate Task records). Lock ordering is always Service.mu -> store's
-	// internal mutex, never the reverse, so this cannot deadlock.
-	mu sync.Mutex
+	taskDrainer    func(context.Context, *types.Cluster, string) error
+	mu             sync.Mutex
 }
 
 func NewService(cfg *config.Config, store *Store) *Service {
@@ -101,46 +66,37 @@ func NewService(cfg *config.Config, store *Store) *Service {
 	}
 	return &Service{cfg: cfg, store: store, serviceChanged: make(chan struct{}, 1)}
 }
-
-// notifyServiceChanged wakes the runner's reconcile loop after a service is
-// created or updated, so it acts at once instead of on its next slow pass.
 func (s *Service) notifyServiceChanged() {
-	if s.serviceChanged == nil {
-		return
-	}
-	select {
-	case s.serviceChanged <- struct{}{}:
-	default:
+	if s.serviceChanged != nil {
+		select {
+		case s.serviceChanged <- struct{}{}:
+		default:
+		}
 	}
 }
-
-// SetTaskDrainer connects the service control plane to the account's ECS
-// runner. It is optional for tests and for callers that only use the control
-// plane; Force delete refuses to remove active tasks when it is absent.
 func (s *Service) SetTaskDrainer(drainer func(context.Context, *types.Cluster, string) error) {
 	s.mu.Lock()
 	s.taskDrainer = drainer
 	s.mu.Unlock()
 }
-
-func (s *Service) Init() error {
-	return s.store.Init()
+func (s *Service) Init() error { return s.store.Init() }
+func (s *Service) Close()      { s.store.Close() }
+func (s *Service) ListTaskDefinitionRefs() []TaskDefinitionRef {
+	return s.store.ListTaskDefinitionRefs()
 }
-
-// --- Clusters ----------------------------------------------------------------
+func (s *Service) GetTask(taskRef string) (*types.Task, error) { return s.getTaskByRef(taskRef) }
+func serviceGroup(serviceName string) string                   { return "service:" + serviceName }
 
 func (s *Service) CreateCluster(in *types.CreateClusterInput) (*types.CreateClusterOutput, error) {
 	name := defaultClusterName
-	if in != nil && strings.TrimSpace(in.ClusterName) != "" {
-		name = strings.TrimSpace(in.ClusterName)
+	if in != nil {
+		name = cmp.Or(strings.TrimSpace(in.ClusterName), defaultClusterName)
 	}
 	if !resourceNamePattern.MatchString(name) {
 		return nil, invalidParameterError("Invalid cluster name: %s", name)
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	var tags []types.Tag
 	if in != nil {
 		if err := validateTags(in.Tags); err != nil {
@@ -148,92 +104,64 @@ func (s *Service) CreateCluster(in *types.CreateClusterInput) (*types.CreateClus
 		}
 		tags = cloneTags(in.Tags)
 	}
-
 	if existing, err := s.store.GetCluster(name); err == nil {
 		s.hydrateClusterCounts(existing)
 		return &types.CreateClusterOutput{Cluster: existing}, nil
 	}
-
-	cluster := &types.Cluster{
-		ClusterName: name,
-		ClusterArn:  clusterARN(s.cfg, name),
-		Status:      types.ClusterStatusActive,
-		Tags:        tags,
-	}
+	cluster := &types.Cluster{ClusterName: name, ClusterArn: clusterARN(s.cfg, name), Status: types.ClusterStatusActive, Tags: tags}
 	if err := s.store.SaveCluster(cluster); err != nil {
 		return nil, err
 	}
 	return &types.CreateClusterOutput{Cluster: cluster}, nil
 }
 
-func (s *Service) ListClusters(in *types.ListClustersInput) (*types.ListClustersOutput, error) {
-	// Ensure "default" shows up even if nothing has explicitly created it yet,
-	// matching AWS's implicit-default-cluster behaviour.
+func (s *Service) ListClusters(_ *types.ListClustersInput) (*types.ListClustersOutput, error) {
 	if _, err := s.ensureDefaultCluster(); err != nil {
 		return nil, err
 	}
 	clusters := s.store.ListClusters()
-	arns := make([]string, 0, len(clusters))
-	for _, c := range clusters {
-		arns = append(arns, c.ClusterArn)
+	arns := make([]string, len(clusters))
+	for i, c := range clusters {
+		arns[i] = c.ClusterArn
 	}
 	return &types.ListClustersOutput{ClusterArns: arns}, nil
 }
 
 func (s *Service) DescribeClusters(in *types.DescribeClustersInput) (*types.DescribeClustersOutput, error) {
-	var refs []string
-	var include []string
+	var refs, include []string
 	if in != nil {
-		refs = in.Clusters
-		include = in.Include
+		refs, include = in.Clusters, in.Include
 	}
 	if len(refs) == 0 {
 		refs = []string{defaultClusterName}
 	}
-	withTags := includesTag(include)
-
-	out := &types.DescribeClustersOutput{}
+	withTags, out := includesTag(include), &types.DescribeClustersOutput{}
 	for _, ref := range refs {
 		name := clusterNameFromRef(ref)
-		var (
-			cluster *types.Cluster
-			err     error
-		)
+		cluster, err := s.store.GetCluster(name)
 		if name == defaultClusterName {
 			cluster, err = s.ensureDefaultCluster()
-		} else {
-			cluster, err = s.store.GetCluster(name)
 		}
 		if err != nil {
-			out.Failures = append(out.Failures, types.Failure{
-				Arn:    ref,
-				Reason: "MISSING",
-				Detail: fmt.Sprintf("cluster %s does not exist", name),
-			})
+			out.Failures = append(out.Failures, types.Failure{Arn: ref, Reason: "MISSING", Detail: fmt.Sprintf("cluster %s does not exist", name)})
 			continue
 		}
 		s.hydrateClusterCounts(cluster)
-		clusterCopy := *cluster
 		if !withTags {
-			clusterCopy.Tags = nil
+			cluster.Tags = nil
 		}
-		out.Clusters = append(out.Clusters, clusterCopy)
+		out.Clusters = append(out.Clusters, *cluster)
 	}
 	return out, nil
 }
 
-// DeleteCluster deletes a cluster by name or ARN. There is no
-// DeleteClusterInput/Output pair in pkg/types/ecs.go (T1 didn't define one,
-// unlike every other action here), so this takes and returns plain values.
 func (s *Service) DeleteCluster(ref string) (*types.Cluster, error) {
 	name := clusterNameFromRef(ref)
 	if name == "" {
 		return nil, invalidParameterError("Cluster is required")
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	cluster, err := s.store.GetCluster(name)
 	if err != nil {
 		return nil, clusterNotFoundError(ref)
@@ -252,15 +180,9 @@ func (s *Service) DeleteCluster(ref string) (*types.Cluster, error) {
 	return cluster, nil
 }
 
-// ResolveCluster resolves a cluster reference (bare name or ARN, "" meaning
-// "default") to its record, creating the implicit default cluster on first
-// use the way AWS behaves.
 func (s *Service) ResolveCluster(ref string) (*types.Cluster, error) {
 	name := clusterNameFromRef(ref)
-	if name == "" {
-		name = defaultClusterName
-	}
-	if name == defaultClusterName {
+	if name == "" || name == defaultClusterName {
 		return s.ensureDefaultCluster()
 	}
 	cluster, err := s.store.GetCluster(name)
@@ -269,31 +191,18 @@ func (s *Service) ResolveCluster(ref string) (*types.Cluster, error) {
 	}
 	return cluster, nil
 }
-
 func (s *Service) ensureDefaultCluster() (*types.Cluster, error) {
-	if cluster, err := s.store.GetCluster(defaultClusterName); err == nil {
-		return cluster, nil
+	if c, err := s.store.GetCluster(defaultClusterName); err == nil {
+		return c, nil
 	}
-	cluster := &types.Cluster{
-		ClusterName: defaultClusterName,
-		ClusterArn:  clusterARN(s.cfg, defaultClusterName),
-		Status:      types.ClusterStatusActive,
-	}
-	if err := s.store.SaveCluster(cluster); err != nil {
+	c := &types.Cluster{ClusterName: defaultClusterName, ClusterArn: clusterARN(s.cfg, defaultClusterName), Status: types.ClusterStatusActive}
+	if err := s.store.SaveCluster(c); err != nil {
 		return nil, err
 	}
-	return cluster, nil
+	return c, nil
 }
-
-// hydrateClusterCounts recomputes the derived task/service counts on cluster
-// from current store state, rather than tracking them as persisted state that
-// could drift from the tasks/services actually recorded.
 func (s *Service) hydrateClusterCounts(cluster *types.Cluster) {
-	cluster.RunningTasksCount = 0
-	cluster.PendingTasksCount = 0
-	cluster.ActiveServicesCount = 0
-	cluster.RegisteredContainerInstancesCount = 0
-
+	cluster.RunningTasksCount, cluster.PendingTasksCount, cluster.ActiveServicesCount, cluster.RegisteredContainerInstancesCount = 0, 0, 0, 0
 	for _, t := range s.store.ListTasks(cluster.ClusterArn) {
 		switch t.LastStatus {
 		case types.TaskStatusRunning:
@@ -309,31 +218,78 @@ func (s *Service) hydrateClusterCounts(cluster *types.Cluster) {
 	}
 }
 
-// --- Task definitions ----------------------------------------------------------
+func validateDependsOn(cds []types.ContainerDefinition, names map[string]bool) *ServiceError {
+	essential, adj := make(map[string]bool, len(cds)), make(map[string][]string, len(cds))
+	for _, cd := range cds {
+		essential[cd.Name] = cd.Essential == nil || *cd.Essential
+	}
+	for _, cd := range cds {
+		for _, dep := range cd.DependsOn {
+			switch {
+			case !names[dep.ContainerName]:
+				return clientError("container %s depends on unknown container %s", cd.Name, dep.ContainerName)
+			case dep.ContainerName == cd.Name:
+				return clientError("container %s cannot depend on itself", cd.Name)
+			case dep.Condition != types.ContainerConditionStart && dep.Condition != types.ContainerConditionComplete &&
+				dep.Condition != types.ContainerConditionSuccess && dep.Condition != types.ContainerConditionHealthy:
+				return clientError("container %s: unsupported dependsOn condition %q", cd.Name, dep.Condition)
+			case (dep.Condition == types.ContainerConditionComplete || dep.Condition == types.ContainerConditionSuccess) && essential[dep.ContainerName]:
+				return clientError("container %s: dependsOn condition %s can't be set on essential container %s", cd.Name, dep.Condition, dep.ContainerName)
+			}
+			adj[cd.Name] = append(adj[cd.Name], dep.ContainerName)
+		}
+	}
+	state := make(map[string]int, len(adj))
+	var path []string
+	var visit func(string) string
+	visit = func(node string) string {
+		if state[node] == 1 {
+			return strings.Join(append(path, node), " -> ")
+		}
+		if state[node] == 2 {
+			return ""
+		}
+		state[node] = 1
+		path = append(path, node)
+		for _, dep := range adj[node] {
+			if c := visit(dep); c != "" {
+				return c
+			}
+		}
+		path, state[node] = path[:len(path)-1], 2
+		return ""
+	}
+	for node := range adj {
+		if state[node] == 0 {
+			if c := visit(node); c != "" {
+				return clientError("container dependency cycle detected: %s", c)
+			}
+		}
+	}
+	return nil
+}
 
 func (s *Service) RegisterTaskDefinition(in *types.RegisterTaskDefinitionInput) (*types.RegisterTaskDefinitionOutput, error) {
 	if in == nil {
 		return nil, invalidParameterError("RegisterTaskDefinition input is required")
 	}
 	family := strings.TrimSpace(in.Family)
-	if family == "" {
+	switch {
+	case family == "":
 		return nil, invalidParameterError("Family is required")
-	}
-	if !resourceNamePattern.MatchString(family) {
+	case !resourceNamePattern.MatchString(family):
 		return nil, invalidParameterError("Invalid family name: %s", family)
-	}
-	if len(in.ContainerDefinitions) == 0 {
+	case len(in.ContainerDefinitions) == 0:
 		return nil, invalidParameterError("ContainerDefinitions must contain at least one entry")
 	}
 	names := make(map[string]bool, len(in.ContainerDefinitions))
 	for _, cd := range in.ContainerDefinitions {
-		if strings.TrimSpace(cd.Name) == "" {
+		switch {
+		case strings.TrimSpace(cd.Name) == "":
 			return nil, invalidParameterError("Container definition Name is required")
-		}
-		if strings.TrimSpace(cd.Image) == "" {
+		case strings.TrimSpace(cd.Image) == "":
 			return nil, invalidParameterError("Container definition %s: Image is required", cd.Name)
-		}
-		if names[cd.Name] {
+		case names[cd.Name]:
 			return nil, invalidParameterError("Container definition names must be unique, duplicate: %s", cd.Name)
 		}
 		names[cd.Name] = true
@@ -344,7 +300,6 @@ func (s *Service) RegisterTaskDefinition(in *types.RegisterTaskDefinitionInput) 
 	if err := validateTags(in.Tags); err != nil {
 		return nil, err
 	}
-
 	networkMode, err := normalizeNetworkMode(in.NetworkMode)
 	if err != nil {
 		return nil, invalidParameterError("%v", err)
@@ -352,42 +307,21 @@ func (s *Service) RegisterTaskDefinition(in *types.RegisterTaskDefinitionInput) 
 	if err := validateNetworkMode(networkMode, in.ContainerDefinitions); err != nil {
 		return nil, invalidParameterError("%v", err)
 	}
-	resourceDefinition := &types.TaskDefinition{
-		Cpu:                  in.Cpu,
-		Memory:               in.Memory,
-		ContainerDefinitions: in.ContainerDefinitions,
-	}
-	if _, err := resolveTaskContainerResources(resourceDefinition); err != nil {
+	if _, err := resolveTaskContainerResources(&types.TaskDefinition{Cpu: in.Cpu, Memory: in.Memory, ContainerDefinitions: in.ContainerDefinitions}); err != nil {
 		return nil, invalidParameterError("%v", err)
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	revision := s.store.NextRevision(family)
-	containerDefs := make([]types.ContainerDefinition, len(in.ContainerDefinitions))
-	copy(containerDefs, in.ContainerDefinitions)
-
+	rev := s.store.NextRevision(family)
 	td := &types.TaskDefinition{
-		TaskDefinitionArn:       taskDefinitionARN(s.cfg, family, revision),
-		Family:                  family,
-		Revision:                revision,
-		ContainerDefinitions:    containerDefs,
-		Cpu:                     in.Cpu,
-		Memory:                  in.Memory,
-		NetworkMode:             networkMode,
-		Status:                  types.TaskDefinitionStatusActive,
-		RequiresCompatibilities: append([]string(nil), in.RequiresCompatibilities...),
-		RegisteredAt:            time.Now().UTC(),
-		TaskRoleArn:             in.TaskRoleArn,
-		ExecutionRoleArn:        in.ExecutionRoleArn,
-		PidMode:                 in.PidMode,
-		IpcMode:                 in.IpcMode,
-		RuntimePlatform:         in.RuntimePlatform,
-		EphemeralStorage:        in.EphemeralStorage,
-		Volumes:                 append([]types.Volume(nil), in.Volumes...),
-		PlacementConstraints:    append([]types.PlacementConstraint(nil), in.PlacementConstraints...),
-		Tags:                    cloneTags(in.Tags),
+		TaskDefinitionArn: taskDefinitionARN(s.cfg, family, rev), Family: family, Revision: rev,
+		ContainerDefinitions: slices.Clone(in.ContainerDefinitions), Cpu: in.Cpu, Memory: in.Memory,
+		NetworkMode: networkMode, Status: types.TaskDefinitionStatusActive,
+		RequiresCompatibilities: slices.Clone(in.RequiresCompatibilities), RegisteredAt: time.Now().UTC(),
+		TaskRoleArn: in.TaskRoleArn, ExecutionRoleArn: in.ExecutionRoleArn, PidMode: in.PidMode, IpcMode: in.IpcMode,
+		RuntimePlatform: in.RuntimePlatform, EphemeralStorage: in.EphemeralStorage,
+		Volumes: slices.Clone(in.Volumes), PlacementConstraints: slices.Clone(in.PlacementConstraints),
+		Tags: cloneTags(in.Tags),
 	}
 	if err := s.store.SaveTaskDefinition(td); err != nil {
 		return nil, err
@@ -395,9 +329,6 @@ func (s *Service) RegisterTaskDefinition(in *types.RegisterTaskDefinitionInput) 
 	return &types.RegisterTaskDefinitionOutput{TaskDefinition: td, Tags: cloneTags(td.Tags)}, nil
 }
 
-// DescribeTaskDefinition resolves ref to a TaskDefinition record. Tags is
-// only populated when include contains "TAGS", matching real ECS (tags sit
-// at the top level of the output, never inside TaskDefinition itself).
 func (s *Service) DescribeTaskDefinition(ref string, include []string) (*types.DescribeTaskDefinitionOutput, error) {
 	td, err := s.resolveTaskDefinition(ref)
 	if err != nil {
@@ -410,118 +341,59 @@ func (s *Service) DescribeTaskDefinition(ref string, include []string) (*types.D
 	return out, nil
 }
 
-// ListTaskDefinitions returns task-definition ARNs in family/revision order.
-// AWS defaults this operation to ACTIVE definitions and ascending order.
 func (s *Service) ListTaskDefinitions(in *types.ListTaskDefinitionsInput) (*types.ListTaskDefinitionsOutput, error) {
-	familyPrefix := ""
-	maxResults := maxTaskDefinitionListResults
-	nextToken := ""
-	sortOrder := types.TaskDefinitionSortAscending
-	status := types.TaskDefinitionStatusActive
+	familyPrefix, nextToken, maxResults := "", "", maxTaskDefinitionListResults
+	sortOrder, status := types.TaskDefinitionSortAscending, types.TaskDefinitionStatusActive
 	if in != nil {
-		familyPrefix = strings.TrimSpace(in.FamilyPrefix)
-		if in.MaxResults != 0 {
-			maxResults = in.MaxResults
-		}
-		nextToken = in.NextToken
-		if strings.TrimSpace(in.Sort) != "" {
-			sortOrder = strings.ToUpper(strings.TrimSpace(in.Sort))
-		}
-		if strings.TrimSpace(in.Status) != "" {
-			status = strings.ToUpper(strings.TrimSpace(in.Status))
-		}
+		familyPrefix, nextToken, maxResults = strings.TrimSpace(in.FamilyPrefix), in.NextToken, cmp.Or(in.MaxResults, maxResults)
+		sortOrder = strings.ToUpper(cmp.Or(strings.TrimSpace(in.Sort), sortOrder))
+		status = strings.ToUpper(cmp.Or(strings.TrimSpace(in.Status), status))
 	}
-
-	if maxResults < 1 || maxResults > maxTaskDefinitionListResults {
+	switch {
+	case maxResults < 1 || maxResults > maxTaskDefinitionListResults:
 		return nil, invalidParameterError("MaxResults must be between 1 and %d", maxTaskDefinitionListResults)
-	}
-	if sortOrder != types.TaskDefinitionSortAscending && sortOrder != types.TaskDefinitionSortDescending {
+	case sortOrder != types.TaskDefinitionSortAscending && sortOrder != types.TaskDefinitionSortDescending:
 		return nil, invalidParameterError("Sort must be ASC or DESC")
-	}
-	switch status {
-	case types.TaskDefinitionStatusActive, types.TaskDefinitionStatusInactive, types.TaskDefinitionStatusDeleteInProgress:
-	default:
+	case status != types.TaskDefinitionStatusActive && status != types.TaskDefinitionStatusInactive && status != types.TaskDefinitionStatusDeleteInProgress:
 		return nil, invalidParameterError("Status must be ACTIVE, INACTIVE, or DELETE_IN_PROGRESS")
 	}
-
-	offset, err := parseTaskDefinitionNextToken(nextToken)
-	if err != nil {
-		return nil, invalidParameterError("NextToken is invalid")
-	}
-
-	// Refs carry the status and ARN and nothing else, so filtering a status out
-	// of every revision no longer deep-clones every container definition to read
-	// two fields.
-	refs := s.store.ListTaskDefinitionRefs()
-	arns := make([]string, 0, len(refs))
-	appendRef := func(ref TaskDefinitionRef) {
-		if familyPrefix != "" && !strings.HasPrefix(ref.Family, familyPrefix) {
-			return
+	offset := 0
+	if tok := strings.TrimSpace(nextToken); tok != "" {
+		v, err := strconv.Atoi(tok)
+		if err != nil || v < 0 {
+			return nil, invalidParameterError("NextToken is invalid")
 		}
-		if ref.Status == status {
+		offset = v
+	}
+	refs := s.store.ListTaskDefinitionRefs()
+	if sortOrder == types.TaskDefinitionSortDescending {
+		slices.Reverse(refs)
+	}
+	arns := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if (familyPrefix == "" || strings.HasPrefix(ref.Family, familyPrefix)) && ref.Status == status {
 			arns = append(arns, ref.Arn)
 		}
 	}
-	if sortOrder == types.TaskDefinitionSortDescending {
-		// Families descending, and within each family the newest revision
-		// first, which is the reverse of the order the refs arrive in.
-		for i, j := 0, len(refs)-1; i < j; i, j = i+1, j-1 {
-			refs[i], refs[j] = refs[j], refs[i]
-		}
-	}
-	for _, ref := range refs {
-		appendRef(ref)
-	}
-
 	if offset >= len(arns) {
 		return &types.ListTaskDefinitionsOutput{TaskDefinitionArns: []string{}}, nil
 	}
-	end := offset + maxResults
-	if end > len(arns) {
-		end = len(arns)
-	}
-	next := ""
+	end, next := min(offset+maxResults, len(arns)), ""
 	if end < len(arns) {
 		next = strconv.Itoa(end)
 	}
-	return &types.ListTaskDefinitionsOutput{
-		TaskDefinitionArns: arns[offset:end],
-		NextToken:          next,
-	}, nil
+	return &types.ListTaskDefinitionsOutput{TaskDefinitionArns: arns[offset:end], NextToken: next}, nil
 }
 
-// ListTaskDefinitionRefs returns every registered task-definition revision as a
-// light ref — ARN, family, revision and status — in family/revision order,
-// including INACTIVE ones. A caller that only needs to name revisions (the
-// dashboard's task-definition list) should use this rather than listing and
-// describing each one.
-func (s *Service) ListTaskDefinitionRefs() []TaskDefinitionRef {
-	return s.store.ListTaskDefinitionRefs()
-}
-
-func parseTaskDefinitionNextToken(token string) (int, error) {
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return 0, nil
-	}
-	offset, err := strconv.Atoi(token)
-	if err != nil || offset < 0 {
-		return 0, fmt.Errorf("invalid token")
-	}
-	return offset, nil
-}
-
-// resolveTaskDefinition resolves a bare family (latest ACTIVE revision),
-// "family:revision", or full ARN to a TaskDefinition record.
 func (s *Service) resolveTaskDefinition(ref string) (*types.TaskDefinition, error) {
-	family, revision, hasRevision, err := parseTaskDefinitionRef(ref)
+	family, rev, hasRev, err := parseTaskDefinitionRef(ref)
 	if err != nil {
 		return nil, clientError("Unable to describe task definition: %v", err)
 	}
-	if hasRevision {
-		td, err := s.store.GetTaskDefinition(family, revision)
+	if hasRev {
+		td, err := s.store.GetTaskDefinition(family, rev)
 		if err != nil {
-			return nil, clientError("Unable to describe task definition: %s:%d does not exist.", family, revision)
+			return nil, clientError("Unable to describe task definition: %s:%d does not exist.", family, rev)
 		}
 		return td, nil
 	}
@@ -532,24 +404,19 @@ func (s *Service) resolveTaskDefinition(ref string) (*types.TaskDefinition, erro
 	return td, nil
 }
 
-// DeregisterTaskDefinition marks one specific revision INACTIVE. AWS requires
-// an explicit revision here (a bare family name is not accepted), since
-// deregistering "the latest" would be ambiguous once more get registered.
 func (s *Service) DeregisterTaskDefinition(ref string) (*types.DescribeTaskDefinitionOutput, error) {
-	family, revision, hasRevision, err := parseTaskDefinitionRef(ref)
+	family, rev, hasRev, err := parseTaskDefinitionRef(ref)
 	if err != nil {
 		return nil, clientError("Unable to deregister task definition: %v", err)
 	}
-	if !hasRevision {
+	if !hasRev {
 		return nil, invalidParameterError("TaskDefinition must include a revision, e.g. %s:1", family)
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	td, err := s.store.GetTaskDefinition(family, revision)
+	td, err := s.store.GetTaskDefinition(family, rev)
 	if err != nil {
-		return nil, clientError("Unable to deregister task definition: %s:%d does not exist.", family, revision)
+		return nil, clientError("Unable to deregister task definition: %s:%d does not exist.", family, rev)
 	}
 	td.Status = types.TaskDefinitionStatusInactive
 	if err := s.store.SaveTaskDefinition(td); err != nil {
@@ -558,12 +425,6 @@ func (s *Service) DeregisterTaskDefinition(ref string) (*types.DescribeTaskDefin
 	return &types.DescribeTaskDefinitionOutput{TaskDefinition: td}, nil
 }
 
-// --- Task records (created and driven by T7; T4 owns the record only) --------
-
-// NewTaskRecord creates a task record in PROVISIONING for one instantiation
-// of taskDef within cluster. The caller (T7's runner) drives the container
-// and calls the Set* methods below as the container's real lifecycle
-// progresses.
 func (s *Service) NewTaskRecord(cluster *types.Cluster, taskDef *types.TaskDefinition, overrides *types.TaskOverride, launchType, group string) (*types.Task, error) {
 	if cluster == nil {
 		return nil, invalidParameterError("cluster is required")
@@ -571,91 +432,80 @@ func (s *Service) NewTaskRecord(cluster *types.Cluster, taskDef *types.TaskDefin
 	if taskDef == nil {
 		return nil, invalidParameterError("task definition is required")
 	}
-	if launchType == "" {
-		launchType = types.LaunchTypeFargate
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	taskID := strings.ReplaceAll(uuid.NewString(), "-", "")
-	arn := taskARN(s.cfg, cluster.ClusterName, taskID)
-
 	containers := make([]types.TaskContainer, len(taskDef.ContainerDefinitions))
 	for i, cd := range taskDef.ContainerDefinitions {
-		containerID := strings.ReplaceAll(uuid.NewString(), "-", "")
-		containers[i] = types.TaskContainer{
-			Name:         cd.Name,
-			ContainerArn: containerARN(s.cfg, cluster.ClusterName, taskID, containerID),
-			LastStatus:   types.TaskStatusProvisioning,
-		}
+		cid := strings.ReplaceAll(uuid.NewString(), "-", "")
+		containers[i] = types.TaskContainer{Name: cd.Name, ContainerArn: containerARN(s.cfg, cluster.ClusterName, taskID, cid), LastStatus: types.TaskStatusProvisioning}
 	}
-
 	task := &types.Task{
-		TaskArn:           arn,
-		ClusterArn:        cluster.ClusterArn,
-		TaskDefinitionArn: taskDef.TaskDefinitionArn,
-		Group:             group,
-		LaunchType:        launchType,
-		LastStatus:        types.TaskStatusProvisioning,
-		DesiredStatus:     types.TaskDesiredStatusRunning,
-		Containers:        containers,
-		CreatedAt:         time.Now().UTC(),
+		TaskArn: taskARN(s.cfg, cluster.ClusterName, taskID), ClusterArn: cluster.ClusterArn,
+		TaskDefinitionArn: taskDef.TaskDefinitionArn, Group: group, LaunchType: cmp.Or(launchType, types.LaunchTypeFargate),
+		LastStatus: types.TaskStatusProvisioning, DesiredStatus: types.TaskDesiredStatusRunning,
+		Containers: containers, CreatedAt: time.Now().UTC(), Overrides: overrides,
 	}
-	// Overrides is stored so DescribeTasks can echo back taskRoleArn /
-	// executionRoleArn / cpu / memory overrides (real ECS does the same);
-	// the runner still consumes overrides directly off the RunTask input to
-	// build the container rather than reading them back off the task.
-	task.Overrides = overrides
-
 	if err := s.store.SaveTask(task); err != nil {
 		return nil, err
 	}
 	return task, nil
 }
 
-// SetTaskStatus transitions a task's LastStatus, recording StartedAt/StoppedAt
-// as appropriate. It is a pure record update — it does not touch Docker.
-func (s *Service) SetTaskStatus(taskArn, status string) (*types.Task, error) {
+func (s *Service) mutateTask(taskArn string, fn func(*types.Task)) (*types.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	task, err := s.getTaskByRef(taskArn)
 	if err != nil {
 		return nil, err
 	}
-	task.LastStatus = status
-	now := time.Now().UTC()
-	if status == types.TaskStatusRunning && task.StartedAt == nil {
-		task.StartedAt = &now
-	}
-	if status == types.TaskStatusStopped && task.StoppedAt == nil {
-		task.StoppedAt = &now
-	}
+	fn(task)
 	if err := s.store.SaveTask(task); err != nil {
 		return nil, err
 	}
 	return task, nil
 }
+func (s *Service) mutateContainer(taskArn, containerName string, fn func(*types.Task, *types.TaskContainer)) (*types.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	task, err := s.getTaskByRef(taskArn)
+	if err != nil {
+		return nil, err
+	}
+	for i := range task.Containers {
+		if task.Containers[i].Name == containerName {
+			fn(task, &task.Containers[i])
+			if err := s.store.SaveTask(task); err != nil {
+				return nil, err
+			}
+			return task, nil
+		}
+	}
+	return nil, clientError("container %s not found on task %s", containerName, taskArn)
+}
 
-// SetTaskRunningIfDesired transitions a task to RUNNING only while its desired
-// status is still RUNNING. Launch and StopTask can overlap, so doing the check
-// and write under the service lock prevents a stop request from being erased by
-// the final step of a launch.
+func (s *Service) SetTaskStatus(taskArn, status string) (*types.Task, error) {
+	return s.mutateTask(taskArn, func(t *types.Task) {
+		t.LastStatus = status
+		now := time.Now().UTC()
+		if status == types.TaskStatusRunning && t.StartedAt == nil {
+			t.StartedAt = &now
+		}
+		if status == types.TaskStatusStopped && t.StoppedAt == nil {
+			t.StoppedAt = &now
+		}
+	})
+}
 func (s *Service) SetTaskRunningIfDesired(taskArn string) (*types.Task, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	task, err := s.getTaskByRef(taskArn)
-	if err != nil {
-		return nil, false, err
-	}
-	if task.DesiredStatus == types.TaskDesiredStatusStopped {
-		return task, false, nil
+	if err != nil || task.DesiredStatus == types.TaskDesiredStatusStopped {
+		return task, false, err
 	}
 	task.LastStatus = types.TaskStatusRunning
-	now := time.Now().UTC()
 	if task.StartedAt == nil {
+		now := time.Now().UTC()
 		task.StartedAt = &now
 	}
 	if err := s.store.SaveTask(task); err != nil {
@@ -663,233 +513,52 @@ func (s *Service) SetTaskRunningIfDesired(taskArn string) (*types.Task, bool, er
 	}
 	return task, true, nil
 }
-
-// SetTaskDesiredStatus records the desired status a caller (or the
-// reconcile loop) wants the task to reach.
 func (s *Service) SetTaskDesiredStatus(taskArn, status string) (*types.Task, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	task, err := s.getTaskByRef(taskArn)
-	if err != nil {
-		return nil, err
-	}
-	task.DesiredStatus = status
-	if err := s.store.SaveTask(task); err != nil {
-		return nil, err
-	}
-	return task, nil
+	return s.mutateTask(taskArn, func(t *types.Task) { t.DesiredStatus = status })
 }
-
-// SetTaskCorrelationID records the trace correlation ID assigned to a task
-// at launch (see types.Task.CorrelationID / types.RunTaskInput.CorrelationID),
-// so DescribeTasks/overview callers can tie a task back to its trace. Not
-// part of the AWS wire shape — internal/api/ecs/wire.go keeps it off
-// wireTask deliberately.
 func (s *Service) SetTaskCorrelationID(taskArn, correlationID string) (*types.Task, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	task, err := s.getTaskByRef(taskArn)
-	if err != nil {
-		return nil, err
-	}
-	task.CorrelationID = correlationID
-	if err := s.store.SaveTask(task); err != nil {
-		return nil, err
-	}
-	return task, nil
+	return s.mutateTask(taskArn, func(t *types.Task) { t.CorrelationID = correlationID })
 }
-
-// StopTaskRecord marks a task's desired status STOPPED and records the
-// reason, for use by the runner's StopTask before it stops the container.
 func (s *Service) StopTaskRecord(taskArn, reason string) (*types.Task, error) {
 	return s.StopTaskRecordWithCode(taskArn, "", reason)
 }
-
-// StopTaskRecordWithCode is StopTaskRecord that also records the AWS stopCode
-// (types.TaskStopCode*). An empty stopCode leaves any existing code intact.
 func (s *Service) StopTaskRecordWithCode(taskArn, stopCode, reason string) (*types.Task, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	task, err := s.getTaskByRef(taskArn)
-	if err != nil {
-		return nil, err
-	}
-	task.DesiredStatus = types.TaskDesiredStatusStopped
-	task.StoppedReason = reason
-	if stopCode != "" {
-		task.StopCode = stopCode
-	}
-	if err := s.store.SaveTask(task); err != nil {
-		return nil, err
-	}
-	return task, nil
+	return s.mutateTask(taskArn, func(t *types.Task) {
+		t.DesiredStatus, t.StoppedReason, t.StopCode = types.TaskDesiredStatusStopped, reason, cmp.Or(stopCode, t.StopCode)
+	})
 }
-
-// SetContainerStatus updates one container's LastStatus within a task.
+func (s *Service) SetTaskTags(taskArn string, tags []types.Tag) (*types.Task, error) {
+	if len(tags) == 0 {
+		return s.GetTask(taskArn)
+	}
+	return s.mutateTask(taskArn, func(t *types.Task) { t.Tags = cloneTags(tags) })
+}
 func (s *Service) SetContainerStatus(taskArn, containerName, status string) (*types.Task, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	task, err := s.getTaskByRef(taskArn)
-	if err != nil {
-		return nil, err
-	}
-	if !s.mutateContainer(task, containerName, func(c *types.TaskContainer) {
-		c.LastStatus = status
-	}) {
-		return nil, clientError("container %s not found on task %s", containerName, taskArn)
-	}
-	if err := s.store.SaveTask(task); err != nil {
-		return nil, err
-	}
-	return task, nil
+	return s.mutateContainer(taskArn, containerName, func(_ *types.Task, c *types.TaskContainer) { c.LastStatus = status })
 }
-
-// SetContainerID records the Docker runtime ID for one task container. The
-// ID is persisted with the task so a new runner can reconnect its in-memory
-// lifecycle bookkeeping after a Tarn restart.
 func (s *Service) SetContainerID(taskArn, containerName, containerID string) (*types.Task, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	task, err := s.getTaskByRef(taskArn)
-	if err != nil {
-		return nil, err
-	}
-	if !s.mutateContainer(task, containerName, func(c *types.TaskContainer) {
-		c.ContainerID = containerID
-	}) {
-		return nil, clientError("container %s not found on task %s", containerName, taskArn)
-	}
-	if err := s.store.SaveTask(task); err != nil {
-		return nil, err
-	}
-	return task, nil
+	return s.mutateContainer(taskArn, containerName, func(_ *types.Task, c *types.TaskContainer) { c.ContainerID = containerID })
 }
-
-// SetContainerNetworkBindings records the published host ports for one
-// container, the runtime counterpart to the task definition's PortMappings.
 func (s *Service) SetContainerNetworkBindings(taskArn, containerName string, bindings []types.NetworkBinding) (*types.Task, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	task, err := s.getTaskByRef(taskArn)
-	if err != nil {
-		return nil, err
-	}
-	if !s.mutateContainer(task, containerName, func(c *types.TaskContainer) {
-		c.NetworkBindings = append([]types.NetworkBinding(nil), bindings...)
-	}) {
-		return nil, clientError("container %s not found on task %s", containerName, taskArn)
-	}
-	if err := s.store.SaveTask(task); err != nil {
-		return nil, err
-	}
-	return task, nil
+	return s.mutateContainer(taskArn, containerName, func(_ *types.Task, c *types.TaskContainer) { c.NetworkBindings = slices.Clone(bindings) })
 }
-
-// SetContainerExitCode records a container's exit code and reason. exitCode
-// is a pointer straight through to types.TaskContainer.ExitCode: nil must
-// never be collapsed to 0, since nil means "has not exited".
 func (s *Service) SetContainerExitCode(taskArn, containerName string, exitCode *int64, reason string) (*types.Task, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	task, err := s.getTaskByRef(taskArn)
-	if err != nil {
-		return nil, err
-	}
-	if !s.mutateContainer(task, containerName, func(c *types.TaskContainer) {
-		if exitCode != nil {
-			v := *exitCode
-			c.ExitCode = &v
-		} else {
-			c.ExitCode = nil
-		}
-		c.Reason = reason
-	}) {
-		return nil, clientError("container %s not found on task %s", containerName, taskArn)
-	}
-	if err := s.store.SaveTask(task); err != nil {
-		return nil, err
-	}
-	return task, nil
+	return s.mutateContainer(taskArn, containerName, func(_ *types.Task, c *types.TaskContainer) {
+		c.ExitCode, c.Reason = deepClone(exitCode), reason
+	})
 }
-
-// SetContainerHealthStatus records one container's Docker HEALTHCHECK result
-// and recomputes the task's aggregate HealthStatus (UNHEALTHY if any
-// container is unhealthy, else UNKNOWN if any is unknown, else HEALTHY —
-// counting only containers that report a health check at all).
 func (s *Service) SetContainerHealthStatus(taskArn, containerName, status string) (*types.Task, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	task, err := s.getTaskByRef(taskArn)
-	if err != nil {
-		return nil, err
-	}
-	if !s.mutateContainer(task, containerName, func(c *types.TaskContainer) {
+	return s.mutateContainer(taskArn, containerName, func(t *types.Task, c *types.TaskContainer) {
 		c.HealthStatus = status
-	}) {
-		return nil, clientError("container %s not found on task %s", containerName, taskArn)
-	}
-	task.HealthStatus = aggregateTaskHealthStatus(task.Containers)
-	if err := s.store.SaveTask(task); err != nil {
-		return nil, err
-	}
-	return task, nil
-}
-
-// aggregateTaskHealthStatus rolls up every container's HealthStatus into the
-// task-level value DescribeTasks reports, mirroring AWS: UNHEALTHY wins over
-// UNKNOWN wins over HEALTHY. Containers with no health check (empty
-// HealthStatus) are not counted; the result is "" when none report one.
-func aggregateTaskHealthStatus(containers []types.TaskContainer) string {
-	seen := false
-	unhealthy := false
-	unknown := false
-	for _, c := range containers {
-		switch c.HealthStatus {
-		case "":
-			continue
-		case types.HealthStatusUnhealthy:
-			seen = true
-			unhealthy = true
-		case types.HealthStatusUnknown:
-			seen = true
-			unknown = true
-		case types.HealthStatusHealthy:
-			seen = true
+		rank := map[string]int{types.HealthStatusHealthy: 1, types.HealthStatusUnknown: 2, types.HealthStatusUnhealthy: 3}
+		best := ""
+		for _, tc := range t.Containers {
+			if rank[tc.HealthStatus] > rank[best] {
+				best = tc.HealthStatus
+			}
 		}
-	}
-	if !seen {
-		return ""
-	}
-	if unhealthy {
-		return types.HealthStatusUnhealthy
-	}
-	if unknown {
-		return types.HealthStatusUnknown
-	}
-	return types.HealthStatusHealthy
-}
-
-func (s *Service) mutateContainer(task *types.Task, containerName string, fn func(*types.TaskContainer)) bool {
-	for i := range task.Containers {
-		if task.Containers[i].Name == containerName {
-			fn(&task.Containers[i])
-			return true
-		}
-	}
-	return false
-}
-
-// GetTask resolves a bare task ID or full ARN to its record.
-func (s *Service) GetTask(taskRef string) (*types.Task, error) {
-	return s.getTaskByRef(taskRef)
+		t.HealthStatus = best
+	})
 }
 
 func (s *Service) getTaskByRef(ref string) (*types.Task, error) {
@@ -905,13 +574,6 @@ func (s *Service) getTaskByRef(ref string) (*types.Task, error) {
 	return nil, clientError("task %s not found", ref)
 }
 
-// serviceGroup is the Task.Group convention a task launched on behalf of an
-// ECSService is recorded under, matching AWS's own "service:<name>" Group
-// value. T7's reconcile loop must set this Group when it calls NewTaskRecord
-// for a service-owned task; ListTasks' ServiceName filter depends on it,
-// since Task carries no direct service-ARN field.
-func serviceGroup(serviceName string) string { return "service:" + serviceName }
-
 func (s *Service) ListTasks(in *types.ListTasksInput) (*types.ListTasksOutput, error) {
 	clusterRef := ""
 	if in != nil {
@@ -921,21 +583,15 @@ func (s *Service) ListTasks(in *types.ListTasksInput) (*types.ListTasksOutput, e
 	if err != nil {
 		return nil, err
 	}
-
-	tasks := s.store.ListTasks(cluster.ClusterArn)
 	out := &types.ListTasksOutput{}
-	for _, t := range tasks {
+	for _, t := range s.store.ListTasks(cluster.ClusterArn) {
 		if in != nil {
 			if in.Family != "" {
-				family, _, _, parseErr := parseTaskDefinitionRef(t.TaskDefinitionArn)
-				if parseErr != nil || family != in.Family {
+				if family, _, _, parseErr := parseTaskDefinitionRef(t.TaskDefinitionArn); parseErr != nil || family != in.Family {
 					continue
 				}
 			}
-			if in.ServiceName != "" && t.Group != serviceGroup(in.ServiceName) {
-				continue
-			}
-			if in.DesiredStatus != "" && !strings.EqualFold(t.DesiredStatus, in.DesiredStatus) {
+			if (in.ServiceName != "" && t.Group != serviceGroup(in.ServiceName)) || (in.DesiredStatus != "" && !strings.EqualFold(t.DesiredStatus, in.DesiredStatus)) {
 				continue
 			}
 		}
@@ -952,119 +608,71 @@ func (s *Service) DescribeTasks(in *types.DescribeTasksInput) (*types.DescribeTa
 	if err != nil {
 		return nil, err
 	}
-
-	withTags := includesTag(in.Include)
-	out := &types.DescribeTasksOutput{}
+	withTags, out := includesTag(in.Include), &types.DescribeTasksOutput{}
 	for _, ref := range in.Tasks {
 		task, err := s.getTaskByRef(ref)
 		if err != nil || task.ClusterArn != cluster.ClusterArn {
-			out.Failures = append(out.Failures, types.Failure{
-				Arn:    ref,
-				Reason: "MISSING",
-				Detail: fmt.Sprintf("task %s does not exist in cluster %s", ref, cluster.ClusterName),
-			})
+			out.Failures = append(out.Failures, types.Failure{Arn: ref, Reason: "MISSING", Detail: fmt.Sprintf("task %s does not exist in cluster %s", ref, cluster.ClusterName)})
 			continue
 		}
-		taskCopy := *task
 		if !withTags {
-			taskCopy.Tags = nil
+			task.Tags = nil
 		}
-		out.Tasks = append(out.Tasks, taskCopy)
+		out.Tasks = append(out.Tasks, *task)
 	}
 	return out, nil
 }
-
-// --- Services ------------------------------------------------------------------
 
 func (s *Service) CreateService(in *types.CreateServiceInput) (*types.CreateServiceOutput, error) {
 	if in == nil {
 		return nil, invalidParameterError("CreateService input is required")
 	}
 	name := strings.TrimSpace(in.ServiceName)
-	if name == "" {
+	switch {
+	case name == "":
 		return nil, invalidParameterError("serviceName is required")
-	}
-	if !resourceNamePattern.MatchString(name) {
+	case !resourceNamePattern.MatchString(name):
 		return nil, invalidParameterError("Invalid service name: %s", name)
-	}
-	if in.DesiredCount < 0 {
+	case in.DesiredCount < 0:
 		return nil, invalidParameterError("desiredCount must be >= 0")
 	}
 	if err := validateTags(in.Tags); err != nil {
 		return nil, err
 	}
-
 	cluster, err := s.ResolveCluster(in.Cluster)
 	if err != nil {
 		return nil, err
 	}
-
 	td, err := s.resolveTaskDefinition(in.TaskDefinition)
 	if err != nil {
 		return nil, err
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	// An INACTIVE record is a tombstone left by a prior DeleteService (see
-	// DeleteService below): CreateService is allowed to replace it, the way
-	// AWS lets a new service reuse a deleted service's name.
 	if existing, err := s.store.GetService(cluster.ClusterArn, name); err == nil && existing.Status != types.ServiceStatusInactive {
 		return nil, clientError("Service already exists: %s", name)
 	}
-
-	launchType := in.LaunchType
-	if launchType == "" {
-		launchType = types.LaunchTypeFargate
-	}
-
-	schedulingStrategy := strings.ToUpper(strings.TrimSpace(in.SchedulingStrategy))
-	switch schedulingStrategy {
-	case "":
-		schedulingStrategy = "REPLICA"
-	case "REPLICA", "DAEMON":
-	default:
+	launchType := cmp.Or(in.LaunchType, types.LaunchTypeFargate)
+	sched := strings.ToUpper(cmp.Or(strings.TrimSpace(in.SchedulingStrategy), "REPLICA"))
+	if sched != "REPLICA" && sched != "DAEMON" {
 		return nil, invalidParameterError("schedulingStrategy must be REPLICA or DAEMON")
 	}
-
 	platformVersion := in.PlatformVersion
 	if platformVersion == "" && launchType == types.LaunchTypeFargate {
 		platformVersion = "LATEST"
 	}
-
-	deploymentConfig := cloneDeploymentConfiguration(in.DeploymentConfiguration)
-	if deploymentConfig == nil {
-		deploymentConfig = &types.DeploymentConfiguration{}
+	deployCfg := deepClone(in.DeploymentConfiguration)
+	if deployCfg == nil {
+		deployCfg = &types.DeploymentConfiguration{}
 	}
-	if deploymentConfig.MaximumPercent == 0 {
-		deploymentConfig.MaximumPercent = 200
-	}
-	if deploymentConfig.MinimumHealthyPercent == 0 {
-		deploymentConfig.MinimumHealthyPercent = 100
-	}
-
-	propagateTags := in.PropagateTags
-	if propagateTags == "" {
-		propagateTags = "NONE"
-	}
-
+	deployCfg.MaximumPercent, deployCfg.MinimumHealthyPercent = cmp.Or(deployCfg.MaximumPercent, 200), cmp.Or(deployCfg.MinimumHealthyPercent, 100)
 	svc := &types.ECSService{
-		ServiceArn:              serviceARN(s.cfg, cluster.ClusterName, name),
-		ServiceName:             name,
-		ClusterArn:              cluster.ClusterArn,
-		TaskDefinitionArn:       td.TaskDefinitionArn,
-		DesiredCount:            in.DesiredCount,
-		LaunchType:              launchType,
-		Status:                  types.ServiceStatusActive,
-		CreatedAt:               time.Now().UTC(),
-		SchedulingStrategy:      schedulingStrategy,
-		NetworkConfiguration:    cloneNetworkConfiguration(in.NetworkConfiguration),
-		PlatformVersion:         platformVersion,
-		DeploymentConfiguration: deploymentConfig,
-		EnableECSManagedTags:    in.EnableECSManagedTags,
-		PropagateTags:           propagateTags,
-		Tags:                    cloneTags(in.Tags),
+		ServiceArn: serviceARN(s.cfg, cluster.ClusterName, name), ServiceName: name, ClusterArn: cluster.ClusterArn,
+		TaskDefinitionArn: td.TaskDefinitionArn, DesiredCount: in.DesiredCount, LaunchType: launchType,
+		Status: types.ServiceStatusActive, CreatedAt: time.Now().UTC(), SchedulingStrategy: sched,
+		NetworkConfiguration: deepClone(in.NetworkConfiguration), PlatformVersion: platformVersion,
+		DeploymentConfiguration: deployCfg, EnableECSManagedTags: in.EnableECSManagedTags,
+		PropagateTags: cmp.Or(in.PropagateTags, "NONE"), Tags: cloneTags(in.Tags),
 	}
 	if err := s.store.SaveService(svc); err != nil {
 		return nil, err
@@ -1081,21 +689,17 @@ func (s *Service) UpdateService(in *types.UpdateServiceInput) (*types.UpdateServ
 	if err != nil {
 		return nil, err
 	}
-
 	var td *types.TaskDefinition
 	if in.TaskDefinition != "" {
-		td, err = s.resolveTaskDefinition(in.TaskDefinition)
-		if err != nil {
+		if td, err = s.resolveTaskDefinition(in.TaskDefinition); err != nil {
 			return nil, err
 		}
 	}
 	if in.DesiredCount != nil && *in.DesiredCount < 0 {
 		return nil, invalidParameterError("desiredCount must be >= 0")
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	name := serviceNameFromRef(in.Service)
 	svc, err := s.store.GetService(cluster.ClusterArn, name)
 	if err != nil {
@@ -1104,7 +708,6 @@ func (s *Service) UpdateService(in *types.UpdateServiceInput) (*types.UpdateServ
 	if svc.Status == types.ServiceStatusInactive {
 		return nil, serviceNotActiveError(name)
 	}
-
 	if td != nil {
 		svc.TaskDefinitionArn = td.TaskDefinitionArn
 	}
@@ -1112,15 +715,12 @@ func (s *Service) UpdateService(in *types.UpdateServiceInput) (*types.UpdateServ
 		svc.DesiredCount = *in.DesiredCount
 	}
 	if in.NetworkConfiguration != nil {
-		svc.NetworkConfiguration = cloneNetworkConfiguration(in.NetworkConfiguration)
+		svc.NetworkConfiguration = deepClone(in.NetworkConfiguration)
 	}
-	if in.PlatformVersion != "" {
-		svc.PlatformVersion = in.PlatformVersion
-	}
+	svc.PlatformVersion = cmp.Or(in.PlatformVersion, svc.PlatformVersion)
 	if in.DeploymentConfiguration != nil {
-		svc.DeploymentConfiguration = cloneDeploymentConfiguration(in.DeploymentConfiguration)
+		svc.DeploymentConfiguration = deepClone(in.DeploymentConfiguration)
 	}
-
 	if err := s.store.SaveService(svc); err != nil {
 		return nil, err
 	}
@@ -1136,62 +736,44 @@ func (s *Service) DeleteService(in *types.DeleteServiceInput) (*types.DeleteServ
 	if err != nil {
 		return nil, err
 	}
-
 	name := serviceNameFromRef(in.Service)
-
 	s.mu.Lock()
 	svc, err := s.store.GetService(cluster.ClusterArn, name)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, clientError("Service not found: %s", in.Service)
 	}
-	// A tombstoned (INACTIVE) service is kept around only so Terraform's
-	// post-destroy DescribeServices poll sees it settle to INACTIVE instead
-	// of hanging; deleting it again is not a no-op success the way AWS
-	// itself refuses a second DeleteService against an inactive service.
 	if svc.Status == types.ServiceStatusInactive {
 		s.mu.Unlock()
 		return nil, serviceNotActiveError(name)
 	}
-	// AWS only requires desiredCount to be 0 for a non-forced delete; tasks
-	// still running at that point drain in the background. Terraform relies
-	// on this: it scales to 0 and deletes immediately, before the reconcile
-	// loop has observed the scale-down.
 	if !in.Force && svc.DesiredCount > 0 {
 		s.mu.Unlock()
 		return nil, clientError("The service cannot be stopped while it is scaled above 0.")
 	}
-
 	active := s.serviceTasksToDrainLocked(cluster.ClusterArn, name)
 	if len(active) == 0 && svc.RunningCount == 0 && (!in.Force || s.taskDrainer == nil) {
-		if err := s.tombstoneServiceLocked(svc); err != nil {
-			s.mu.Unlock()
+		err := s.tombstoneServiceLocked(svc)
+		s.mu.Unlock()
+		if err != nil {
 			return nil, err
 		}
-		s.mu.Unlock()
 		return &types.DeleteServiceOutput{Service: svc}, nil
 	}
-
 	drainer := s.taskDrainer
-	// Make the desired state durable before invoking the runner. A process
-	// restart during the drain must recover these tasks as STOPPED rather than
-	// treating them as orphaned service capacity.
-	svc.DesiredCount = 0
-	svc.Status = types.ServiceStatusDraining
+	svc.DesiredCount, svc.Status = 0, types.ServiceStatusDraining
 	if err := s.store.SaveService(svc); err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
 	for _, task := range active {
-		task.DesiredStatus = types.TaskDesiredStatusStopped
-		task.StoppedReason = "service force-deleted"
+		task.DesiredStatus, task.StoppedReason = types.TaskDesiredStatusStopped, "service force-deleted"
 		if err := s.store.SaveTask(task); err != nil {
 			s.mu.Unlock()
 			return nil, err
 		}
 	}
 	s.mu.Unlock()
-
 	if (len(active) > 0 || svc.RunningCount > 0) && drainer == nil {
 		return nil, clientError("The service has active tasks but no task drainer is configured")
 	}
@@ -1203,51 +785,28 @@ func (s *Service) DeleteService(in *types.DeleteServiceInput) (*types.DeleteServ
 			return nil, clientError("failed to drain service %s before deletion: %v", name, drainErr)
 		}
 	}
-
 	s.mu.Lock()
-	remaining := s.serviceTasksToDrainLocked(cluster.ClusterArn, name)
-	if len(remaining) > 0 {
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+	if len(s.serviceTasksToDrainLocked(cluster.ClusterArn, name)) > 0 {
 		return nil, clientError("service %s still has active tasks after drain", name)
 	}
 	if err := s.tombstoneServiceLocked(svc); err != nil {
-		s.mu.Unlock()
 		return nil, err
 	}
-	s.mu.Unlock()
 	return &types.DeleteServiceOutput{Service: svc}, nil
 }
 
-// tombstoneServiceLocked replaces svc's persisted record with an INACTIVE
-// tombstone instead of removing it, and updates svc in place to match what
-// was persisted. Callers must hold s.mu.
-//
-// Real AWS keeps a deleted service describable (status INACTIVE) for some
-// time after DeleteService; Tarn used to remove the record outright, which
-// made DescribeServices return a MISSING failure and left Terraform's
-// destroy polling for status INACTIVE forever (it never sees one). Keeping
-// the record also means CreateService can reuse the same service name
-// immediately, and reconcileOnce/hydrateClusterCounts/DeleteCluster already
-// treat any non-ACTIVE service as inert, so nothing else needs to special-
-// case INACTIVE. PruneInactiveServices (called from the reconcile loop)
-// removes tombstones after they've aged out.
 func (s *Service) tombstoneServiceLocked(svc *types.ECSService) error {
 	now := time.Now().UTC()
-	svc.Status = types.ServiceStatusInactive
-	svc.DesiredCount = 0
-	svc.RunningCount = 0
-	svc.PendingCount = 0
-	svc.InactiveAt = &now
+	svc.Status, svc.DesiredCount, svc.RunningCount, svc.PendingCount, svc.InactiveAt = types.ServiceStatusInactive, 0, 0, 0, &now
 	return s.store.SaveService(svc)
 }
-
 func (s *Service) serviceTasksToDrainLocked(clusterArn, serviceName string) []*types.Task {
 	var active []*types.Task
-	for _, task := range s.store.ListTasks(clusterArn) {
-		if task.Group != serviceGroup(serviceName) || task.LastStatus == types.TaskStatusStopped {
-			continue
+	for _, t := range s.store.ListTasks(clusterArn) {
+		if t.Group == serviceGroup(serviceName) && t.LastStatus != types.TaskStatusStopped {
+			active = append(active, t)
 		}
-		active = append(active, task)
 	}
 	return active
 }
@@ -1261,16 +820,11 @@ func (s *Service) ListServices(in *types.ListServicesInput) (*types.ListServices
 	if err != nil {
 		return nil, err
 	}
-	services := s.store.ListServices(cluster.ClusterArn)
 	out := &types.ListServicesOutput{}
-	for _, svc := range services {
-		// AWS's ListServices does not return services it considers gone;
-		// DescribeServices is the only action that still answers for an
-		// INACTIVE (tombstoned) service.
-		if svc.Status == types.ServiceStatusInactive {
-			continue
+	for _, svc := range s.store.ListServices(cluster.ClusterArn) {
+		if svc.Status != types.ServiceStatusInactive {
+			out.ServiceArns = append(out.ServiceArns, svc.ServiceArn)
 		}
-		out.ServiceArns = append(out.ServiceArns, svc.ServiceArn)
 	}
 	return out, nil
 }
@@ -1283,151 +837,80 @@ func (s *Service) DescribeServices(in *types.DescribeServicesInput) (*types.Desc
 	if err != nil {
 		return nil, err
 	}
-
-	withTags := includesTag(in.Include)
-	out := &types.DescribeServicesOutput{}
+	withTags, out := includesTag(in.Include), &types.DescribeServicesOutput{}
 	for _, ref := range in.Services {
 		name := serviceNameFromRef(ref)
 		svc, err := s.store.GetService(cluster.ClusterArn, name)
 		if err != nil {
-			out.Failures = append(out.Failures, types.Failure{
-				Arn:    ref,
-				Reason: "MISSING",
-				Detail: fmt.Sprintf("service %s does not exist", name),
-			})
+			out.Failures = append(out.Failures, types.Failure{Arn: ref, Reason: "MISSING", Detail: fmt.Sprintf("service %s does not exist", name)})
 			continue
 		}
-		svcCopy := *svc
 		if !withTags {
-			svcCopy.Tags = nil
+			svc.Tags = nil
 		}
-		out.Services = append(out.Services, svcCopy)
+		out.Services = append(out.Services, *svc)
 	}
 	return out, nil
 }
 
-// SetServiceCounts records the running/pending task counts observed by the
-// reconcile loop (T7). Desired count is caller-set state only; running and
-// pending counts are the only fields this control plane does not originate.
 func (s *Service) SetServiceCounts(cluster *types.Cluster, serviceName string, running, pending int) (*types.ECSService, error) {
 	if cluster == nil {
 		return nil, invalidParameterError("cluster is required")
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	svc, err := s.store.GetService(cluster.ClusterArn, serviceName)
 	if err != nil {
 		return nil, clientError("Service not found: %s", serviceName)
 	}
-	// A DeleteService tombstone must stay at desiredCount 0 / running 0 /
-	// pending 0. reconcileService still runs its bookkeeping for the tick
-	// that observes a service going away (defer runs after the tombstone is
-	// already persisted), so writing counts back here would resurrect
-	// nonzero counts on an INACTIVE record.
-	if svc.Status == types.ServiceStatusInactive {
+	if svc.Status == types.ServiceStatusInactive || (svc.RunningCount == running && svc.PendingCount == pending) {
 		return svc, nil
 	}
-	if svc.RunningCount == running && svc.PendingCount == pending {
-		return svc, nil
-	}
-	svc.RunningCount = running
-	svc.PendingCount = pending
+	svc.RunningCount, svc.PendingCount = running, pending
 	if err := s.store.SaveService(svc); err != nil {
 		return nil, err
 	}
 	return svc, nil
 }
 
-// SetTaskTags records the tags a task was launched with (explicit RunTask
-// tags plus whatever propagateTags copied from the task definition or
-// owning service). Called by the runner right after NewTaskRecord, the same
-// way SetTaskCorrelationID is.
-func (s *Service) SetTaskTags(taskArn string, tags []types.Tag) (*types.Task, error) {
-	if len(tags) == 0 {
-		return s.GetTask(taskArn)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	task, err := s.getTaskByRef(taskArn)
-	if err != nil {
-		return nil, err
-	}
-	task.Tags = cloneTags(tags)
-	if err := s.store.SaveTask(task); err != nil {
-		return nil, err
-	}
-	return task, nil
-}
-
-// --- Tagging (TagResource / UntagResource / ListTagsForResource) -----------
-
-const maxResourceTags = 50
-
-// includesTag reports whether include (a DescribeClusters/DescribeServices/
-// DescribeTasks/DescribeTaskDefinition Include list) asked for "TAGS",
-// matching real ECS's opt-in tag reporting.
 func includesTag(include []string) bool {
-	for _, v := range include {
-		if strings.EqualFold(v, "TAGS") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(include, func(v string) bool { return strings.EqualFold(v, "TAGS") })
 }
-
-// validateTags checks a caller-supplied tag list against real ECS's limits:
-// at most 50 tags, key 1-128 chars, value 0-256 chars, no "aws:"-prefixed
-// keys (reserved), and no duplicate keys within one request.
 func validateTags(tags []types.Tag) error {
 	if len(tags) > maxResourceTags {
 		return invalidParameterError("tags: the maximum number of tags per resource is %d", maxResourceTags)
 	}
 	seen := make(map[string]bool, len(tags))
 	for _, t := range tags {
-		if len(t.Key) < 1 || len(t.Key) > 128 {
+		switch {
+		case len(t.Key) < 1 || len(t.Key) > 128:
 			return invalidParameterError("Tag key must be between 1 and 128 characters: %q", t.Key)
-		}
-		if len(t.Value) > 256 {
+		case len(t.Value) > 256:
 			return invalidParameterError("Tag value must be 256 characters or fewer: %q", t.Value)
-		}
-		if strings.HasPrefix(strings.ToLower(t.Key), "aws:") {
+		case strings.HasPrefix(strings.ToLower(t.Key), "aws:"):
 			return invalidParameterError("Tag keys beginning with 'aws:' are reserved: %q", t.Key)
-		}
-		if seen[t.Key] {
+		case seen[t.Key]:
 			return invalidParameterError("Duplicate tag key in request: %q", t.Key)
 		}
 		seen[t.Key] = true
 	}
 	return nil
 }
-
-// cloneTags returns an independent copy of tags, or nil for an empty list.
 func cloneTags(tags []types.Tag) []types.Tag {
 	if len(tags) == 0 {
 		return nil
 	}
-	return append([]types.Tag(nil), tags...)
+	return slices.Clone(tags)
 }
-
-// mergeTags applies updates onto existing, replacing any key already
-// present and appending new keys, preserving existing's original order.
 func mergeTags(existing, updates []types.Tag) []types.Tag {
-	byKey := make(map[string]string, len(existing)+len(updates))
-	order := make([]string, 0, len(existing)+len(updates))
-	for _, t := range existing {
-		if _, ok := byKey[t.Key]; !ok {
-			order = append(order, t.Key)
+	byKey, order := make(map[string]string, len(existing)+len(updates)), make([]string, 0, len(existing)+len(updates))
+	for _, list := range [][]types.Tag{existing, updates} {
+		for _, t := range list {
+			if _, ok := byKey[t.Key]; !ok {
+				order = append(order, t.Key)
+			}
+			byKey[t.Key] = t.Value
 		}
-		byKey[t.Key] = t.Value
-	}
-	for _, t := range updates {
-		if _, ok := byKey[t.Key]; !ok {
-			order = append(order, t.Key)
-		}
-		byKey[t.Key] = t.Value
 	}
 	if len(order) == 0 {
 		return nil
@@ -1439,134 +922,108 @@ func mergeTags(existing, updates []types.Tag) []types.Tag {
 	return out
 }
 
-// removeTagKeys drops every tag in existing whose key appears in keys.
-func removeTagKeys(existing []types.Tag, keys []string) []types.Tag {
-	if len(existing) == 0 || len(keys) == 0 {
-		return existing
+func (s *Service) withTaggable(arn string, fn func([]types.Tag, func([]types.Tag) error) error) error {
+	if strings.TrimSpace(arn) == "" {
+		return invalidParameterError("resourceArn is required")
 	}
-	drop := make(map[string]bool, len(keys))
-	for _, k := range keys {
-		drop[k] = true
-	}
-	out := make([]types.Tag, 0, len(existing))
-	for _, t := range existing {
-		if !drop[t.Key] {
-			out = append(out, t)
-		}
-	}
-	return cloneTags(out)
-}
-
-// taggableLocked resolves arn (a cluster, task definition, service, or task
-// ARN) to get/set accessors for that resource's tag list. Callers must hold
-// s.mu; set persists through the same store method the resource's other
-// mutators use.
-func (s *Service) taggableLocked(arn string) (get func() []types.Tag, set func([]types.Tag) error, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	switch {
 	case strings.Contains(arn, ":cluster/"):
-		c, gerr := s.store.GetCluster(clusterNameFromRef(arn))
-		if gerr != nil {
-			return nil, nil, clientError("Cluster not found: %s", arn)
+		c, err := s.store.GetCluster(clusterNameFromRef(arn))
+		if err != nil {
+			return clientError("Cluster not found: %s", arn)
 		}
-		return func() []types.Tag { return c.Tags },
-			func(t []types.Tag) error { c.Tags = t; return s.store.SaveCluster(c) },
-			nil
+		return fn(c.Tags, func(t []types.Tag) error {
+			c.Tags = t
+			return s.store.SaveCluster(c)
+		})
 	case strings.Contains(arn, ":task-definition/"):
-		td, terr := s.resolveTaskDefinition(arn)
-		if terr != nil {
-			return nil, nil, clientError("Task definition not found: %s", arn)
+		td, err := s.resolveTaskDefinition(arn)
+		if err != nil {
+			return clientError("Task definition not found: %s", arn)
 		}
-		return func() []types.Tag { return td.Tags },
-			func(t []types.Tag) error { td.Tags = t; return s.store.SaveTaskDefinition(td) },
-			nil
+		return fn(td.Tags, func(t []types.Tag) error {
+			td.Tags = t
+			return s.store.SaveTaskDefinition(td)
+		})
 	case strings.Contains(arn, ":service/"):
 		clusterName, name, ok := parseServiceArn(arn)
 		if !ok {
-			return nil, nil, invalidParameterError("Invalid service ARN: %s", arn)
+			return invalidParameterError("Invalid service ARN: %s", arn)
 		}
-		svc, serr := s.store.GetService(clusterARN(s.cfg, clusterName), name)
-		if serr != nil {
-			return nil, nil, clientError("Service not found: %s", arn)
+		svc, err := s.store.GetService(clusterARN(s.cfg, clusterName), name)
+		if err != nil {
+			return clientError("Service not found: %s", arn)
 		}
-		return func() []types.Tag { return svc.Tags },
-			func(t []types.Tag) error { svc.Tags = t; return s.store.SaveService(svc) },
-			nil
+		return fn(svc.Tags, func(t []types.Tag) error {
+			svc.Tags = t
+			return s.store.SaveService(svc)
+		})
 	case strings.Contains(arn, ":task/"):
-		task, terr := s.getTaskByRef(arn)
-		if terr != nil {
-			return nil, nil, clientError("Task not found: %s", arn)
+		task, err := s.getTaskByRef(arn)
+		if err != nil {
+			return clientError("Task not found: %s", arn)
 		}
-		return func() []types.Tag { return task.Tags },
-			func(t []types.Tag) error { task.Tags = t; return s.store.SaveTask(task) },
-			nil
+		return fn(task.Tags, func(t []types.Tag) error {
+			task.Tags = t
+			return s.store.SaveTask(task)
+		})
 	default:
-		return nil, nil, invalidParameterError("Long arn format is not supported for this resource: %s", arn)
+		return invalidParameterError("Long arn format is not supported for this resource: %s", arn)
 	}
 }
 
-// TagResource adds or replaces tags on a cluster, task definition, service,
-// or task, resolved from ResourceArn.
 func (s *Service) TagResource(in *types.TagResourceInput) (*types.TagResourceOutput, error) {
-	if in == nil || strings.TrimSpace(in.ResourceArn) == "" {
+	if in == nil {
 		return nil, invalidParameterError("resourceArn is required")
 	}
 	if err := validateTags(in.Tags); err != nil {
 		return nil, err
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	get, set, err := s.taggableLocked(in.ResourceArn)
-	if err != nil {
-		return nil, err
-	}
-	merged := mergeTags(get(), in.Tags)
-	if len(merged) > maxResourceTags {
-		return nil, invalidParameterError("tags: the maximum number of tags per resource is %d", maxResourceTags)
-	}
-	if err := set(merged); err != nil {
+	if err := s.withTaggable(in.ResourceArn, func(cur []types.Tag, set func([]types.Tag) error) error {
+		merged := mergeTags(cur, in.Tags)
+		if len(merged) > maxResourceTags {
+			return invalidParameterError("tags: the maximum number of tags per resource is %d", maxResourceTags)
+		}
+		return set(merged)
+	}); err != nil {
 		return nil, err
 	}
 	return &types.TagResourceOutput{}, nil
 }
 
-// UntagResource removes the given tag keys from a cluster, task definition,
-// service, or task, resolved from ResourceArn.
 func (s *Service) UntagResource(in *types.UntagResourceInput) (*types.UntagResourceOutput, error) {
-	if in == nil || strings.TrimSpace(in.ResourceArn) == "" {
+	if in == nil {
 		return nil, invalidParameterError("resourceArn is required")
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	get, set, err := s.taggableLocked(in.ResourceArn)
-	if err != nil {
-		return nil, err
-	}
-	if err := set(removeTagKeys(get(), in.TagKeys)); err != nil {
+	if err := s.withTaggable(in.ResourceArn, func(cur []types.Tag, set func([]types.Tag) error) error {
+		if len(cur) == 0 || len(in.TagKeys) == 0 {
+			return set(cur)
+		}
+		var out []types.Tag
+		for _, t := range cur {
+			if !slices.Contains(in.TagKeys, t.Key) {
+				out = append(out, t)
+			}
+		}
+		return set(cloneTags(out))
+	}); err != nil {
 		return nil, err
 	}
 	return &types.UntagResourceOutput{}, nil
 }
 
-// ListTagsForResource returns the tags currently attached to a cluster, task
-// definition, service, or task, resolved from ResourceArn.
 func (s *Service) ListTagsForResource(in *types.ListTagsForResourceInput) (*types.ListTagsForResourceOutput, error) {
-	if in == nil || strings.TrimSpace(in.ResourceArn) == "" {
+	if in == nil {
 		return nil, invalidParameterError("resourceArn is required")
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	get, _, err := s.taggableLocked(in.ResourceArn)
-	if err != nil {
+	var tags []types.Tag
+	if err := s.withTaggable(in.ResourceArn, func(cur []types.Tag, _ func([]types.Tag) error) error {
+		tags = cloneTags(cur)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	return &types.ListTagsForResourceOutput{Tags: cloneTags(get())}, nil
+	return &types.ListTagsForResourceOutput{Tags: tags}, nil
 }
-
-// Close stops background persistence after writing any pending state.
-func (s *Service) Close() { s.store.Close() }

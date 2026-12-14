@@ -1,19 +1,19 @@
-// Package cognito emulates Amazon Cognito User Pools: pools, app clients,
-// users and groups, the sign-up and sign-in flows, and RS256 tokens that
-// verify against the pool's JWKS. IAM is not enforced on any operation, but
-// Cognito's own authentication rules are.
+// Package cognito emulates Amazon Cognito User Pools.
 package cognito
 
 import (
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
-	"sort"
+	"maps"
+	"math/big"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,122 +22,190 @@ import (
 	"github.com/aircwo-systems/tarn/internal/persist"
 )
 
-// Sealer encrypts values at rest. *secrets.Vault satisfies it.
-type Sealer interface {
-	Seal(plaintext string) (string, error)
-	Unseal(sealed string) (string, error)
+type (
+	Error  struct{ Code, Message string }
+	Sealer interface {
+		Seal(plaintext string) (string, error)
+		Unseal(sealed string) (string, error)
+	}
+	Index struct {
+		mu             sync.RWMutex
+		pools, clients map[string]string
+	}
+	Service struct {
+		cfg        *config.Config
+		index      *Index
+		vault      Sealer
+		invoker    TriggerInvoker
+		encrypter  MessageEncrypter
+		senders    sync.WaitGroup
+		mu         sync.RWMutex
+		pools      map[string]*pool
+		challenges map[string]*authChallenge
+		dirty      persist.Dirty
+		flusher    *persist.Flusher
+		now        func() time.Time
+	}
+	pool struct {
+		Config          UserPoolType                   `json:"config"`
+		Mfa             MfaSettings                    `json:"mfa"`
+		KeyID           string                         `json:"keyId"`
+		SigningKey      string                         `json:"signingKey"`
+		Clients         map[string]*UserPoolClientType `json:"clients"`
+		Users           map[string]*user               `json:"users"`
+		Groups          map[string]*GroupType          `json:"groups"`
+		ResourceServers map[string]*ResourceServerType `json:"resourceServers"`
+		Domain          *DomainDescriptionType         `json:"domain,omitempty"`
+		key             *rsa.PrivateKey
+		refresh         map[string]refreshRef
+	}
+	refreshRef struct{ userKey, originJTI string }
+	user       struct {
+		Username     string                  `json:"username"`
+		Sub          string                  `json:"sub"`
+		Attributes   map[string]string       `json:"attributes"`
+		PasswordHash string                  `json:"passwordHash,omitempty"`
+		SRPSalt      string                  `json:"srpSalt,omitempty"`
+		SRPVerifier  string                  `json:"srpVerifier,omitempty"`
+		TempExpires  time.Time               `json:"tempPasswordExpires,omitzero"`
+		Status       string                  `json:"status"`
+		Enabled      bool                    `json:"enabled"`
+		Created      time.Time               `json:"created"`
+		Modified     time.Time               `json:"modified"`
+		Groups       []string                `json:"groups,omitempty"`
+		Codes        map[string]*pendingCode `json:"codes,omitempty"`
+		Sessions     map[string]*session     `json:"sessions,omitempty"`
+		MFA          *mfaPrefs               `json:"mfa,omitempty"`
+	}
+	session struct {
+		OriginJTI   string    `json:"originJti"`
+		ClientID    string    `json:"clientId"`
+		RefreshHash string    `json:"refreshHash"`
+		AuthTime    time.Time `json:"authTime"`
+		Expires     time.Time `json:"expires"`
+		Revoked     bool      `json:"revoked,omitempty"`
+	}
+	cognitoSnapshot struct {
+		Pools []*pool `json:"pools"`
+	}
+)
+
+var (
+	errUserNotFound        = &Error{"UserNotFoundException", "User does not exist."}
+	errIncorrectPassword   = &Error{"NotAuthorizedException", "Incorrect username or password."}
+	errUserDisabled        = &Error{"NotAuthorizedException", "User is disabled."}
+	errUserNotConfirmed    = &Error{"UserNotConfirmedException", "User is not confirmed."}
+	errResetRequired       = &Error{"PasswordResetRequiredException", "Password reset required for the user"}
+	errCodeMismatch        = &Error{"CodeMismatchException", "Invalid verification code provided, please try again."}
+	errExpiredCode         = &Error{"ExpiredCodeException", "Invalid code provided, please request a code again."}
+	errAttemptLimit        = &Error{"LimitExceededException", "Attempt limit exceeded, please try after some time."}
+	errInvalidAccessToken  = &Error{"NotAuthorizedException", "Invalid Access Token"}
+	errAccessTokenExpired  = &Error{"NotAuthorizedException", "Access Token has expired"}
+	errAccessTokenRevoked  = &Error{"NotAuthorizedException", "Access Token has been revoked"}
+	errInvalidRefreshToken = &Error{"NotAuthorizedException", "Invalid Refresh Token"}
+	errRefreshTokenRevoked = &Error{"NotAuthorizedException", "Refresh Token has been revoked"}
+	errInvalidSession      = &Error{"NotAuthorizedException", "Invalid session for the user, session is expired."}
+	errTempPasswordExpired = &Error{"NotAuthorizedException", "Temporary password has expired and must be reset by an administrator."}
+	errGroupNotFound       = &Error{"ResourceNotFoundException", "Group not found."}
+	poolIDPattern          = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-\d_[0-9A-Za-z]+$`)
+)
+
+const (
+	alnum      = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	lowerAlnum = "abcdefghijklmnopqrstuvwxyz0123456789"
+	digits     = "0123456789"
+)
+
+func (e *Error) Error() string                 { return e.Code + ": " + e.Message }
+func newError(code, f string, a ...any) *Error { return &Error{code, fmt.Sprintf(f, a...)} }
+func invalidParameter(f string, a ...any) *Error {
+	return newError("InvalidParameterException", f, a...)
+}
+func notAuthorized(f string, a ...any) *Error { return newError("NotAuthorizedException", f, a...) }
+func resourceNotFound(f string, a ...any) *Error {
+	return newError("ResourceNotFoundException", f, a...)
+}
+func poolNotFound(id string) *Error { return resourceNotFound("User pool %s does not exist.", id) }
+func clientNotFound(id string) *Error {
+	return resourceNotFound("User pool client %s does not exist.", id)
+}
+func NotImplemented(action string) *Error {
+	return newError("NotImplementedException", "Tarn does not implement Cognito %s", action)
+}
+func IsPoolID(s string) bool                    { return poolIDPattern.MatchString(s) }
+func ptr[T any](v T) *T                         { return &v }
+func sortedKeys[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }
+func (s *Service) SetVault(v Sealer)            { s.vault = v }
+func (s *Service) markDirty()                   { s.dirty.Store(true) }
+func NewIndex() *Index                          { return &Index{pools: map[string]string{}, clients: map[string]string{}} }
+func NewService(cfg *config.Config, ix *Index) *Service {
+	return &Service{cfg: cfg, index: ix, pools: map[string]*pool{}, challenges: map[string]*authChallenge{}, now: time.Now}
 }
 
-// Service holds one account's user pools.
-type Service struct {
-	cfg       *config.Config
-	index     *Index
-	vault     Sealer
-	invoker   TriggerInvoker
-	encrypter MessageEncrypter
-	senders   sync.WaitGroup // custom sender triggers in flight
-
-	mu         sync.RWMutex
-	pools      map[string]*pool
-	challenges map[string]*authChallenge // auth flow Session -> state, never persisted
-
-	dirty   persist.Dirty
-	flusher *persist.Flusher
-
-	now func() time.Time
+func randomString(alphabet string, n int) string {
+	b, max := make([]byte, n), big.NewInt(int64(len(alphabet)))
+	for i := range b {
+		v, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			panic(err)
+		}
+		b[i] = alphabet[v.Int64()]
+	}
+	return string(b)
 }
 
-// pool is a user pool and everything inside it. Exported fields are persisted.
-type pool struct {
-	Config          UserPoolType                   `json:"config"`
-	Mfa             MfaSettings                    `json:"mfa"`
-	KeyID           string                         `json:"keyId"`
-	SigningKey      string                         `json:"signingKey"` // PEM, sealed on disk when a vault is set
-	Clients         map[string]*UserPoolClientType `json:"clients"`
-	Users           map[string]*user               `json:"users"` // keyed by usernameKey
-	Groups          map[string]*GroupType          `json:"groups"`
-	ResourceServers map[string]*ResourceServerType `json:"resourceServers"`
-	Domain          *DomainDescriptionType         `json:"domain,omitempty"`
-
-	key     *rsa.PrivateKey
-	refresh map[string]refreshRef // sha256(refresh token) -> session
+func (x *Index) AccountForPool(poolID string) (string, bool) {
+	if x == nil {
+		return "", false
+	}
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	acct, ok := x.pools[poolID]
+	return acct, ok
 }
 
-type refreshRef struct {
-	userKey   string
-	originJTI string
+func (x *Index) AccountForClient(clientID string) (string, bool) {
+	if x == nil {
+		return "", false
+	}
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	acct, ok := x.pools[x.clients[clientID]]
+	return acct, ok
 }
 
-// user is a pool user. Passwords are bcrypt hashes; the SRP verifier is kept
-// alongside so USER_SRP_AUTH can run without the plaintext password.
-type user struct {
-	Username     string                  `json:"username"`
-	Sub          string                  `json:"sub"`
-	Attributes   map[string]string       `json:"attributes"`
-	PasswordHash string                  `json:"passwordHash,omitempty"`
-	SRPSalt      string                  `json:"srpSalt,omitempty"`
-	SRPVerifier  string                  `json:"srpVerifier,omitempty"`
-	TempExpires  time.Time               `json:"tempPasswordExpires,omitzero"`
-	Status       string                  `json:"status"`
-	Enabled      bool                    `json:"enabled"`
-	Created      time.Time               `json:"created"`
-	Modified     time.Time               `json:"modified"`
-	Groups       []string                `json:"groups,omitempty"`
-	Codes        map[string]*pendingCode `json:"codes,omitempty"` // keyed by purpose
-	Sessions     map[string]*session     `json:"sessions,omitempty"`
-	MFA          *mfaPrefs               `json:"mfa,omitempty"`
-}
-
-// session is one sign-in: the refresh token and every access token minted
-// from it share an origin_jti, so revoking the session revokes them all.
-type session struct {
-	OriginJTI   string    `json:"originJti"`
-	ClientID    string    `json:"clientId"`
-	RefreshHash string    `json:"refreshHash"`
-	AuthTime    time.Time `json:"authTime"`
-	Expires     time.Time `json:"expires"`
-	Revoked     bool      `json:"revoked,omitempty"`
-}
-
-// NewService creates a Service. index may be nil when account resolution by
-// pool or client ID is not needed, as in tests.
-func NewService(cfg *config.Config, index *Index) *Service {
-	return &Service{
-		cfg:        cfg,
-		index:      index,
-		pools:      make(map[string]*pool),
-		challenges: make(map[string]*authChallenge),
-		now:        time.Now,
+func (x *Index) write(fn func()) {
+	if x != nil {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		fn()
 	}
 }
 
-// SetVault encrypts pool signing keys at rest.
-func (s *Service) SetVault(v Sealer) { s.vault = v }
+func (x *Index) RemoveAccount(accountID string) {
+	x.write(func() {
+		for poolID, acct := range x.pools {
+			if acct == accountID {
+				delete(x.pools, poolID)
+				maps.DeleteFunc(x.clients, func(_, p string) bool { return p == poolID })
+			}
+		}
+	})
+}
 
-// Init loads persisted pools and registers them in the index.
 func (s *Service) Init() error {
 	if s.cfg == nil || !s.cfg.PersistenceEnabled {
 		return nil
 	}
 	s.flusher = persist.StartFlusher(&s.dirty, s.flushToDisk)
-
-	data, err := os.ReadFile(s.cfg.CognitoStatePath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("read cognito state: %w", err)
+	var snap cognitoSnapshot
+	ok, err := persist.LoadJSON(s.cfg.CognitoStatePath(), &snap)
+	if err != nil || !ok {
+		return err
 	}
-	var snapshot struct {
-		Pools []*pool `json:"pools"`
-	}
-	if err := json.Unmarshal(data, &snapshot); err != nil {
-		return fmt.Errorf("decode cognito state: %w", err)
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, p := range snapshot.Pools {
+	for _, p := range snap.Pools {
 		if p == nil {
 			continue
 		}
@@ -146,34 +214,32 @@ func (s *Service) Init() error {
 			if s.vault == nil {
 				return fmt.Errorf("cognito pool %s: signing key is sealed but no vault is configured", p.Config.Id)
 			}
-			plain, err := s.vault.Unseal(keyPEM)
-			if err != nil {
+			if keyPEM, err = s.vault.Unseal(keyPEM); err != nil {
 				return fmt.Errorf("unseal cognito pool %s signing key: %w", p.Config.Id, err)
 			}
-			keyPEM = plain
 		}
 		key, err := parseKeyPEM(keyPEM)
 		if err != nil {
 			return fmt.Errorf("cognito pool %s signing key: %w", p.Config.Id, err)
 		}
-		p.SigningKey = keyPEM
-		p.key = key
+		p.SigningKey, p.key = keyPEM, key
 		p.ensureMaps()
-		p.rebuildRefreshIndex()
+		for k, u := range p.Users {
+			for jti, sess := range u.Sessions {
+				p.refresh[sess.RefreshHash] = refreshRef{k, jti}
+			}
+		}
 		s.pools[p.Config.Id] = p
-		s.registerPool(p)
+		s.index.write(func() {
+			s.index.pools[p.Config.Id] = s.cfg.AccountID
+			for cid := range p.Clients {
+				s.index.clients[cid] = p.Config.Id
+			}
+		})
 	}
 	return nil
 }
 
-func (s *Service) registerPool(p *pool) {
-	s.index.addPool(s.cfg.AccountID, p.Config.Id)
-	for clientID := range p.Clients {
-		s.index.addClient(p.Config.Id, clientID)
-	}
-}
-
-// Flush writes pending state to disk now.
 func (s *Service) Flush() {
 	if s.flusher != nil {
 		s.flusher.Flush()
@@ -182,8 +248,6 @@ func (s *Service) Flush() {
 	s.flushToDisk()
 }
 
-// Close waits for custom sender triggers in flight, writes pending state,
-// stops the flusher and drops this account's pools from the shared index.
 func (s *Service) Close() {
 	s.senders.Wait()
 	s.flusher.Close()
@@ -192,20 +256,13 @@ func (s *Service) Close() {
 	}
 }
 
-func (s *Service) markDirty() { s.dirty.Store(true) }
-
 func (s *Service) flushToDisk() {
 	if s.cfg == nil || !s.cfg.PersistenceEnabled {
 		return
 	}
 	s.mu.RLock()
-	ids := make([]string, 0, len(s.pools))
-	for id := range s.pools {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	pools := make([]*pool, 0, len(ids))
-	for _, id := range ids {
+	pools := make([]*pool, 0, len(s.pools))
+	for _, id := range sortedKeys(s.pools) {
 		p := *s.pools[id]
 		if s.vault != nil {
 			sealed, err := s.vault.Seal(p.SigningKey)
@@ -218,56 +275,27 @@ func (s *Service) flushToDisk() {
 		}
 		pools = append(pools, &p)
 	}
-	data, err := json.Marshal(struct {
-		Pools []*pool `json:"pools"`
-	}{pools})
+	err := persist.SaveJSONAtomic(s.cfg.CognitoStatePath(), cognitoSnapshot{pools}, false)
 	s.mu.RUnlock()
 	if err != nil {
-		log.Printf("[cognito] ERROR: encode state: %v", err)
-		return
+		log.Printf("[cognito] ERROR: save state: %v", err)
 	}
-
-	path := s.cfg.CognitoStatePath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, path)
 }
 
 func (p *pool) ensureMaps() {
 	if p.Clients == nil {
-		p.Clients = make(map[string]*UserPoolClientType)
+		p.Clients = map[string]*UserPoolClientType{}
 	}
 	if p.Users == nil {
-		p.Users = make(map[string]*user)
+		p.Users = map[string]*user{}
 	}
 	if p.Groups == nil {
-		p.Groups = make(map[string]*GroupType)
+		p.Groups = map[string]*GroupType{}
 	}
 	if p.ResourceServers == nil {
-		p.ResourceServers = make(map[string]*ResourceServerType)
+		p.ResourceServers = map[string]*ResourceServerType{}
 	}
-	p.refresh = make(map[string]refreshRef)
-}
-
-func (p *pool) rebuildRefreshIndex() {
-	for key, u := range p.Users {
-		for jti, sess := range u.Sessions {
-			p.refresh[sess.RefreshHash] = refreshRef{userKey: key, originJTI: jti}
-		}
-	}
-}
-
-func encodeKeyPEM(key *rsa.PrivateKey) (string, error) {
-	der, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		return "", err
-	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})), nil
+	p.refresh = map[string]refreshRef{}
 }
 
 func parseKeyPEM(s string) (*rsa.PrivateKey, error) {
@@ -286,16 +314,53 @@ func parseKeyPEM(s string) (*rsa.PrivateKey, error) {
 	return rk, nil
 }
 
-// lookupPool returns the pool or a ResourceNotFoundException. Callers hold s.mu.
-func (s *Service) lookupPool(poolID string) (*pool, error) {
-	p, ok := s.pools[poolID]
-	if !ok {
-		return nil, poolNotFound(poolID)
+func cloneJSON[T any](v T) T {
+	b, err := json.Marshal(v)
+	var out T
+	if err != nil || json.Unmarshal(b, &out) != nil {
+		return v
 	}
-	return p, nil
+	return out
 }
 
-// lookupClient finds a client by ID across this account's pools. Callers hold s.mu.
+func paginate(keys []string, limit int, token string, maxLimit int) ([]string, string, error) {
+	if limit <= 0 || limit > maxLimit {
+		limit = maxLimit
+	}
+	start := 0
+	if token != "" {
+		n, err := strconv.Atoi(token)
+		if err != nil || n < 0 || n > len(keys) {
+			return nil, "", invalidParameter("Invalid pagination token.")
+		}
+		start = n
+	}
+	end, next := min(start+limit, len(keys)), ""
+	if end < len(keys) {
+		next = strconv.Itoa(end)
+	}
+	return keys[start:end], next, nil
+}
+
+func paginateMap[V, Out any](m map[string]V, limit int, token string, maxLimit int, conv func(string, V) Out) ([]Out, string, error) {
+	page, next, err := paginate(sortedKeys(m), limit, token, maxLimit)
+	if err != nil {
+		return nil, "", err
+	}
+	out := make([]Out, 0, len(page))
+	for _, k := range page {
+		out = append(out, conv(k, m[k]))
+	}
+	return out, next, nil
+}
+
+func (s *Service) lookupPool(poolID string) (*pool, error) {
+	if p, ok := s.pools[poolID]; ok {
+		return p, nil
+	}
+	return nil, poolNotFound(poolID)
+}
+
 func (s *Service) lookupClient(clientID string) (*pool, *UserPoolClientType, error) {
 	for _, p := range s.pools {
 		if c, ok := p.Clients[clientID]; ok {
@@ -303,4 +368,77 @@ func (s *Service) lookupClient(clientID string) (*pool, *UserPoolClientType, err
 		}
 	}
 	return nil, nil, clientNotFound(clientID)
+}
+
+func (s *Service) poolClient(poolID, clientID string) (*pool, *UserPoolClientType, error) {
+	p, err := s.lookupPool(poolID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if c, ok := p.Clients[clientID]; ok {
+		return p, c, nil
+	}
+	return nil, nil, clientNotFound(clientID)
+}
+
+func (s *Service) adminUser(poolID, username string) (*pool, *user, error) {
+	p, err := s.lookupPool(poolID)
+	if err != nil {
+		return nil, nil, err
+	}
+	u, err := p.mustFindUser(username)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, u, nil
+}
+
+func withPool[T any](s *Service, poolID string, write bool, fn func(*pool) (T, error)) (T, error) {
+	if write {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	} else {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+	}
+	p, err := s.lookupPool(poolID)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return fn(p)
+}
+
+func (s *Service) mutateAdminUser(poolID, username string, touch bool, fn func(*pool, *user) error) (struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, u, err := s.adminUser(poolID, username)
+	if err != nil {
+		return struct{}{}, err
+	}
+	if err := fn(p, u); err != nil {
+		return struct{}{}, err
+	}
+	if touch {
+		u.Modified = s.now()
+	}
+	s.markDirty()
+	return struct{}{}, nil
+}
+
+func (s *Service) mutateAccessUser(token string, touch bool, fn func(*accessContext) error) (struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ac, err := s.authenticateAccess(token)
+	if err != nil {
+		return struct{}{}, err
+	}
+	if err := fn(ac); err != nil {
+		return struct{}{}, err
+	}
+	if touch {
+		ac.user.Modified = s.now()
+	}
+	s.markDirty()
+	return struct{}{}, nil
 }

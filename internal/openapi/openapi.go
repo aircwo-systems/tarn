@@ -1,49 +1,33 @@
-// Package openapi generates OpenAPI 3.1 documents from Tarn's view of an
-// emulated API Gateway. The document is the canonical API description that
-// Swagger tooling, Postman sync, and AWS export fidelity are built on.
 package openapi
 
 import (
+	"cmp"
 	"encoding/json"
 	"maps"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// API is the gateway-neutral input to Build.
 type API struct {
-	ID          string
-	Name        string
-	Description string
-	Version     string // "v1" (REST) or "v2" (HTTP)
-	Stage       string
-	InvokeURL   string
-	Routes      []Route
+	ID, Name, Description, Version, Stage, InvokeURL string
+	Routes                                           []Route
 }
 
-// Route is one method+path pair exposed by the gateway.
 type Route struct {
-	RouteKey          string // "POST /orders/{id}", "ANY /x", "$default"
-	Method            string
-	Path              string
-	IntegrationType   string
-	IntegrationTarget string          // "lambda:fn", "sqs:queue"
-	Params            []Param         // client-facing request parameters
-	RequestExample    json.RawMessage // sample body, used for example + inferred schema
+	RouteKey, Method, Path, IntegrationType, IntegrationTarget string
+	Params                                                     []Param
+	RequestExample                                             json.RawMessage
 }
 
-// Param is a client-facing request parameter.
 type Param struct {
-	Name     string
-	In       string // "header", "query", "path"
+	Name, In string
 	Required bool
 }
 
-// Document is an OpenAPI 3.1 document. Maps marshal with sorted keys, so
-// output is deterministic for identical input.
 type Document struct {
 	OpenAPI    string                    `json:"openapi"`
 	Info       Info                      `json:"info"`
@@ -63,7 +47,6 @@ type Server struct {
 	Description string `json:"description,omitempty"`
 }
 
-// MarshalJSON inlines x- extensions at the document root.
 func (d Document) MarshalJSON() ([]byte, error) {
 	type plain Document
 	base, err := json.Marshal(plain(d))
@@ -78,32 +61,25 @@ func (d Document) MarshalJSON() ([]byte, error) {
 	return json.Marshal(merged)
 }
 
-// anyMethodKey is the AWS extension API Gateway uses for ANY routes.
 const anyMethodKey = "x-amazon-apigateway-any-method"
 
-var pathParamRe = regexp.MustCompile(`\{([A-Za-z0-9_]+)(\+?)\}`)
+var (
+	pathParamRe = regexp.MustCompile(`\{([A-Za-z0-9_]+)(\+?)\}`)
+	nonIdent    = regexp.MustCompile(`[^A-Za-z0-9]+`)
+)
 
-// Build converts an API into an OpenAPI 3.1 document.
 func Build(api API) Document {
 	doc := Document{
-		OpenAPI: "3.1.0",
-		Info: Info{
-			Title:       api.Name,
-			Description: api.Description,
-			Version:     firstNonEmpty(api.Stage, "1.0.0"),
-		},
-		Paths: map[string]map[string]any{},
-		Extensions: map[string]any{
-			"x-tarn-api-id":  api.ID,
-			"x-tarn-version": api.Version,
-		},
+		OpenAPI:    "3.1.0",
+		Info:       Info{Title: api.Name, Description: api.Description, Version: cmp.Or(api.Stage, "1.0.0")},
+		Paths:      map[string]map[string]any{},
+		Extensions: map[string]any{"x-tarn-api-id": api.ID, "x-tarn-version": api.Version},
 	}
 	if u := normalizeServerURL(api.InvokeURL); u != "" {
-		doc.Servers = []Server{{URL: u, Description: "Tarn local (" + firstNonEmpty(api.Stage, "default") + ")"}}
+		doc.Servers = []Server{{URL: u, Description: "Tarn local (" + cmp.Or(api.Stage, "default") + ")"}}
 	}
-
-	routes := append([]Route(nil), api.Routes...)
-	sort.SliceStable(routes, func(i, j int) bool { return routes[i].RouteKey < routes[j].RouteKey })
+	routes := slices.Clone(api.Routes)
+	slices.SortStableFunc(routes, func(a, b Route) int { return strings.Compare(a.RouteKey, b.RouteKey) })
 
 	usedIDs := map[string]int{}
 	for _, rt := range routes {
@@ -120,22 +96,24 @@ func Build(api API) Document {
 		if method == "ANY" {
 			key = anyMethodKey
 		}
-		if _, dup := item[key]; dup {
-			continue
+		if _, dup := item[key]; !dup {
+			item[key] = buildOperation(rt, method, path, usedIDs)
 		}
-		item[key] = buildOperation(rt, method, path, usedIDs)
 	}
 	return doc
 }
 
 func buildOperation(rt Route, method, path string, usedIDs map[string]int) map[string]any {
+	id := operationID(method, path)
+	usedIDs[id]++
+	if n := usedIDs[id]; n > 1 {
+		id += "_" + strconv.Itoa(n)
+	}
 	op := map[string]any{
-		"operationId":      uniqueID(operationID(method, path), usedIDs),
-		"summary":          firstNonEmpty(rt.RouteKey, method+" "+path),
+		"operationId":      id,
+		"summary":          cmp.Or(rt.RouteKey, method+" "+path),
 		"x-tarn-route-key": rt.RouteKey,
-		"responses": map[string]any{
-			"default": map[string]any{"description": "Response from " + firstNonEmpty(rt.IntegrationTarget, "integration")},
-		},
+		"responses":        map[string]any{"default": map[string]any{"description": "Response from " + cmp.Or(rt.IntegrationTarget, "integration")}},
 	}
 	if rt.IntegrationType != "" || rt.IntegrationTarget != "" {
 		integ := map[string]any{}
@@ -150,7 +128,6 @@ func buildOperation(rt Route, method, path string, usedIDs map[string]int) map[s
 	if kind, _, ok := strings.Cut(rt.IntegrationTarget, ":"); ok {
 		op["tags"] = []string{kind}
 	}
-
 	if params := buildParams(path, rt.Params); len(params) > 0 {
 		op["parameters"] = params
 	}
@@ -163,43 +140,31 @@ func buildOperation(rt Route, method, path string, usedIDs map[string]int) map[s
 func buildParams(path string, declared []Param) []map[string]any {
 	seen := map[string]bool{}
 	var out []map[string]any
-	add := func(p map[string]any) {
-		k := p["in"].(string) + ":" + strings.ToLower(p["name"].(string))
+	add := func(name, in string, required bool) {
+		k := in + ":" + strings.ToLower(name)
 		if seen[k] {
 			return
 		}
 		seen[k] = true
-		out = append(out, p)
+		out = append(out, map[string]any{"name": name, "in": in, "required": required, "schema": map[string]any{"type": "string"}})
 	}
 	for _, m := range pathParamRe.FindAllStringSubmatch(path, -1) {
-		p := map[string]any{"name": m[1], "in": "path", "required": true, "schema": map[string]any{"type": "string"}}
-		add(p)
+		add(m[1], "path", true)
 	}
-	sorted := append([]Param(nil), declared...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		if sorted[i].In != sorted[j].In {
-			return sorted[i].In < sorted[j].In
-		}
-		return sorted[i].Name < sorted[j].Name
+	sorted := slices.Clone(declared)
+	slices.SortStableFunc(sorted, func(a, b Param) int {
+		return cmp.Or(strings.Compare(a.In, b.In), strings.Compare(a.Name, b.Name))
 	})
 	for _, p := range sorted {
-		if p.Name == "" || p.In == "" {
-			continue
+		if p.Name != "" && p.In != "" {
+			add(p.Name, p.In, p.Required || p.In == "path")
 		}
-		add(map[string]any{
-			"name":     p.Name,
-			"in":       p.In,
-			"required": p.Required || p.In == "path",
-			"schema":   map[string]any{"type": "string"},
-		})
 	}
 	return out
 }
 
 func buildRequestBody(method string, example json.RawMessage) map[string]any {
-	switch method {
-	case "POST", "PUT", "PATCH", "ANY":
-	default:
+	if method != "POST" && method != "PUT" && method != "PATCH" && method != "ANY" {
 		return nil
 	}
 	media := map[string]any{"schema": map[string]any{"type": "object"}}
@@ -210,28 +175,21 @@ func buildRequestBody(method string, example json.RawMessage) map[string]any {
 			media["example"] = v
 		}
 	}
-	return map[string]any{
-		"required": method != "ANY",
-		"content":  map[string]any{"application/json": media},
-	}
+	return map[string]any{"required": method != "ANY", "content": map[string]any{"application/json": media}}
 }
 
-// InferSchema derives a JSON Schema from a decoded JSON example. Every key
-// present in an object example is marked required; arrays take the schema of
-// their first element.
 func InferSchema(v any) map[string]any {
 	switch t := v.(type) {
 	case map[string]any:
-		props := map[string]any{}
-		required := make([]string, 0, len(t))
+		props, req := map[string]any{}, make([]string, 0, len(t))
 		for k, child := range t {
 			props[k] = InferSchema(child)
-			required = append(required, k)
+			req = append(req, k)
 		}
-		sort.Strings(required)
+		sort.Strings(req)
 		s := map[string]any{"type": "object", "properties": props}
-		if len(required) > 0 {
-			s["required"] = required
+		if len(req) > 0 {
+			s["required"] = req
 		}
 		return s
 	case []any:
@@ -254,8 +212,6 @@ func InferSchema(v any) map[string]any {
 	}
 }
 
-// routeMethodPath returns the OpenAPI method and path for a route, with greedy
-// "{proxy+}" segments rewritten to plain "{proxy}" template parameters.
 func routeMethodPath(rt Route) (string, string) {
 	method, path := strings.ToUpper(rt.Method), rt.Path
 	if rt.RouteKey == "$default" || method == "$DEFAULT" {
@@ -272,27 +228,16 @@ func routeMethodPath(rt Route) (string, string) {
 	return method, pathParamRe.ReplaceAllString(path, "{$1}")
 }
 
-var nonIdent = regexp.MustCompile(`[^A-Za-z0-9]+`)
-
 func operationID(method, path string) string {
 	parts := []string{strings.ToLower(method)}
 	for _, seg := range strings.Split(path, "/") {
-		seg = strings.Trim(seg, "{}$")
-		for _, w := range nonIdent.Split(seg, -1) {
+		for _, w := range nonIdent.Split(strings.Trim(seg, "{}$"), -1) {
 			if w != "" {
 				parts = append(parts, strings.ToUpper(w[:1])+w[1:])
 			}
 		}
 	}
 	return strings.Join(parts, "")
-}
-
-func uniqueID(id string, used map[string]int) string {
-	used[id]++
-	if n := used[id]; n > 1 {
-		return id + "_" + strconv.Itoa(n)
-	}
-	return id
 }
 
 func normalizeServerURL(raw string) string {
@@ -303,8 +248,7 @@ func normalizeServerURL(raw string) string {
 	if err != nil || u.Host == "" {
 		return strings.TrimSuffix(raw, "/")
 	}
-	switch u.Hostname() {
-	case "0.0.0.0", "::":
+	if h := u.Hostname(); h == "0.0.0.0" || h == "::" {
 		if port := u.Port(); port != "" {
 			u.Host = "127.0.0.1:" + port
 		} else {
@@ -312,13 +256,4 @@ func normalizeServerURL(raw string) string {
 		}
 	}
 	return strings.TrimSuffix(u.String(), "/")
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

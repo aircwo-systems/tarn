@@ -3,583 +3,270 @@ package eventbridge
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const (
-	rateKind = "rate"
-	cronKind = "cron"
-)
-
 var (
 	rateExprRE = regexp.MustCompile(`(?i)^rate\(\s*([0-9]+)\s+(minute|minutes|hour|hours|day|days)\s*\)$`)
 	cronExprRE = regexp.MustCompile(`(?i)^cron\((.+)\)$`)
+	rateUnits  = map[string]time.Duration{"minute": time.Minute, "hour": time.Hour, "day": 24 * time.Hour}
+	monthNames = map[string]int{
+		"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+		"JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+	}
+	dowNames = map[string]int{"SUN": 1, "MON": 2, "TUE": 3, "WED": 4, "THU": 5, "FRI": 6, "SAT": 7}
 )
 
-var monthNames = map[string]int{
-	"JAN": 1,
-	"FEB": 2,
-	"MAR": 3,
-	"APR": 4,
-	"MAY": 5,
-	"JUN": 6,
-	"JUL": 7,
-	"AUG": 8,
-	"SEP": 9,
-	"OCT": 10,
-	"NOV": 11,
-	"DEC": 12,
-}
-
-var dowNames = map[string]int{
-	"SUN": 1,
-	"MON": 2,
-	"TUE": 3,
-	"WED": 4,
-	"THU": 5,
-	"FRI": 6,
-	"SAT": 7,
-}
-
-type compiledSchedule struct {
-	kind         string
-	rateInterval time.Duration
-	cron         *cronSchedule
-}
-
-type cronSchedule struct {
-	minutes simpleField
-	hours   simpleField
-	months  simpleField
-	years   simpleField
-	dom     dayOfMonthField
-	dow     dayOfWeekField
-}
-
-type simpleField struct {
-	any    bool
-	values map[int]struct{}
-}
-
-type dayOfMonthField struct {
-	noSpec       bool
-	any          bool
-	values       map[int]struct{}
-	lastDay      bool
-	lastWeekday  bool
-	nearestWeekd []int
-}
-
-type nthWeekday struct {
-	weekday int
-	nth     int
-}
-
-type dayOfWeekField struct {
-	noSpec       bool
-	any          bool
-	values       map[int]struct{}
-	lastWeekdays []int
-	nthWeekdays  []nthWeekday
-}
+type dayPred func(y int, m time.Month, d int) bool
 
 func validateScheduleExpression(expr string) error {
-	_, err := parseScheduleExpression(expr)
+	_, _, err := parseScheduleExpression(expr)
 	return err
 }
 
-func parseScheduleExpression(expr string) (*compiledSchedule, error) {
-	expr = strings.TrimSpace(expr)
-	if expr == "" {
-		return nil, fmt.Errorf("parameter ScheduleExpression is required")
+func parseScheduleExpression(expr string) (time.Duration, func(time.Time) bool, error) {
+	if expr = strings.TrimSpace(expr); expr == "" {
+		return 0, nil, fmt.Errorf("parameter ScheduleExpression is required")
 	}
-
 	if m := rateExprRE.FindStringSubmatch(expr); m != nil {
-		interval, err := parseRateExpression(m[1], m[2])
-		if err != nil {
-			return nil, err
+		value, err := strconv.Atoi(m[1])
+		if err != nil || value < 1 {
+			return 0, nil, fmt.Errorf("invalid rate value %q", m[1])
 		}
-		return &compiledSchedule{kind: rateKind, rateInterval: interval}, nil
+		unit := strings.ToLower(m[2])
+		if (value == 1) == strings.HasSuffix(unit, "s") {
+			return 0, nil, fmt.Errorf("rate(%d %s) singular/plural mismatch", value, m[2])
+		}
+		return time.Duration(value) * rateUnits[strings.TrimSuffix(unit, "s")], nil, nil
 	}
-
 	if m := cronExprRE.FindStringSubmatch(expr); m != nil {
-		cron, err := parseCronFields(m[1])
-		if err != nil {
-			return nil, err
-		}
-		return &compiledSchedule{kind: cronKind, cron: cron}, nil
+		fn, err := parseCronFields(m[1])
+		return 0, fn, err
 	}
-
-	return nil, fmt.Errorf("invalid ScheduleExpression %q: expected rate(...) or cron(...)", expr)
+	return 0, nil, fmt.Errorf("invalid ScheduleExpression %q: expected rate(...) or cron(...)", expr)
 }
 
-func parseRateExpression(valuePart, unitPart string) (time.Duration, error) {
-	value, err := strconv.Atoi(valuePart)
-	if err != nil || value < 1 {
-		return 0, fmt.Errorf("invalid rate value %q", valuePart)
-	}
-
-	unit := strings.ToLower(unitPart)
-	if value == 1 {
-		if strings.HasSuffix(unit, "s") {
-			return 0, fmt.Errorf("rate(1 ...) must use singular unit")
-		}
-	} else if !strings.HasSuffix(unit, "s") {
-		return 0, fmt.Errorf("rate(%d ...) must use plural unit", value)
-	}
-
-	singular := strings.TrimSuffix(unit, "s")
-	switch singular {
-	case "minute":
-		return time.Duration(value) * time.Minute, nil
-	case "hour":
-		return time.Duration(value) * time.Hour, nil
-	case "day":
-		return time.Duration(value) * 24 * time.Hour, nil
-	default:
-		return 0, fmt.Errorf("invalid rate unit %q", unitPart)
-	}
-}
-
-func parseCronFields(raw string) (*cronSchedule, error) {
+func parseCronFields(raw string) (func(time.Time) bool, error) {
 	parts := strings.Fields(strings.TrimSpace(raw))
 	if len(parts) != 6 {
 		return nil, fmt.Errorf("invalid cron expression: expected 6 fields, got %d", len(parts))
 	}
-
-	minutes, err := parseSimpleField(parts[0], 0, 59, nil, false)
-	if err != nil {
-		return nil, fmt.Errorf("invalid cron minute field: %w", err)
+	var simple [4]map[int]bool
+	for i, f := range [...]struct {
+		idx, lo, hi int
+		lbl         string
+		names       map[string]int
+	}{
+		{0, 0, 59, "minute", nil}, {1, 0, 23, "hour", nil},
+		{3, 1, 12, "month", monthNames}, {5, 1970, 2199, "year", nil},
+	} {
+		anyVal, vals, _, err := parseCronList(parts[f.idx], f.lo, f.hi, f.names, false, nil)
+		if err != nil {
+			return nil, fmt.Errorf("invalid cron %s field: %w", f.lbl, err)
+		}
+		if !anyVal {
+			simple[i] = vals
+		}
 	}
-	hours, err := parseSimpleField(parts[1], 0, 23, nil, false)
-	if err != nil {
-		return nil, fmt.Errorf("invalid cron hour field: %w", err)
-	}
-	dom, err := parseDayOfMonthField(parts[2])
+	dom, err := parseDayField(parts[2], 1, 31, nil, false, func(seg string) (dayPred, error) {
+		if seg == "L" {
+			return func(y int, m time.Month, d int) bool { return d == daysInMonth(y, m) }, nil
+		}
+		if p, ok := strings.CutSuffix(seg, "W"); ok {
+			if p == "L" {
+				return func(y int, m time.Month, d int) bool { return d == nearestWeekday(y, m, daysInMonth(y, m)) }, nil
+			}
+			if day, err := strconv.Atoi(p); err == nil && day >= 1 && day <= 31 {
+				return func(y int, m time.Month, d int) bool { return d == nearestWeekday(y, m, day) }, nil
+			}
+			return nil, fmt.Errorf("invalid W token %q", seg)
+		}
+		if strings.ContainsAny(seg, "L#") {
+			return nil, fmt.Errorf("unsupported day-of-month token %q", seg)
+		}
+		return nil, nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("invalid cron day-of-month field: %w", err)
 	}
-	months, err := parseSimpleField(parts[3], 1, 12, monthNames, false)
-	if err != nil {
-		return nil, fmt.Errorf("invalid cron month field: %w", err)
-	}
-	dow, err := parseDayOfWeekField(parts[4])
+	dow, err := parseDayField(parts[4], 1, 7, dowNames, true, func(seg string) (dayPred, error) {
+		if lhs, rhs, ok := strings.Cut(seg, "#"); ok {
+			w, err1 := parseNamedOrNumeric(lhs, 1, 7, dowNames, true)
+			nth, err2 := strconv.Atoi(rhs)
+			if err1 != nil || err2 != nil || nth < 1 || nth > 5 {
+				return nil, fmt.Errorf("invalid # token %q", seg)
+			}
+			return func(y int, m time.Month, d int) bool {
+				return d == 1+(w-int(utcWeekday(y, m, 1))-1+7)%7+(nth-1)*7
+			}, nil
+		}
+		if p, ok := strings.CutSuffix(seg, "L"); ok {
+			w, err := 7, error(nil)
+			if p != "" {
+				w, err = parseNamedOrNumeric(p, 1, 7, dowNames, true)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("invalid L token %q", seg)
+			}
+			return func(y int, m time.Month, d int) bool {
+				last := daysInMonth(y, m)
+				return d == last-(int(utcWeekday(y, m, last))+1-w+7)%7
+			}, nil
+		}
+		return nil, nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("invalid cron day-of-week field: %w", err)
 	}
-	years, err := parseSimpleField(parts[5], 1970, 2199, nil, false)
-	if err != nil {
-		return nil, fmt.Errorf("invalid cron year field: %w", err)
-	}
-
-	if dom.noSpec == dow.noSpec {
+	if (dom == nil) == (dow == nil) {
 		return nil, fmt.Errorf("day-of-month and day-of-week cannot both be specified or both be ?")
 	}
-
-	return &cronSchedule{
-		minutes: minutes,
-		hours:   hours,
-		months:  months,
-		years:   years,
-		dom:     dom,
-		dow:     dow,
+	dayMatch := dom
+	if dayMatch == nil {
+		dayMatch = dow
+	}
+	return func(ts time.Time) bool {
+		return (simple[0] == nil || simple[0][ts.Minute()]) && (simple[1] == nil || simple[1][ts.Hour()]) &&
+			(simple[2] == nil || simple[2][int(ts.Month())]) && (simple[3] == nil || simple[3][ts.Year()]) && dayMatch(ts)
 	}, nil
 }
 
-func parseSimpleField(raw string, min, max int, names map[string]int, allowQuestion bool) (simpleField, error) {
-	raw = strings.ToUpper(strings.TrimSpace(raw))
-	if raw == "" {
-		return simpleField{}, fmt.Errorf("empty field")
+func parseDayField(raw string, lo, hi int, names map[string]int, dow bool, special func(string) (dayPred, error)) (func(time.Time) bool, error) {
+	if strings.TrimSpace(raw) == "?" {
+		return nil, nil
 	}
-	if allowQuestion && raw == "?" {
-		return simpleField{any: true}, nil
-	}
-	if raw == "*" {
-		return simpleField{any: true}, nil
-	}
-
-	values := make(map[int]struct{})
-	for _, segment := range strings.Split(raw, ",") {
-		segment = strings.TrimSpace(segment)
-		if segment == "" {
-			return simpleField{}, fmt.Errorf("invalid list token")
-		}
-		expanded, err := expandSimpleToken(segment, min, max, names, false)
-		if err != nil {
-			return simpleField{}, err
-		}
-		for _, v := range expanded {
-			values[v] = struct{}{}
-		}
-	}
-	if len(values) == 0 {
-		return simpleField{}, fmt.Errorf("no values")
-	}
-	return simpleField{values: values}, nil
-}
-
-func parseDayOfMonthField(raw string) (dayOfMonthField, error) {
-	raw = strings.ToUpper(strings.TrimSpace(raw))
-	if raw == "?" {
-		return dayOfMonthField{noSpec: true}, nil
-	}
-
-	field := dayOfMonthField{values: make(map[int]struct{})}
-	for _, segment := range strings.Split(raw, ",") {
-		segment = strings.TrimSpace(segment)
-		if segment == "" {
-			return dayOfMonthField{}, fmt.Errorf("invalid list token")
-		}
-
-		switch {
-		case segment == "*":
-			field.any = true
-		case segment == "L":
-			field.lastDay = true
-		case segment == "LW":
-			field.lastWeekday = true
-		case strings.HasSuffix(segment, "W"):
-			dayRaw := strings.TrimSuffix(segment, "W")
-			day, err := strconv.Atoi(dayRaw)
-			if err != nil {
-				return dayOfMonthField{}, fmt.Errorf("invalid W token %q", segment)
-			}
-			if day < 1 || day > 31 {
-				return dayOfMonthField{}, fmt.Errorf("w token out of range %q", segment)
-			}
-			field.nearestWeekd = append(field.nearestWeekd, day)
-		case strings.ContainsAny(segment, "L#"):
-			return dayOfMonthField{}, fmt.Errorf("unsupported day-of-month token %q", segment)
-		default:
-			expanded, err := expandSimpleToken(segment, 1, 31, nil, false)
-			if err != nil {
-				return dayOfMonthField{}, err
-			}
-			for _, v := range expanded {
-				field.values[v] = struct{}{}
-			}
-		}
-	}
-
-	if !field.any && len(field.values) == 0 && !field.lastDay && !field.lastWeekday && len(field.nearestWeekd) == 0 {
-		return dayOfMonthField{}, fmt.Errorf("day-of-month has no values")
-	}
-	return field, nil
-}
-
-func parseDayOfWeekField(raw string) (dayOfWeekField, error) {
-	raw = strings.ToUpper(strings.TrimSpace(raw))
-	if raw == "?" {
-		return dayOfWeekField{noSpec: true}, nil
-	}
-
-	field := dayOfWeekField{values: make(map[int]struct{})}
-	for _, segment := range strings.Split(raw, ",") {
-		segment = strings.TrimSpace(segment)
-		if segment == "" {
-			return dayOfWeekField{}, fmt.Errorf("invalid list token")
-		}
-
-		switch {
-		case segment == "*":
-			field.any = true
-		case segment == "L":
-			field.lastWeekdays = append(field.lastWeekdays, 7)
-		case strings.Contains(segment, "#"):
-			parts := strings.SplitN(segment, "#", 2)
-			if len(parts) != 2 {
-				return dayOfWeekField{}, fmt.Errorf("invalid # token %q", segment)
-			}
-			weekday, err := parseNamedOrNumeric(parts[0], 1, 7, dowNames, true)
-			if err != nil {
-				return dayOfWeekField{}, fmt.Errorf("invalid # weekday %q", segment)
-			}
-			nth, err := strconv.Atoi(parts[1])
-			if err != nil || nth < 1 || nth > 5 {
-				return dayOfWeekField{}, fmt.Errorf("invalid # nth value %q", segment)
-			}
-			field.nthWeekdays = append(field.nthWeekdays, nthWeekday{weekday: weekday, nth: nth})
-		case strings.HasSuffix(segment, "L"):
-			weekdayRaw := strings.TrimSuffix(segment, "L")
-			weekday, err := parseNamedOrNumeric(weekdayRaw, 1, 7, dowNames, true)
-			if err != nil {
-				return dayOfWeekField{}, fmt.Errorf("invalid L token %q", segment)
-			}
-			field.lastWeekdays = append(field.lastWeekdays, weekday)
-		default:
-			expanded, err := expandSimpleToken(segment, 1, 7, dowNames, true)
-			if err != nil {
-				return dayOfWeekField{}, err
-			}
-			for _, v := range expanded {
-				field.values[v] = struct{}{}
-			}
-		}
-	}
-
-	if !field.any && len(field.values) == 0 && len(field.lastWeekdays) == 0 && len(field.nthWeekdays) == 0 {
-		return dayOfWeekField{}, fmt.Errorf("day-of-week has no values")
-	}
-
-	return field, nil
-}
-
-func expandSimpleToken(token string, min, max int, names map[string]int, normalizeDow bool) ([]int, error) {
-	token = strings.TrimSpace(strings.ToUpper(token))
-	if token == "" {
-		return nil, fmt.Errorf("empty token")
-	}
-
-	if strings.Contains(token, "/") {
-		parts := strings.SplitN(token, "/", 2)
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid increment token %q", token)
-		}
-		step, err := strconv.Atoi(parts[1])
-		if err != nil || step <= 0 {
-			return nil, fmt.Errorf("invalid increment value in %q", token)
-		}
-
-		base := parts[0]
-		start := min
-		end := max
-		if base != "*" {
-			if strings.Contains(base, "-") {
-				r, err := parseRange(base, min, max, names, normalizeDow)
-				if err != nil {
-					return nil, err
-				}
-				start, end = r[0], r[1]
-			} else {
-				v, err := parseNamedOrNumeric(base, min, max, names, normalizeDow)
-				if err != nil {
-					return nil, err
-				}
-				start = v
-			}
-		}
-
-		vals := make([]int, 0)
-		for v := start; v <= end; v += step {
-			vals = append(vals, v)
-		}
-		if len(vals) == 0 {
-			return nil, fmt.Errorf("empty increment set in %q", token)
-		}
-		return vals, nil
-	}
-
-	if strings.Contains(token, "-") {
-		r, err := parseRange(token, min, max, names, normalizeDow)
-		if err != nil {
-			return nil, err
-		}
-		vals := make([]int, 0, r[1]-r[0]+1)
-		for v := r[0]; v <= r[1]; v++ {
-			vals = append(vals, v)
-		}
-		return vals, nil
-	}
-
-	v, err := parseNamedOrNumeric(token, min, max, names, normalizeDow)
+	anyVal, vals, extras, err := parseCronList(raw, lo, hi, names, dow, special)
 	if err != nil {
 		return nil, err
 	}
-	return []int{v}, nil
+	return func(ts time.Time) bool {
+		y, m, d, wd := ts.Year(), ts.Month(), ts.Day(), int(ts.Weekday())+1
+		if anyVal || (dow && vals[wd]) || (!dow && vals[d]) {
+			return true
+		}
+		return slices.ContainsFunc(extras, func(fn dayPred) bool { return fn(y, m, d) })
+	}, nil
 }
 
-func parseRange(token string, min, max int, names map[string]int, normalizeDow bool) ([2]int, error) {
-	parts := strings.SplitN(token, "-", 2)
-	if len(parts) != 2 {
-		return [2]int{}, fmt.Errorf("invalid range token %q", token)
+func parseCronList(raw string, lo, hi int, names map[string]int, dow bool, special func(string) (dayPred, error)) (bool, map[int]bool, []dayPred, error) {
+	if raw = strings.ToUpper(strings.TrimSpace(raw)); raw == "" {
+		return false, nil, nil, fmt.Errorf("empty field")
 	}
-	start, err := parseNamedOrNumeric(parts[0], min, max, names, normalizeDow)
-	if err != nil {
-		return [2]int{}, err
-	}
-	end, err := parseNamedOrNumeric(parts[1], min, max, names, normalizeDow)
-	if err != nil {
-		return [2]int{}, err
-	}
-	if end < start {
-		return [2]int{}, fmt.Errorf("invalid descending range %q", token)
-	}
-	return [2]int{start, end}, nil
-}
-
-func parseNamedOrNumeric(raw string, min, max int, names map[string]int, normalizeDow bool) (int, error) {
-	raw = strings.ToUpper(strings.TrimSpace(raw))
-	if names != nil {
-		if v, ok := names[raw]; ok {
-			return v, nil
+	var extras []dayPred
+	anyVal, vals := false, map[int]bool{}
+	for _, seg := range strings.Split(raw, ",") {
+		if seg = strings.TrimSpace(seg); seg == "" {
+			return false, nil, nil, fmt.Errorf("invalid list token")
+		}
+		if seg == "*" {
+			anyVal = true
+			continue
+		}
+		if special != nil {
+			if pred, err := special(seg); err != nil {
+				return false, nil, nil, err
+			} else if pred != nil {
+				extras = append(extras, pred)
+				continue
+			}
+		}
+		if err := addExpanded(vals, seg, lo, hi, names, dow); err != nil {
+			return false, nil, nil, err
 		}
 	}
-	value, err := strconv.Atoi(raw)
+	return anyVal, vals, extras, nil
+}
+
+func addExpanded(dst map[int]bool, token string, lo, hi int, names map[string]int, dow bool) error {
+	base, stepRaw, hasStep := strings.Cut(token, "/")
+	step := 1
+	if hasStep {
+		s, err := strconv.Atoi(stepRaw)
+		if err != nil || s <= 0 {
+			return fmt.Errorf("invalid increment value in %q", token)
+		}
+		step = s
+	}
+	start, end := lo, hi
+	if !hasStep || base != "*" {
+		lhs, rhs, hasRange := strings.Cut(base, "-")
+		var err error
+		if start, err = parseNamedOrNumeric(lhs, lo, hi, names, dow); err != nil {
+			return err
+		}
+		if hasRange {
+			if end, err = parseNamedOrNumeric(rhs, lo, hi, names, dow); err != nil {
+				return err
+			}
+			if end < start {
+				return fmt.Errorf("invalid descending range %q", base)
+			}
+		} else if !hasStep {
+			end = start
+		}
+	}
+	for v := start; v <= end; v += step {
+		dst[v] = true
+	}
+	return nil
+}
+
+func parseNamedOrNumeric(raw string, lo, hi int, names map[string]int, normalizeDow bool) (int, error) {
+	raw = strings.ToUpper(strings.TrimSpace(raw))
+	if v, ok := names[raw]; ok {
+		return v, nil
+	}
+	v, err := strconv.Atoi(raw)
 	if err != nil {
 		return 0, fmt.Errorf("invalid value %q", raw)
 	}
-	if normalizeDow {
-		if value == 0 {
-			value = 1
-		}
+	if normalizeDow && v == 0 {
+		v = 1
 	}
-	if value < min || value > max {
-		return 0, fmt.Errorf("value %d out of range [%d,%d]", value, min, max)
+	if v < lo || v > hi {
+		return 0, fmt.Errorf("value %d out of range [%d,%d]", v, lo, hi)
 	}
-	return value, nil
+	return v, nil
 }
 
 func computeNextRun(expr string, anchor, after time.Time) (time.Time, error) {
-	compiled, err := parseScheduleExpression(expr)
+	interval, cronMatch, err := parseScheduleExpression(expr)
 	if err != nil {
 		return time.Time{}, err
 	}
-
-	switch compiled.kind {
-	case rateKind:
-		return nextRateRun(anchor, compiled.rateInterval, after), nil
-	case cronKind:
-		return compiled.cron.nextAfter(after)
-	default:
-		return time.Time{}, fmt.Errorf("unsupported schedule kind %q", compiled.kind)
-	}
-}
-
-func nextRateRun(anchor time.Time, interval time.Duration, after time.Time) time.Time {
-	if interval <= 0 {
-		return after.UTC().Truncate(time.Minute).Add(time.Minute)
-	}
-	anchorUTC := anchor.UTC().Truncate(time.Minute)
 	afterUTC := after.UTC().Truncate(time.Minute)
-	if anchorUTC.After(afterUTC) {
-		return anchorUTC
-	}
-	elapsed := afterUTC.Sub(anchorUTC)
-	steps := elapsed/interval + 1
-	return anchorUTC.Add(steps * interval)
-}
-
-func (c *cronSchedule) nextAfter(after time.Time) (time.Time, error) {
-	candidate := after.UTC().Truncate(time.Minute).Add(time.Minute)
-	for {
-		if candidate.Year() > 2199 {
-			return time.Time{}, fmt.Errorf("no next execution time found")
+	if cronMatch == nil {
+		if interval <= 0 {
+			return afterUTC.Add(time.Minute), nil
 		}
-		if c.matches(candidate) {
-			return candidate, nil
-		}
-		candidate = candidate.Add(time.Minute)
-	}
-}
-
-func (c *cronSchedule) matches(ts time.Time) bool {
-	if !c.minutes.matches(ts.Minute()) || !c.hours.matches(ts.Hour()) || !c.months.matches(int(ts.Month())) || !c.years.matches(ts.Year()) {
-		return false
-	}
-
-	if c.dom.noSpec {
-		return c.dow.matches(ts)
-	}
-	return c.dom.matches(ts)
-}
-
-func (f simpleField) matches(v int) bool {
-	if f.any {
-		return true
-	}
-	_, ok := f.values[v]
-	return ok
-}
-
-func (f dayOfMonthField) matches(ts time.Time) bool {
-	if f.noSpec {
-		return true
-	}
-	if f.any {
-		return true
-	}
-
-	year := ts.Year()
-	month := ts.Month()
-	day := ts.Day()
-	last := daysInMonth(year, month)
-
-	if _, ok := f.values[day]; ok {
-		return true
-	}
-	if f.lastDay && day == last {
-		return true
-	}
-	if f.lastWeekday && day == lastWeekdayOfMonth(year, month) {
-		return true
-	}
-	for _, base := range f.nearestWeekd {
-		if day == nearestWeekday(year, month, base) {
-			return true
+		if anchorUTC := anchor.UTC().Truncate(time.Minute); anchorUTC.After(afterUTC) {
+			return anchorUTC, nil
+		} else {
+			return anchorUTC.Add((afterUTC.Sub(anchorUTC)/interval + 1) * interval), nil
 		}
 	}
-	return false
-}
-
-func (f dayOfWeekField) matches(ts time.Time) bool {
-	if f.noSpec {
-		return true
-	}
-	if f.any {
-		return true
-	}
-
-	weekday := awsWeekday(ts.Weekday())
-	day := ts.Day()
-	year := ts.Year()
-	month := ts.Month()
-
-	if _, ok := f.values[weekday]; ok {
-		return true
-	}
-	for _, want := range f.lastWeekdays {
-		if weekday == want && day == lastWeekdayOccurrence(year, month, want) {
-			return true
+	for cand := afterUTC.Add(time.Minute); cand.Year() <= 2199; cand = cand.Add(time.Minute) {
+		if cronMatch(cand) {
+			return cand, nil
 		}
 	}
-	for _, nth := range f.nthWeekdays {
-		if weekday == nth.weekday && day == nthWeekdayOccurrence(year, month, nth.weekday, nth.nth) {
-			return true
-		}
-	}
-	return false
+	return time.Time{}, fmt.Errorf("no next execution time found")
 }
 
-func daysInMonth(year int, month time.Month) int {
-	return time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC).Day()
+func daysInMonth(y int, m time.Month) int { return time.Date(y, m+1, 0, 0, 0, 0, 0, time.UTC).Day() }
+func utcWeekday(y int, m time.Month, d int) time.Weekday {
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Weekday()
 }
 
-func awsWeekday(wd time.Weekday) int {
-	if wd == time.Sunday {
-		return 1
-	}
-	return int(wd) + 1
-}
-
-func lastWeekdayOfMonth(year int, month time.Month) int {
-	for day := daysInMonth(year, month); day >= 1; day-- {
-		wd := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Weekday()
-		if wd != time.Saturday && wd != time.Sunday {
-			return day
-		}
-	}
-	return 1
-}
-
-func nearestWeekday(year int, month time.Month, day int) int {
-	last := daysInMonth(year, month)
+func nearestWeekday(y int, m time.Month, day int) int {
+	last := daysInMonth(y, m)
 	if day < 1 || day > last {
 		return -1
 	}
-	wd := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Weekday()
-	switch wd {
+	switch utcWeekday(y, m, day) {
 	case time.Saturday:
 		if day == 1 {
 			return 3
@@ -590,35 +277,6 @@ func nearestWeekday(year int, month time.Month, day int) int {
 			return day - 2
 		}
 		return day + 1
-	default:
-		return day
 	}
-}
-
-func nthWeekdayOccurrence(year int, month time.Month, weekday, nth int) int {
-	if nth < 1 || nth > 5 {
-		return -1
-	}
-	count := 0
-	for day := 1; day <= daysInMonth(year, month); day++ {
-		wd := awsWeekday(time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Weekday())
-		if wd != weekday {
-			continue
-		}
-		count++
-		if count == nth {
-			return day
-		}
-	}
-	return -1
-}
-
-func lastWeekdayOccurrence(year int, month time.Month, weekday int) int {
-	for day := daysInMonth(year, month); day >= 1; day-- {
-		wd := awsWeekday(time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Weekday())
-		if wd == weekday {
-			return day
-		}
-	}
-	return -1
+	return day
 }
