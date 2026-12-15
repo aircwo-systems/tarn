@@ -20,6 +20,7 @@ import (
 	iamhandler "github.com/aircwo-systems/tarn/internal/api/iam"
 	kmshandler "github.com/aircwo-systems/tarn/internal/api/kms"
 	lambdahandler "github.com/aircwo-systems/tarn/internal/api/lambda"
+	pipeshandler "github.com/aircwo-systems/tarn/internal/api/pipes"
 	s3handler "github.com/aircwo-systems/tarn/internal/api/s3"
 	secretshandler "github.com/aircwo-systems/tarn/internal/api/secrets"
 	snshandler "github.com/aircwo-systems/tarn/internal/api/sns"
@@ -34,6 +35,7 @@ import (
 	"github.com/aircwo-systems/tarn/internal/kms"
 	"github.com/aircwo-systems/tarn/internal/lambda"
 	"github.com/aircwo-systems/tarn/internal/logs"
+	"github.com/aircwo-systems/tarn/internal/pipes"
 	s3store "github.com/aircwo-systems/tarn/internal/s3"
 	"github.com/aircwo-systems/tarn/internal/secrets"
 	"github.com/aircwo-systems/tarn/internal/sns"
@@ -74,10 +76,20 @@ func newTestBundleWithTraces(t *testing.T, cfg *config.Config, traceStore *trace
 	if err := ebSvc.Init(); err != nil {
 		t.Fatalf("init eventbridge service: %v", err)
 	}
+	pipesSvc := pipes.NewService(cfg, pipes.NewStore(cfg), dynamoSvc, ebSvc, lambdaSvc)
+	pipesSvc.SetSQSSender(sqsSvc)
+	pipesSvc.SetLogsService(logsSvc)
+	pipesSvc.SetTraceStore(traceStore)
+	if err := pipesSvc.Init(); err != nil {
+		t.Fatalf("init pipes service: %v", err)
+	}
+	pipesSvc.Start()
 
 	lh := lambdahandler.NewHandler(lambdaSvc, s3Svc)
 	sh := secretshandler.NewHandler(cfg, secretsSvc)
 
+	adminH := adminhandler.NewHandler(cfg, gatewaySvc, gatewayV1Svc, lambdaSvc, logsSvc, sqsSvc, snsSvc, dynamoSvc, secretsSvc, infraSvc, s3Svc, esmSvc, ebSvc, nil, traceStore)
+	adminH.SetPipesService(pipesSvc)
 	hs := &HandlerSet{
 		APIGateway:   apigatewayhandler.NewHandler(gatewaySvc),
 		APIGatewayV1: apigatewayv1handler.NewHandler(gatewayV1Svc),
@@ -89,12 +101,16 @@ func newTestBundleWithTraces(t *testing.T, cfg *config.Config, traceStore *trace
 		Secrets:      sh,
 		EventSource:  eventsourcehandler.NewHandler(esmSvc),
 		EventBridge:  eventbridgehandler.NewHandler(ebSvc),
+		Pipes:        pipeshandler.NewHandler(pipesSvc),
 		IAM:          iamhandler.NewHandler(cfg.AccountID),
 		KMS:          kmshandler.NewHandler(kms.NewService(cfg)),
-		Admin:        adminhandler.NewHandler(cfg, gatewaySvc, gatewayV1Svc, lambdaSvc, logsSvc, sqsSvc, snsSvc, dynamoSvc, secretsSvc, infraSvc, s3Svc, esmSvc, ebSvc, nil, traceStore),
+		Admin:        adminH,
 		Logs:         logsSvc,
 	}
-	return NewAccountBundle(hs, nil)
+	return NewAccountBundle(hs, func() {
+		pipesSvc.Stop()
+		pipesSvc.Close()
+	})
 }
 
 func newTestHTTPHandler(t *testing.T) http.Handler {

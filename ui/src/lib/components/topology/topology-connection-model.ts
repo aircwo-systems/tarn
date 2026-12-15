@@ -1,5 +1,5 @@
 import type {
-  BucketSummary, DynamoDBTableSummary, EventBridgeRuleSummary, EventSourceMappingSummary,
+  BucketSummary, DynamoDBTableSummary, EventBridgePipeSummary, EventBridgeRuleSummary, EventSourceMappingSummary,
   FilterCriteria, FunctionSummary, GatewaySummary, InfraConnection, InfraProbe,
   QueueSummary, RequestTrace, SecretSummary, TopicSummary,
 } from "#lib/types";
@@ -71,6 +71,8 @@ export interface TopologyGraphModel {
   };
   edges: {
     apigwToQueue: GwEdge[]; apigwToFunction: GwEdge[]; eventbridgeToFunction: SnsEdge[];
+    eventbridgeToQueue: SnsEdge[]; eventbridgeToEventbridge: SnsEdge[];
+    dynamodbToEventbridge: QueueFnEdge[];
     snsToQueue: SnsEdge[]; snsToFunction: SnsEdge[]; queueToFunction: QueueFnEdge[];
     dynamodbToFunction: QueueFnEdge[]; queueToDlq: DlqEdge[]; bucketToFunction: LaneEdge[];
     functionToDynamodb: Array<LaneEdge & { activity?: EdgeActivity }>;
@@ -92,6 +94,7 @@ export interface BuildTopologyGraphInput {
   infraConnections: InfraConnection[];
   eventSourceMappings: EventSourceMappingSummary[];
   eventBridgeRules?: EventBridgeRuleSummary[];
+  eventBridgePipes?: EventBridgePipeSummary[];
   infraOrderIds: string[];
   recentTraces?: RequestTrace[];
   now?: number;
@@ -123,6 +126,7 @@ function buildAdjacency(allEdges: EdgeRef[]) {
 
 const flattenEdges = (e: TopologyGraphModel["edges"]): EdgeRef[] => [
   ...e.apigwToQueue, ...e.apigwToFunction, ...e.eventbridgeToFunction,
+  ...e.eventbridgeToQueue, ...e.eventbridgeToEventbridge, ...e.dynamodbToEventbridge,
   ...e.snsToQueue, ...e.snsToFunction, ...e.queueToFunction, ...e.dynamodbToFunction,
   ...e.queueToDlq, ...e.bucketToFunction, ...e.functionToDynamodb,
   ...e.functionToCache, ...e.cacheToSecret, ...e.functionToInfra,
@@ -146,21 +150,29 @@ export function buildTopologyGraph(input: BuildTopologyGraphInput): TopologyGrap
   const {
     gateways, functions, queues, dynamodbTables, topics, buckets, secrets, infra,
     allNodePositions = {}, allNodeOverrides = {}, infraConnections, eventSourceMappings,
-    eventBridgeRules = [], infraOrderIds, aspect, arrangement,
+    eventBridgeRules = [], eventBridgePipes = [], infraOrderIds, aspect, arrangement,
   } = input;
 
   const ebTargets = new Map<string, number>();
   for (const c of infraConnections) {
-    if (c.targetKind === "eventbridge-lambda") ebTargets.set(c.sourceFunction, (ebTargets.get(c.sourceFunction) ?? 0) + 1);
+    if (c.targetKind === "eventbridge-lambda" || c.targetKind === "eventbridge-sqs") {
+      ebTargets.set(c.sourceFunction, (ebTargets.get(c.sourceFunction) ?? 0) + 1);
+    }
   }
   for (const r of eventBridgeRules) {
     if (!ebTargets.has(r.name)) ebTargets.set(r.name, r.targets?.length ?? 0);
   }
 
   const connGateways = gateways.map((g) => makeNode("gateway", g.apiId, g.name, `${g.routes} routes`));
-  const connEventBridges = [...ebTargets.entries()].map(([name, n]) =>
-    makeNode("eventbridge", name, name, `${n} target${n === 1 ? "" : "s"}`),
-  );
+  const pipeByName = new Map(eventBridgePipes.map((p) => [p.name, p]));
+  const connEventBridges = [
+    ...[...ebTargets.entries()].filter(([name]) => !pipeByName.has(name)).map(([name, n]) =>
+      makeNode("eventbridge", name, name, `${n} target${n === 1 ? "" : "s"}`),
+    ),
+    ...eventBridgePipes.map((p) =>
+      makeNode("eventbridge", p.name, p.name, `pipe · ${p.targetBus ?? "default"}`),
+    ),
+  ];
   const connTopics = topics.map((t) => makeNode("topic", t.name, t.name, `${t.subscriptions} sub`));
   const connQueues = queues.map((q) =>
     makeNode("queue", q.name, q.name, `${q.approxVisible + q.approxInFlight + q.approxDelayed} msg`),
@@ -234,7 +246,7 @@ export function buildTopologyGraph(input: BuildTopologyGraphInput): TopologyGrap
   const ebSeen = new Set<string>();
   const ebCands: Array<{ from: ConnectionNode; to: ConnectionNode }> = [];
   for (const c of infraConnections) {
-    if (c.targetKind !== "eventbridge-lambda") continue;
+    if (c.targetKind !== "eventbridge-lambda" && c.targetKind !== "pipe-lambda") continue;
     const from = ebNodes.get(c.sourceFunction);
     const to = fnNodes.get(c.targetId || c.targetName);
     if (from && to) dedupPush(ebSeen, ebCands, `${from.id}→${to.id}`, { from, to });
@@ -248,6 +260,36 @@ export function buildTopologyGraph(input: BuildTopologyGraphInput): TopologyGrap
     }
   }
   const eventbridgeToFunction = buildLanedEdges(ebCands);
+
+  const ebQueueSeen = new Set<string>();
+  const ebQueueCands: Array<{ from: ConnectionNode; to: ConnectionNode }> = [];
+  for (const c of infraConnections) {
+    if (c.targetKind !== "eventbridge-sqs") continue;
+    const from = ebNodes.get(c.sourceFunction);
+    const to = queueNodes.get(c.targetId || c.targetName);
+    if (from && to) dedupPush(ebQueueSeen, ebQueueCands, `${from.id}→${to.id}`, { from, to });
+  }
+  const eventbridgeToQueue = buildLanedEdges(ebQueueCands);
+
+  const pipeEbSeen = new Set<string>();
+  const pipeEbCands: Array<{ from: ConnectionNode; to: ConnectionNode }> = [];
+  for (const c of infraConnections) {
+    if (c.targetKind !== "pipe-eventbridge") continue;
+    const from = ebNodes.get(c.sourceFunction);
+    const to = ebNodes.get(c.targetId || c.targetName);
+    if (from && to && from.id !== to.id) dedupPush(pipeEbSeen, pipeEbCands, `${from.id}→${to.id}`, { from, to });
+  }
+  const eventbridgeToEventbridge = buildLanedEdges(pipeEbCands);
+
+  const ddbPipeSeen = new Set<string>();
+  const ddbPipeCands: Array<{ from: ConnectionNode; to: ConnectionNode; filterLabel: string | null }> = [];
+  for (const c of infraConnections) {
+    if (c.targetKind !== "dynamodb-pipe") continue;
+    const from = ddbNodes.get(c.sourceFunction);
+    const to = ebNodes.get(c.targetId || c.targetName);
+    if (from && to) dedupPush(ddbPipeSeen, ddbPipeCands, `${from.id}→${to.id}`, { from, to, filterLabel: filterLabel(c.filterCriteria) });
+  }
+  const dynamodbToEventbridge = buildLanedEdges(ddbPipeCands);
 
   const simpleConn = (kind: string, fromMap: Map<string, ConnectionNode>, toMap: Map<string, ConnectionNode>, dedup = false) => {
     const seen = new Set<string>();
@@ -376,7 +418,9 @@ export function buildTopologyGraph(input: BuildTopologyGraphInput): TopologyGrap
   for (const n of allNodes) if (!nodeById.has(n.id)) nodeById.set(n.id, n);
 
   const edges = {
-    apigwToQueue, apigwToFunction, eventbridgeToFunction, snsToQueue, snsToFunction,
+    apigwToQueue, apigwToFunction, eventbridgeToFunction,
+    eventbridgeToQueue, eventbridgeToEventbridge, dynamodbToEventbridge,
+    snsToQueue, snsToFunction,
     queueToFunction, dynamodbToFunction, queueToDlq, bucketToFunction,
     functionToDynamodb, functionToCache, cacheToSecret, functionToInfra,
   };
@@ -404,7 +448,7 @@ export function buildTopologyGraph(input: BuildTopologyGraphInput): TopologyGrap
         id: "entry",
         sections: [
           { id: "gateway", label: "API gateways", nodes: connGateways },
-          { id: "eventbridge", label: "EventBridge rules", nodes: connEventBridges },
+          { id: "eventbridge", label: eventBridgePipes.length > 0 ? "EventBridge" : "EventBridge rules", nodes: connEventBridges },
           { id: "bucket-trigger", label: "Buckets", nodes: connBuckets.filter((b) => triggerBuckets.has(b.id)) },
         ],
       },
@@ -485,6 +529,9 @@ export function withTopologyTraceActivity(
     apigwToQueue: withAct(model.edges.apigwToQueue, byPrefix("gw")),
     apigwToFunction: withAct(model.edges.apigwToFunction, byPrefix("gw")),
     eventbridgeToFunction: withAct(model.edges.eventbridgeToFunction, byPrefix("eventbridge")),
+    eventbridgeToQueue: withAct(model.edges.eventbridgeToQueue, byPrefix("eventbridge")),
+    eventbridgeToEventbridge: withAct(model.edges.eventbridgeToEventbridge, byPrefix("pipe")),
+    dynamodbToEventbridge: withAct(model.edges.dynamodbToEventbridge, byPrefix("pipe-in")),
     snsToQueue: withAct(model.edges.snsToQueue, byPrefix("sns")),
     snsToFunction: withAct(model.edges.snsToFunction, byPrefix("sns")),
     queueToFunction: withAct(model.edges.queueToFunction, byPrefix("queue")),
@@ -531,7 +578,7 @@ export function selectedTraceNodes(model: TopologyGraphModel, trace: RequestTrac
   const secretSpan = findSpan("secrets", "secret");
   return [
     get("gateway", trace.gatewayId),
-    get("eventbridge", findSpan("eventbridge")?.name),
+    get("eventbridge", findSpan("eventbridge", "pipe")?.name),
     get("function", findSpan("lambda")?.name),
     get("topic", findSpan("topic")?.name),
     get("queue", findSpan("queue")?.name),
@@ -1138,14 +1185,17 @@ function buildTraceEdgeActivity(recentTraces: RequestTrace[], now: number): Map<
   for (const trace of recentTraces) {
     if (now - new Date(trace.startedAt).getTime() > TRACE_WINDOW_MS) continue;
     const find = (...kinds: string[]) => trace.spans.find((s) => kinds.includes(s.kind));
-    const eb = find("eventbridge"), fn = find("lambda"), topic = find("topic"), queue = find("queue");
+    const eb = find("eventbridge"), pipe = find("pipe"), fn = find("lambda"), topic = find("topic"), queue = find("queue");
     const ddb = find("dynamodb", "ddb"), dlq = find("dlq"), s3 = find("s3");
     const secrets = trace.spans.filter((s) => s.kind === "secrets" || s.kind === "secret");
     const hasCache = secrets.length > 0 || !!find("cache_extension", "cache-extension");
 
+    if (ddb && pipe) bump(`pipe-in::${ddb.name}→${pipe.name}`, trace);
     const key =
       trace.gatewayId && (fn || queue) ? `gw::${trace.gatewayId}→${(fn ?? queue)!.name}`
       : eb && fn ? `eventbridge::${eb.name}→${fn.name}`
+      : eb && queue ? `eventbridge::${eb.name}→${queue.name}`
+      : pipe && fn ? `eventbridge::${pipe.name}→${fn.name}`
       : topic && queue ? `sns::${topic.name}→${queue.name}`
       : topic && fn ? `sns::${topic.name}→${fn.name}`
       : queue && dlq ? `dlq::${queue.name}→${dlq.name}`

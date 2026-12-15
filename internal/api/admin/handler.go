@@ -37,6 +37,7 @@ import (
 	lambdasvc "github.com/aircwo-systems/tarn/internal/lambda"
 	logssvc "github.com/aircwo-systems/tarn/internal/logs"
 	"github.com/aircwo-systems/tarn/internal/openapi"
+	pipessvc "github.com/aircwo-systems/tarn/internal/pipes"
 	"github.com/aircwo-systems/tarn/internal/redisviewer"
 	s3svc "github.com/aircwo-systems/tarn/internal/s3"
 	secretssvc "github.com/aircwo-systems/tarn/internal/secrets"
@@ -65,6 +66,7 @@ type Handler struct {
 	infra         *infrasvc.Service
 	esm           *eventsourcesvc.Service
 	eventbridge   *eventbridgesvc.Service
+	pipes         *pipessvc.Service
 	stepfunctions *stepfunctionssvc.Service
 	ecs           *ecssvc.Service
 	traceStore    *tracesvc.Store
@@ -86,6 +88,7 @@ func NewHandler(cfg *config.Config, apigw *apigatewaysvc.Service, apigwv1 *apiga
 func (h *Handler) SetECSService(svc *ecssvc.Service)         { h.ecs = svc }
 func (h *Handler) SetCognitoService(svc *cognitosvc.Service) { h.cognito = svc }
 func (h *Handler) SetKMSService(svc *kmssvc.Service)         { h.kms = svc }
+func (h *Handler) SetPipesService(svc *pipessvc.Service)     { h.pipes = svc }
 func (h *Handler) SetRedisViewer(svc *redisviewer.Service)   { h.redisViewer = svc }
 func (h *Handler) SetECSTaskRunner(runner types.TaskRunner)  { h.taskRunner = runner }
 
@@ -107,6 +110,7 @@ type overviewResponse struct {
 	EventSourceMappings []esmSummary             `json:"eventSourceMappings"`
 	EventBridgeRules    []eventBridgeRuleSummary `json:"eventBridgeRules,omitempty"`
 	EventBuses          []eventBusSummary        `json:"eventBuses,omitempty"`
+	EventBridgePipes    []pipeSummary            `json:"eventBridgePipes,omitempty"`
 	StateMachines       []stateMachineSummary    `json:"stateMachines,omitempty"`
 	CognitoPools        []cognitosvc.PoolSummary `json:"cognitoPools,omitempty"`
 	KMSKeys             []kmsKeySummary          `json:"kmsKeys,omitempty"`
@@ -231,6 +235,7 @@ type overviewCounts struct {
 	LogGroups           int `json:"logGroups"`
 	EventSourceMappings int `json:"eventSourceMappings"`
 	EventBridgeRules    int `json:"eventBridgeRules"`
+	EventBridgePipes    int `json:"eventBridgePipes"`
 	StateMachines       int `json:"stateMachines"`
 	CognitoPools        int `json:"cognitoPools"`
 	KMSKeys             int `json:"kmsKeys"`
@@ -316,6 +321,39 @@ type eventBusSummary struct {
 	Arn         string            `json:"arn"`
 	Description string            `json:"description,omitempty"`
 	Tags        map[string]string `json:"tags,omitempty"`
+}
+
+type pipeSummary struct {
+	Name              string            `json:"name"`
+	Arn               string            `json:"arn"`
+	Description       string            `json:"description,omitempty"`
+	DesiredState      string            `json:"desiredState"`
+	CurrentState      string            `json:"currentState"`
+	StateReason       string            `json:"stateReason,omitempty"`
+	Source            string            `json:"source"`
+	SourceTable       string            `json:"sourceTable,omitempty"`
+	StartingPosition  string            `json:"startingPosition,omitempty"`
+	BatchSize         int               `json:"batchSize"`
+	MaxBatchingWindow int               `json:"maxBatchingWindow"`
+	FilterPatterns    []string          `json:"filterPatterns,omitempty"`
+	Enrichment        string            `json:"enrichment,omitempty"`
+	Target            string            `json:"target"`
+	TargetBus         string            `json:"targetBus,omitempty"`
+	TargetSource      string            `json:"targetSource,omitempty"`
+	TargetDetailType  string            `json:"targetDetailType,omitempty"`
+	InputTemplate     string            `json:"inputTemplate,omitempty"`
+	DeadLetterArn     string            `json:"deadLetterArn,omitempty"`
+	LogLevel          string            `json:"logLevel,omitempty"`
+	LogGroup          string            `json:"logGroup,omitempty"`
+	ReceivedCount     int64             `json:"receivedCount"`
+	FilteredCount     int64             `json:"filteredCount"`
+	DeliveredCount    int64             `json:"deliveredCount"`
+	FailedCount       int64             `json:"failedCount"`
+	LastError         string            `json:"lastError,omitempty"`
+	LastDeliveredAt   *time.Time        `json:"lastDeliveredAt,omitempty"`
+	CreationTime      time.Time         `json:"creationTime"`
+	LastModifiedTime  time.Time         `json:"lastModifiedTime"`
+	Tags              map[string]string `json:"tags,omitempty"`
 }
 
 type eventBridgeRuleSummary struct {
@@ -722,6 +760,10 @@ func (h *Handler) buildOverview() ([]byte, error) {
 	if h.eventbridge != nil {
 		eventBridgeRules, eventBuses = h.eventbridge.AllRules(), h.eventbridge.CustomEventBuses()
 	}
+	var eventBridgePipes []*types.Pipe
+	if h.pipes != nil {
+		eventBridgePipes = h.pipes.AllPipes()
+	}
 	var stateMachines []*types.StateMachine
 	if h.stepfunctions != nil {
 		stateMachines = h.stepfunctions.ListStateMachines()
@@ -731,7 +773,7 @@ func (h *Handler) buildOverview() ([]byte, error) {
 	if h.cognito != nil {
 		cognitoPools = h.cognito.PoolSummaries()
 	}
-	services := []string{"apigateway", "apigatewayv2", "lambda", "s3", "sqs", "sns", "dynamodb", "secretsmanager", "eventsource", "eventbridge", "stepfunctions", "cognito-idp", "kms"}
+	services := []string{"apigateway", "apigatewayv2", "lambda", "s3", "sqs", "sns", "dynamodb", "secretsmanager", "eventsource", "eventbridge", "pipes", "stepfunctions", "cognito-idp", "kms"}
 	if ecsData != nil {
 		services = append(services, "ecs")
 	}
@@ -755,7 +797,7 @@ func (h *Handler) buildOverview() ([]byte, error) {
 			Topics: len(topics), Subscriptions: len(subscriptions), Secrets: len(secrets),
 			Buckets: len(buckets), DynamoDBTables: len(dynamoTables), DynamoDBStreams: len(dynamoStreams),
 			LogGroups: len(logGroups), EventSourceMappings: len(esmMappings),
-			EventBridgeRules: len(eventBridgeRules), StateMachines: len(stateMachines), CognitoPools: len(cognitoPools),
+			EventBridgeRules: len(eventBridgeRules), EventBridgePipes: len(eventBridgePipes), StateMachines: len(stateMachines), CognitoPools: len(cognitoPools),
 		},
 		Gateways: gatewaySummaries, Functions: make([]functionSummary, 0, len(functions)),
 		Queues: make([]queueSummary, 0, len(queues)), Topics: make([]topicSummary, 0, len(topics)),
@@ -817,6 +859,33 @@ func (h *Handler) buildOverview() ([]byte, error) {
 	slices.SortStableFunc(resp.EventBridgeRules, func(a, b eventBridgeRuleSummary) int { return cmp.Compare(a.Name, b.Name) })
 	for _, bus := range eventBuses {
 		resp.EventBuses = append(resp.EventBuses, eventBusSummary{Name: bus.Name, Arn: bus.Arn, Description: bus.Description, Tags: bus.Tags})
+	}
+	for _, p := range eventBridgePipes {
+		ps := buildPipeSummary(p)
+		resp.EventBridgePipes = append(resp.EventBridgePipes, ps)
+		if ps.SourceTable != "" {
+			c := makeConn(ps.SourceTable, p.Name, p.Name, "dynamodb-pipe", "pipe-source", p.Name)
+			if p.SourceParameters != nil {
+				c.FilterCriteria = p.SourceParameters.FilterCriteria
+			}
+			resp.Connections = append(resp.Connections, c)
+		}
+		if p.Enrichment != "" {
+			fnName := lambdaNameFromARNOrName(p.Enrichment)
+			resp.Connections = append(resp.Connections, makeConn(p.Name, fnName, fnName, "pipe-lambda", "pipe-enrichment", p.Name))
+		}
+		if ps.TargetBus != "" {
+			matchedRules := 0
+			for _, rule := range resp.EventBridgeRules {
+				if cmp.Or(rule.EventBusName, "default") == ps.TargetBus {
+					resp.Connections = append(resp.Connections, makeConn(p.Name, rule.Name, rule.Name, "pipe-eventbridge", "pipe-target", ps.TargetBus))
+					matchedRules++
+				}
+			}
+			if matchedRules == 0 {
+				resp.Connections = append(resp.Connections, makeConn(p.Name, ps.TargetBus, ps.TargetBus, "pipe-eventbus", "pipe-target", ps.TargetBus))
+			}
+		}
 	}
 
 	for _, sm := range stateMachines {
@@ -3154,4 +3223,60 @@ func (h *Handler) kmsKeySummaries(functions []*types.FunctionConfig, secrets []*
 		out = append(out, kmsKeySummary{KeySummary: k, UsedBy: used})
 	}
 	return out
+}
+
+func buildPipeSummary(p *types.Pipe) pipeSummary {
+	ps := pipeSummary{
+		Name: p.Name, Arn: p.Arn, Description: p.Description,
+		DesiredState: p.DesiredState, CurrentState: p.CurrentState, StateReason: p.StateReason,
+		Source: p.Source, Enrichment: p.Enrichment, Target: p.Target,
+		ReceivedCount: p.ReceivedCount, FilteredCount: p.FilteredCount,
+		DeliveredCount: p.DeliveredCount, FailedCount: p.FailedCount,
+		LastError: p.LastError, LastDeliveredAt: p.LastDeliveredAt,
+		CreationTime: p.CreationTime, LastModifiedTime: p.LastModifiedTime, Tags: p.Tags,
+	}
+	if _, rest, ok := strings.Cut(p.Source, ":table/"); ok {
+		ps.SourceTable, _, _ = strings.Cut(rest, "/stream/")
+	}
+	if _, bus, ok := strings.Cut(p.Target, ":event-bus/"); ok {
+		ps.TargetBus = bus
+	}
+	if sp := p.SourceParameters; sp != nil {
+		if sp.FilterCriteria != nil {
+			for _, f := range sp.FilterCriteria.Filters {
+				if strings.TrimSpace(f.Pattern) != "" {
+					ps.FilterPatterns = append(ps.FilterPatterns, f.Pattern)
+				}
+			}
+		}
+		if ddb := sp.DynamoDBStreamParameters; ddb != nil {
+			ps.StartingPosition = ddb.StartingPosition
+			if ddb.BatchSize != nil {
+				ps.BatchSize = *ddb.BatchSize
+			}
+			if ddb.MaximumBatchingWindowInSeconds != nil {
+				ps.MaxBatchingWindow = *ddb.MaximumBatchingWindowInSeconds
+			}
+			if ddb.DeadLetterConfig != nil {
+				ps.DeadLetterArn = ddb.DeadLetterConfig.Arn
+			}
+		}
+	}
+	if tp := p.TargetParameters; tp != nil {
+		ps.InputTemplate = tp.InputTemplate
+		if eb := tp.EventBridgeEventBusParameters; eb != nil {
+			ps.TargetSource, ps.TargetDetailType = eb.Source, eb.DetailType
+		}
+	}
+	if lc := p.LogConfiguration; lc != nil {
+		ps.LogLevel = lc.Level
+		if lc.CloudwatchLogsLogDestination != nil {
+			if _, rest, ok := strings.Cut(lc.CloudwatchLogsLogDestination.LogGroupArn, ":log-group:"); ok {
+				ps.LogGroup = strings.TrimSuffix(strings.TrimSuffix(rest, ":*"), ":")
+			} else {
+				ps.LogGroup = lc.CloudwatchLogsLogDestination.LogGroupArn
+			}
+		}
+	}
+	return ps
 }

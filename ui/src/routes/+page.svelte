@@ -150,7 +150,7 @@
       gateways: tagged(d?.gateways, "gateway").length, functions: fns.length, ecs: countECSResources(ecs), ecsRunning: countRunningECSTasks(ecs),
       queues: qs.length, topics: tagged(d?.topics, "topic").length, dynamodb: untagged(d?.dynamodbTables, "dynamodb"),
       secrets: tagged(d?.secrets, "secret").length, kms: tagged(d?.kmsKeys, "kmskey").length, pools: tagged(d?.cognitoPools, "userpool").length,
-      buckets: untagged(d?.buckets, "bucket"), eventBridge: untagged(d?.eventBridgeRules, "eventbridge"),
+      buckets: untagged(d?.buckets, "bucket"), eventBridge: untagged(d?.eventBridgeRules, "eventbridge") + untagged(d?.eventBridgePipes, "eventbridge"),
       stateMachines: matchesResourceType("stepfunctions", tf) ? (d?.stateMachines ?? []).length : 0,
       triggers: matchesResourceType("trigger", tf) ? (d?.eventSourceMappings ?? []).length : 0,
     };

@@ -155,6 +155,8 @@ func (c *Config) EventBridgeDir() string { return filepath.Join(c.DataDir, "even
 func (c *Config) EventBridgeStatePath() string {
 	return filepath.Join(c.EventBridgeDir(), "state.json")
 }
+func (c *Config) PipesDir() string         { return filepath.Join(c.DataDir, "pipes") }
+func (c *Config) PipesStatePath() string   { return filepath.Join(c.PipesDir(), "state.json") }
 func (c *Config) ECSDir() string           { return filepath.Join(c.DataDir, "ecs") }
 func (c *Config) ECSStatePath() string     { return filepath.Join(c.ECSDir(), "state.json") }
 func (c *Config) StepFunctionsDir() string { return filepath.Join(c.DataDir, "stepfunctions") }

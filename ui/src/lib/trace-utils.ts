@@ -10,6 +10,8 @@ const SPAN_META: Record<string, [color: string, label: string]> = {
   sql: ["var(--color-blue)", "SQL"],
   lambda: ["var(--chart-6)", "Lambda"],
   eventbridge: ["var(--color-blue)", "EventBridge"],
+  pipe: ["var(--color-blue)", "Pipe"],
+  dynamodb: ["var(--topology-dynamodb)", "DynamoDB"],
   queue: ["var(--color-amber)", "SQS"],
   sqs: ["var(--color-amber)", "SQS"],
   topic: ["var(--color-primary)", "SNS"],

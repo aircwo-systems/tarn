@@ -6,7 +6,7 @@ export interface OverviewResponse {
   counts: {
     gateways: number; functions: number; queues: number; topics: number; subscriptions: number;
     secrets: number; buckets: number; dynamodbTables?: number; dynamodbStreams?: number;
-    logGroups: number; eventSourceMappings: number; eventBridgeRules: number;
+    logGroups: number; eventSourceMappings: number; eventBridgeRules: number; eventBridgePipes?: number;
     stateMachines?: number; cognitoPools?: number; kmsKeys?: number;
   };
   gateways: GatewaySummary[];
@@ -20,6 +20,8 @@ export interface OverviewResponse {
   dynamodbStreams?: DynamoDBStreamSummary[];
   eventSourceMappings: EventSourceMappingSummary[];
   eventBridgeRules?: EventBridgeRuleSummary[];
+  eventBuses?: EventBusSummary[];
+  eventBridgePipes?: EventBridgePipeSummary[];
   stateMachines?: StateMachineSummary[];
   cognitoPools?: CognitoPoolSummary[];
   kmsKeys?: KmsKeySummary[];
@@ -32,7 +34,7 @@ export interface OverviewResponse {
 
 export interface TraceSpan {
   id?: string; parentId?: string; startedAt?: string; durationNs?: number;
-  kind: "gateway" | "lambda" | "topic" | "queue" | "dlq" | "eventbridge" | string;
+  kind: "gateway" | "lambda" | "topic" | "queue" | "dlq" | "eventbridge" | "pipe" | "dynamodb" | string;
   name: string; service?: string; durationMs: number;
   status: "ok" | "error" | "client_error" | string;
   meta?: Record<string, string>;
@@ -187,6 +189,20 @@ export interface EventBridgeRuleSummary {
   name: string; arn: string; eventBusName?: string; scheduleExpression: string; eventPattern?: string;
   state: "ENABLED" | "DISABLED" | string; description?: string;
   lastRunAt?: string; nextRunAt?: string; lastResult?: string; targets?: EventBridgeTargetSummary[];
+}
+export interface EventBusSummary { name: string; arn: string; description?: string; tags?: Record<string, string> }
+export interface EventBridgePipeSummary {
+  name: string; arn: string; description?: string;
+  desiredState: "RUNNING" | "STOPPED" | string; currentState: string; stateReason?: string;
+  source: string; sourceTable?: string; startingPosition?: string;
+  batchSize: number; maxBatchingWindow: number; filterPatterns?: string[];
+  enrichment?: string;
+  target: string; targetBus?: string; targetSource?: string; targetDetailType?: string;
+  inputTemplate?: string; deadLetterArn?: string;
+  logLevel?: string; logGroup?: string;
+  receivedCount: number; filteredCount: number; deliveredCount: number; failedCount: number;
+  lastError?: string; lastDeliveredAt?: string; creationTime: string; lastModifiedTime: string;
+  tags?: Record<string, string>;
 }
 export interface EventBridgeFireResult { ruleName: string; traceId?: string; firedAt: string; targets: number; successful: number; failed: number }
 export interface EventBridgeRaceResult {

@@ -9,7 +9,7 @@ export function stackGroupsFromOverview(d: OverviewResponse | null | undefined):
     gateways: d.gateways ?? [], functions: d.functions ?? [], queues: d.queues ?? [], dynamodbTables: d.dynamodbTables ?? [],
     topics: d.topics ?? [], buckets: d.buckets ?? [], secrets: d.secrets ?? [],
     infra: getVisibleInfra(d.infrastructure ?? []), infraConnections: d.connections ?? [],
-    eventSourceMappings: d.eventSourceMappings ?? [], eventBridgeRules: d.eventBridgeRules ?? [], infraOrderIds: [],
+    eventSourceMappings: d.eventSourceMappings ?? [], eventBridgeRules: d.eventBridgeRules ?? [], eventBridgePipes: d.eventBridgePipes ?? [], infraOrderIds: [],
   });
   return buildStackGroups(graph.allNodes, graph.allEdges);
 }

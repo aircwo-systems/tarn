@@ -489,6 +489,13 @@ export const fireEventBridgeRule = (ruleName: string) => admin<T.EventBridgeFire
 export const runEventBridgeRace = (ruleName: string, runs: number, concurrency: number) =>
   admin<T.EventBridgeRaceResult>("/eventbridge/race", { method: "POST", body: { ruleName, runs, concurrency } });
 
+export const startEventBridgePipe = (name: string) =>
+  req<void>(`/v1/pipes/${enc(name)}/start`, { method: "POST", void: true });
+export const stopEventBridgePipe = (name: string) =>
+  req<void>(`/v1/pipes/${enc(name)}/stop`, { method: "POST", void: true });
+export const deleteEventBridgePipe = (name: string) =>
+  req<void>(`/v1/pipes/${enc(name)}`, { method: "DELETE", void: true });
+
 export interface SetDisruptorInput {
   queue?: string;
   queues?: string[];

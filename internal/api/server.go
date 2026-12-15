@@ -27,6 +27,7 @@ import (
 	iamhandler "github.com/aircwo-systems/tarn/internal/api/iam"
 	kmshandler "github.com/aircwo-systems/tarn/internal/api/kms"
 	lambdahandler "github.com/aircwo-systems/tarn/internal/api/lambda"
+	pipeshandler "github.com/aircwo-systems/tarn/internal/api/pipes"
 	s3handler "github.com/aircwo-systems/tarn/internal/api/s3"
 	secretshandler "github.com/aircwo-systems/tarn/internal/api/secrets"
 	snshandler "github.com/aircwo-systems/tarn/internal/api/sns"
@@ -51,6 +52,7 @@ type HandlerSet struct {
 	Secrets       *secretshandler.Handler
 	EventSource   *eventsourcehandler.Handler
 	EventBridge   *eventbridgehandler.Handler
+	Pipes         *pipeshandler.Handler
 	ECS           *ecshandler.Handler
 	StepFunctions *stepfunctionshandler.Handler
 	IAM           *iamhandler.Handler
@@ -495,9 +497,6 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		{"GET /usageplans/{id}/keys", (*apigatewayv1handler.Handler).ListUsagePlanKeys},
 		{"GET /usageplans/{id}/keys/{keyId}", (*apigatewayv1handler.Handler).GetUsagePlanKey},
 		{"DELETE /usageplans/{id}/keys/{keyId}", (*apigatewayv1handler.Handler).DeleteUsagePlanKey},
-		{"GET /tags/{resource...}", (*apigatewayv1handler.Handler).Tags},
-		{"PUT /tags/{resource...}", (*apigatewayv1handler.Handler).Tags},
-		{"DELETE /tags/{resource...}", (*apigatewayv1handler.Handler).Tags},
 		{"POST /restapis", (*apigatewayv1handler.Handler).CreateRestAPI},
 		{"GET /restapis", (*apigatewayv1handler.Handler).ListRestAPIs},
 		{"GET /restapis/{restApiId}", (*apigatewayv1handler.Handler).GetRestAPI},
@@ -528,6 +527,22 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		{"GET /restapis/{restApiId}/stages", (*apigatewayv1handler.Handler).ListStages},
 		{"GET /restapis/{restApiId}/stages/{stageName}", (*apigatewayv1handler.Handler).GetStage},
 		{"DELETE /restapis/{restApiId}/stages/{stageName}", (*apigatewayv1handler.Handler).DeleteStage},
+	})
+
+	for _, m := range [...]string{"GET", "PUT", "DELETE"} {
+		mux.HandleFunc(m+" /tags/{resource...}", s.sharedTags)
+	}
+	mux.HandleFunc("POST /tags/{resource}", s.sharedTags)
+	mux.HandleFunc("POST /tags/{prefix}/{rest...}", s.sharedTags)
+
+	bindRoutes(mux, func(r *http.Request) *pipeshandler.Handler { return s.hs(r).Pipes }, []routeEntry[*pipeshandler.Handler]{
+		{"GET /v1/pipes", (*pipeshandler.Handler).ListPipes},
+		{"POST /v1/pipes/{Name}", (*pipeshandler.Handler).CreatePipe},
+		{"GET /v1/pipes/{Name}", (*pipeshandler.Handler).DescribePipe},
+		{"PUT /v1/pipes/{Name}", (*pipeshandler.Handler).UpdatePipe},
+		{"DELETE /v1/pipes/{Name}", (*pipeshandler.Handler).DeletePipe},
+		{"POST /v1/pipes/{Name}/start", (*pipeshandler.Handler).StartPipe},
+		{"POST /v1/pipes/{Name}/stop", (*pipeshandler.Handler).StopPipe},
 	})
 
 	bindRoutes(mux, func(r *http.Request) *apigatewayhandler.Handler { return s.hs(r).APIGateway }, []routeEntry[*apigatewayhandler.Handler]{
@@ -663,6 +678,23 @@ func (s *Server) getRootDispatch(w http.ResponseWriter, r *http.Request) {
 	s.hs(r).S3.Dispatch(w, r)
 }
 
+func (s *Server) sharedTags(w http.ResponseWriter, r *http.Request) {
+	hs := s.hs(r)
+	res := r.PathValue("resource")
+	if res == "" && r.PathValue("prefix") != "" {
+		res = r.PathValue("prefix") + "/" + r.PathValue("rest")
+	}
+	if strings.Contains(res, ":pipes:") || strings.Contains(res, "%3Apipes%3A") || strings.Contains(res, "%3apipes%3a") {
+		if hs.Pipes == nil {
+			http.NotFound(w, r)
+			return
+		}
+		hs.Pipes.Tags(w, r)
+		return
+	}
+	hs.APIGatewayV1.Tags(w, r)
+}
+
 func (s *Server) lambdaTags(w http.ResponseWriter, r *http.Request) {
 	hs := s.hs(r)
 	if strings.Contains(r.PathValue("resource"), ":event-source-mapping:") {
@@ -709,7 +741,7 @@ func (s *Server) telemetryDBHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) healthHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", awsproto.ContentJSON)
 	w.WriteHeader(http.StatusOK)
-	fmt.Fprint(w, `{"status":"running","services":["apigateway","apigatewayv2","lambda","s3","sqs","sns","dynamodb","secretsmanager","eventsource","eventbridge","ecs","stepfunctions","cognito-idp","kms"]}`)
+	fmt.Fprint(w, `{"status":"running","services":["apigateway","apigatewayv2","lambda","s3","sqs","sns","dynamodb","secretsmanager","eventsource","eventbridge","pipes","ecs","stepfunctions","cognito-idp","kms"]}`)
 }
 
 func (s *Server) withLogging(next http.Handler) http.Handler {

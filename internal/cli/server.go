@@ -29,6 +29,7 @@ import (
 	iamhandler "github.com/aircwo-systems/tarn/internal/api/iam"
 	kmshandler "github.com/aircwo-systems/tarn/internal/api/kms"
 	lambdahandler "github.com/aircwo-systems/tarn/internal/api/lambda"
+	pipeshandler "github.com/aircwo-systems/tarn/internal/api/pipes"
 	s3handler "github.com/aircwo-systems/tarn/internal/api/s3"
 	secretshandler "github.com/aircwo-systems/tarn/internal/api/secrets"
 	snshandler "github.com/aircwo-systems/tarn/internal/api/sns"
@@ -49,6 +50,7 @@ import (
 	"github.com/aircwo-systems/tarn/internal/kms"
 	"github.com/aircwo-systems/tarn/internal/lambda"
 	"github.com/aircwo-systems/tarn/internal/logs"
+	"github.com/aircwo-systems/tarn/internal/pipes"
 	"github.com/aircwo-systems/tarn/internal/redisviewer"
 	s3store "github.com/aircwo-systems/tarn/internal/s3"
 	"github.com/aircwo-systems/tarn/internal/secrets"
@@ -171,6 +173,7 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 	gatewayV1Svc := apigatewayv1.NewService(acctCfg, lambdaSvc, apigatewayv1.SQSSendFunc(sqsSendFn))
 	esmSvc := eventsource.NewService(acctCfg, eventsource.NewStore(acctCfg), lambdaSvc, sqsSvc, dynamoSvc)
 	eventbridgeSvc := eventbridge.NewService(acctCfg, eventbridge.NewStore(acctCfg), lambdaSvc)
+	pipesSvc := pipes.NewService(acctCfg, pipes.NewStore(acctCfg), dynamoSvc, eventbridgeSvc, lambdaSvc)
 	stepFunctionsSvc := stepfunctionssvc.NewService(acctCfg, stepfunctionssvc.NewStore(acctCfg), lambdaSvc)
 
 	for _, s := range []struct {
@@ -181,7 +184,7 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 		{"secrets", secretsSvc.Init}, {"cognito", cognitoSvc.Init}, {"kms", kmsSvc.Init},
 		{"dynamodb", dynamoSvc.Init}, {"sns", snsSvc.Init}, {"s3", s3Svc.Init},
 		{"api gateway", gatewaySvc.Init}, {"api gateway v1", gatewayV1Svc.Init},
-		{"eventsource", esmSvc.Init}, {"eventbridge", eventbridgeSvc.Init}, {"stepfunctions", stepFunctionsSvc.Init},
+		{"eventsource", esmSvc.Init}, {"eventbridge", eventbridgeSvc.Init}, {"pipes", pipesSvc.Init}, {"stepfunctions", stepFunctionsSvc.Init},
 	} {
 		if err := s.init(); err != nil {
 			return nil, fmt.Errorf("%s store: %w", s.name, err)
@@ -213,6 +216,10 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 	eventbridgeSvc.SetCollector(shared.collector)
 	eventbridgeSvc.SetTaskRunner(ecsRunner)
 	eventbridgeSvc.SetSQSSender(sqsSvc)
+	pipesSvc.SetSQSSender(sqsSvc)
+	pipesSvc.SetLogsService(logsSvc)
+	pipesSvc.SetTraceStore(shared.traceStore)
+	pipesSvc.SetCollector(shared.collector)
 	stepFunctionsSvc.SetECSTaskRunner(ecsRunner, ecsSvc)
 	stepFunctionsSvc.SetTraceStore(shared.traceStore)
 
@@ -261,6 +268,7 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 	sqsSvc.Start()
 	ecsRunner.Start()
 	eventbridgeSvc.Start()
+	pipesSvc.Start()
 	esmSvc.Start()
 	stepFunctionsSvc.Start()
 
@@ -278,6 +286,7 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 	adminHandler.SetECSService(ecsSvc)
 	adminHandler.SetCognitoService(cognitoSvc)
 	adminHandler.SetKMSService(kmsSvc)
+	adminHandler.SetPipesService(pipesSvc)
 	adminHandler.SetECSTaskRunner(ecsRunner)
 	adminHandler.SetRedisViewer(shared.redisSvc)
 
@@ -285,7 +294,7 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 		APIGateway: apigatewayhandler.NewHandler(gatewaySvc), APIGatewayV1: apigatewayv1handler.NewHandler(gatewayV1Svc),
 		Lambda: lh, S3: s3handler.NewHandler(s3Svc), SQS: sqshandler.NewHandler(sqsSvc), SNS: snshandler.NewHandler(snsSvc),
 		DynamoDB: dynamodbhandler.NewHandler(dynamoSvc), Secrets: sh, EventSource: eventsourcehandler.NewHandler(esmSvc),
-		EventBridge: eventbridgehandler.NewHandler(eventbridgeSvc), ECS: ecsHandler,
+		EventBridge: eventbridgehandler.NewHandler(eventbridgeSvc), Pipes: pipeshandler.NewHandler(pipesSvc), ECS: ecsHandler,
 		StepFunctions: stepfunctionshandler.NewHandler(stepFunctionsSvc), IAM: iamhandler.NewHandler(acctCfg.AccountID),
 		Cognito: cognitohandler.NewHandler(cognitoSvc), KMS: kmshandler.NewHandler(kmsSvc),
 		Admin: adminHandler, Logs: logsSvc,
@@ -296,12 +305,13 @@ func initAccountBundle(acctCfg *config.Config, shared *sharedDeps) (*api.Account
 		ecsRunner.Stop()
 		sqsSvc.Stop()
 		esmSvc.Stop()
+		pipesSvc.Stop()
 		eventbridgeSvc.Stop()
 		stepFunctionsSvc.Stop()
 		lambdaSvc.Close()
 		for _, c := range []interface{ Close() }{
 			sqsSvc, snsSvc, dynamoSvc, secretsSvc, gatewaySvc, gatewayV1Svc,
-			esmSvc, eventbridgeSvc, stepFunctionsSvc, ecsSvc, cognitoSvc, kmsSvc,
+			esmSvc, eventbridgeSvc, pipesSvc, stepFunctionsSvc, ecsSvc, cognitoSvc, kmsSvc,
 		} {
 			c.Close()
 		}

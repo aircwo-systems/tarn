@@ -98,6 +98,8 @@
       add({ id: `pool-${p.id}`, title: p.name, subtitle: `${p.id} · ${cnt(p.users, "user")}${p.pendingCodes ? ` · ${cnt(p.pendingCodes, "code")} waiting` : ""}`, group: "User pools", filter: "pools", keywords: `cognito user pool ${p.id}`, icon: FingerprintIcon, action: () => onNavigate(`cognito?pool=${encodeURIComponent(p.id)}`) });
     for (const r of data?.eventBridgeRules ?? [])
       add({ id: `rule-${r.name}`, title: r.name, subtitle: r.scheduleExpression || "Event pattern", group: "Rules", filter: "rules", keywords: "eventbridge events", mono: true, tag: r.state === "DISABLED" ? "disabled" : undefined, icon: BridgeIcon, action: () => onNavigate(`eventbridge?rule=${encodeURIComponent(r.name)}`) });
+    for (const p of data?.eventBridgePipes ?? [])
+      add({ id: `pipe-${p.name}`, title: p.name, subtitle: `${p.sourceTable ?? "stream"} → ${p.targetBus ?? "default"}`, group: "Pipes", filter: "rules", keywords: "eventbridge pipe dynamodb stream", mono: true, tag: p.currentState !== "RUNNING" ? "stopped" : undefined, icon: BridgeIcon, action: () => onNavigate(`eventbridge?pipe=${encodeURIComponent(p.name)}`) });
     for (const sm of data?.stateMachines ?? []) {
       const t = (sm.type || "STANDARD").toLowerCase();
       add({ id: `sm-${sm.name}`, title: sm.name, subtitle: `${t[0].toUpperCase()}${t.slice(1)} state machine`, group: "State machines", filter: "machines", keywords: "step functions sfn", mono: true, icon: FlowArrowIcon, action: () => onNavigate(`stepfunctions?name=${encodeURIComponent(sm.name)}`) });

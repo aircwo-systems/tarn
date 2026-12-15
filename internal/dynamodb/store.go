@@ -432,6 +432,21 @@ func (s *Store) StreamBatch(streamArn, lastSequence string, limit int) ([]*types
 	return s.StreamBatchUntil(streamArn, lastSequence, limit, 0, nil)
 }
 
+// LatestStreamSequence returns the most recent sequence number written to streamArn
+// (or "" when no records have been appended yet). Used by consumers starting at LATEST.
+func (s *Store) LatestStreamSequence(streamArn string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	state, err := s.findStreamLocked(streamArn)
+	if err != nil {
+		return "", err
+	}
+	if state.Stream.NextSeq == 0 {
+		return "", nil
+	}
+	return strconv.FormatInt(state.Stream.NextSeq, 10), nil
+}
+
 func (s *Store) StreamBatchUntil(streamArn, lastSequence string, limit, waitTimeSec int, cancel <-chan struct{}) ([]*types.StreamRecord, string, error) {
 	startSeq := int64(1)
 	if strings.TrimSpace(lastSequence) != "" {

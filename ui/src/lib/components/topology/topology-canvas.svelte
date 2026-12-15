@@ -39,6 +39,7 @@
   const secrets = $derived(f(dashboard.data?.secrets, "secret", (s) => s.tags));
   const buckets = $derived(f(dashboard.data?.buckets, "bucket"));
   const eventBridgeRules = $derived(f(dashboard.data?.eventBridgeRules, "eventbridge"));
+  const eventBridgePipes = $derived(f(dashboard.data?.eventBridgePipes, "eventbridge"));
   const eventSourceMappings = $derived(directTopologyFilter ? [] : (dashboard.data?.eventSourceMappings ?? []));
   const infraConnections = $derived(directTopologyFilter ? [] : (dashboard.data?.connections ?? []));
   const infra = $derived(
@@ -227,7 +228,7 @@
         {:else}
           <TopologyConnectionView
             {gateways} {functions} {queues} {dynamodbTables} {topics} {secrets} {buckets} {infra}
-            {allNodePositions} {allNodeOverrides} {eventSourceMappings} {infraConnections} {eventBridgeRules}
+            {allNodePositions} {allNodeOverrides} {eventSourceMappings} {infraConnections} {eventBridgeRules} {eventBridgePipes}
             {infraOrderIds} {recentTraces} {canvasExpanded} {panEnabled} {bare} {viewportResetToken}
             {arrangement} {onNavigate}
             onGatewayClick={(id) => { selectedGatewayId = id; }}

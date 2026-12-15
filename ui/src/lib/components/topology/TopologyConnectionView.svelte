@@ -1,6 +1,6 @@
 <script lang="ts">
   import type {
-    BucketSummary, DynamoDBTableSummary, EventBridgeRuleSummary, EventSourceMappingSummary,
+    BucketSummary, DynamoDBTableSummary, EventBridgePipeSummary, EventBridgeRuleSummary, EventSourceMappingSummary,
     FunctionSummary, GatewaySummary, InfraConnection, InfraProbe, QueueSummary,
     RequestTrace, SecretSummary, TopicSummary,
   } from "#lib/types";
@@ -25,6 +25,7 @@
     eventSourceMappings?: EventSourceMappingSummary[];
     infraConnections?: InfraConnection[];
     eventBridgeRules?: EventBridgeRuleSummary[];
+    eventBridgePipes?: EventBridgePipeSummary[];
     infraOrderIds?: string[];
     recentTraces?: RequestTrace[];
     canvasExpanded?: boolean;
@@ -43,7 +44,7 @@
   let {
     gateways = [], functions = [], queues = [], dynamodbTables = [], topics = [],
     buckets = [], secrets = [], infra = [], allNodePositions = {}, allNodeOverrides = {},
-    eventSourceMappings = [], infraConnections = [], eventBridgeRules = [], infraOrderIds = [],
+    eventSourceMappings = [], infraConnections = [], eventBridgeRules = [], eventBridgePipes = [], infraOrderIds = [],
     recentTraces = [], canvasExpanded = false, panEnabled = false, bare = false,
     viewportResetToken = 0, onGatewayClick = () => {}, arrangement = {},
     onSectionOrderChange = () => {}, onSectionMove = () => {},
@@ -63,7 +64,7 @@
     buildTopologyGraph({
       gateways, functions, queues, dynamodbTables, topics, buckets, secrets, infra,
       allNodePositions, allNodeOverrides, eventSourceMappings, infraConnections,
-      eventBridgeRules, infraOrderIds, aspect, arrangement,
+      eventBridgeRules, eventBridgePipes, infraOrderIds, aspect, arrangement,
     }),
   );
   const model = $derived(withTopologyTraceActivity(staticModel, recentTraces));

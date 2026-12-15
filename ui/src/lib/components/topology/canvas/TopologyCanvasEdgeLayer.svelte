@@ -159,6 +159,12 @@
       label: (e) => (e.activity ? { text: `${e.activity.count} req · ${e.activity.latestMs}ms`, color: fnColor, alpha: 0.88, size: 7, dy: -7 } : null),
     });
     drawGradientEdges(ctx, model.edges.eventbridgeToFunction, "eventbridge", "function", time, { baseAlpha: 0.7 });
+    drawGradientEdges(ctx, model.edges.eventbridgeToQueue, "eventbridge", "queue", time, { baseAlpha: 0.7 });
+    drawGradientEdges(ctx, model.edges.eventbridgeToEventbridge, "eventbridge", "eventbridge", time, { baseAlpha: 0.72 });
+    drawGradientEdges(ctx, model.edges.dynamodbToEventbridge, "dynamodb", "eventbridge", time, {
+      baseAlpha: 0.74,
+      label: (e) => (e.filterLabel ? { text: `⊘ ${e.filterLabel}`, color: ddbColor, alpha: 0.68, size: 6.5, dy: -6 } : null),
+    });
     drawGradientEdges(ctx, model.edges.snsToQueue, "topic", "queue", time, { baseAlpha: 0.7 });
     drawGradientEdges(ctx, model.edges.snsToFunction, "topic", "function", time, { baseAlpha: 0.76 });
     drawGradientEdges(ctx, model.edges.queueToFunction, "queue", "function", time, {
