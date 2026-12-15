@@ -27,6 +27,7 @@
 
   $effect(() => {
     void raw; void formatted; void formattedHtml;
+    copier.reset();
     formattedExpanded = formattedOpenByDefault;
     rawExpanded = rawOpenByDefault;
     activeView = hasFormatted ? "formatted" : "raw";
@@ -42,7 +43,7 @@
 
 {#snippet copyBtn(titleText: string)}
   {@const ok = copier.copied === "content"}
-  <button type="button" class="absolute right-2 top-2 z-10 inline-flex h-8 items-center gap-1.5 rounded-md border border-border/80 bg-background/90 px-2 text-[11px] text-muted-foreground opacity-0 shadow-sm backdrop-blur-sm transition-all duration-200 hover:bg-background-subtle hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100" onclick={copyCurrent} title={ok ? "Copied" : titleText} aria-label={ok ? "Copied content" : titleText}>
+  <button type="button" class="absolute right-2 top-2 z-10 inline-flex h-8 items-center gap-1.5 rounded-md border border-border/80 bg-background/90 px-2 text-[11px] text-muted-foreground opacity-0 shadow-sm backdrop-blur-sm transition-all duration-200 hover:bg-background-subtle hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100" onclick={copyCurrent} title={ok ? "Copied" : titleText} aria-label="{ok ? titleText.replace('Copy', 'Copied') : titleText} content">
     <span class="relative flex h-3.5 w-3.5 items-center justify-center">
       <span class="absolute transition-all duration-200 {ok ? 'scale-75 opacity-0' : 'scale-100 opacity-100'}"><CopySimpleIcon size={13} /></span>
       <span class="absolute transition-all duration-200 {ok ? 'scale-100 opacity-100' : 'scale-75 opacity-0'}"><CheckIcon size={13} /></span>

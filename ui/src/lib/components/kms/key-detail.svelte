@@ -119,7 +119,7 @@
   </RcPanel>
 
   <RcPanel title="Tags" description="{key.tagCount} tag{key.tagCount === 1 ? '' : 's'}" index={5}>
-    {#if tags.length}<div class="rc-tags mt-0">{#each tags as [k, v] (k)}<span class="rc-tag"><span>{k}=</span>{v}</span>{/each}</div>
+    {#if tags.length}<div class="rc-tags mt-0">{#each tags as [k, v] (k)}<span class="rc-tag"><span>{k}</span>{v}</span>{/each}</div>
     {:else}<p class="rc-note">No tags on this key.</p>{/if}
   </RcPanel>
 </div>

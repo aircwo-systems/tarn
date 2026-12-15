@@ -14,6 +14,11 @@ export function createCopier() {
     get copied() {
       return copied;
     },
+    /** Drops the feedback when the copied content is replaced. */
+    reset() {
+      clearTimeout(timer);
+      copied = null;
+    },
     async copy(text: string, field: string) {
       try {
         await navigator.clipboard.writeText(text);

@@ -38,7 +38,7 @@
   });
 </script>
 
-<ResourceSection title="KMS" description="{keys.length} key{keys.length === 1 ? '' : 's'} · {aliasCount} alias{aliasCount === 1 ? '' : 'es'} · usage counted since Tarn started" slug="kms" {sidebarCollapsed} {onToggleSidebar} items={ordered} totalCount={keys.length} empty={!keys.length} selectedId={selected?.id ?? null} getId={(k) => k.id} onSelect={(id) => select(id)} bind:query searchPlaceholder="Filter keys..." listLabel="Key list" overviewLabel="Keys overview" switcherLabel="Key switcher" skeletonCount={4}>
+<ResourceSection title="KMS" description="{keys.length} key{keys.length === 1 ? '' : 's'} · {aliasCount} alias{aliasCount === 1 ? '' : 'es'} · usage counted since Tarn started" chipTitle={(k) => `${kmsKeyName(k)} (${kmsStateLabel(k.state)})`} slug="kms" {sidebarCollapsed} {onToggleSidebar} items={ordered} totalCount={keys.length} empty={!keys.length} selectedId={selected?.id ?? null} getId={(k) => k.id} onSelect={(id) => select(id)} bind:query searchPlaceholder="Filter keys..." listLabel="Key list" overviewLabel="Keys overview" switcherLabel="Key switcher" skeletonCount={4}>
   {#snippet emptyState()}
     <h2>{filters.tagFilter ? "No keys match this filter" : "No KMS keys yet"}</h2>
     <p>Create one with the AWS CLI or Terraform, or point a Cognito pool's <code>KMSKeyID</code> at one, and it shows up here.</p>

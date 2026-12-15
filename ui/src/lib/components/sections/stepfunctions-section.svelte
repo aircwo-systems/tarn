@@ -23,7 +23,7 @@
   onMount(() => { const m = hashParams().get("machine"); if (m) selectedArn = m; });
 </script>
 
-<ResourceSection title="Step Functions" description="{machines.length} state machine{machines.length === 1 ? '' : 's'} · {totalExecutions} executions" slug="stepfunctions" {sidebarCollapsed} {onToggleSidebar} showTagFilter={false} items={visible} totalCount={machines.length} empty={!machines.length} selectedId={selected?.arn ?? null} getId={(m) => m.arn} onSelect={(arn) => select(arn)} bind:query searchPlaceholder="Filter state machines..." listLabel="State machines" overviewLabel="State machines overview" switcherLabel="State machine switcher" skeletonCount={6}>
+<ResourceSection title="Step Functions" description="{machines.length} state machine{machines.length === 1 ? '' : 's'} · {totalExecutions} executions" chipTitle={(m) => `${m.name} (${m.type} · ${m.status})`} slug="stepfunctions" {sidebarCollapsed} {onToggleSidebar} showTagFilter={false} items={visible} totalCount={machines.length} empty={!machines.length} selectedId={selected?.arn ?? null} getId={(m) => m.arn} onSelect={(arn) => select(arn)} bind:query searchPlaceholder="Filter state machines..." listLabel="State machine list" overviewLabel="State machines overview" switcherLabel="State machine switcher" skeletonCount={6}>
   {#snippet emptyState()}<h2>No state machines yet</h2><p>Create one with the AWS CLI, SDK, or Terraform.</p>{/snippet}
   {#snippet toolbarStats()}<span class="toolbar-stat" title="{totalExecutions} executions"><span class="status-dot green"></span><span>{totalExecutions} executions</span></span>{/snippet}
   {#snippet chip(m)}

@@ -23,7 +23,7 @@
   onMount(() => { const fn = hashParams().get("fn"); if (fn) selectedName = fn; });
 </script>
 
-<ResourceSection title="Lambda Functions" description="{functions.length} functions · {activeCount} active · {totalInvocations.toLocaleString('en-GB')} invocations" slug="functions" {sidebarCollapsed} {onToggleSidebar} items={visible} totalCount={functions.length} empty={!functions.length} selectedId={selected?.name ?? null} getId={(fn) => fn.name} onSelect={(name) => select(name)} bind:query searchPlaceholder="Filter functions..." listLabel="Function list" overviewLabel="Functions overview" switcherLabel="Function switcher" skeletonCount={6}>
+<ResourceSection title="Lambda Functions" description="{functions.length} functions · {activeCount} active · {totalInvocations.toLocaleString('en-GB')} invocations" chipTitle={(fn) => `${fn.name} (${fn.runtime} · ${fn.memoryMB} MB)`} slug="functions" {sidebarCollapsed} {onToggleSidebar} items={visible} totalCount={functions.length} empty={!functions.length} selectedId={selected?.name ?? null} getId={(fn) => fn.name} onSelect={(name) => select(name)} bind:query searchPlaceholder="Filter functions..." listLabel="Function list" overviewLabel="Functions overview" switcherLabel="Function switcher" skeletonCount={6}>
   {#snippet emptyState()}
     <h2>No functions yet</h2>
     <p>Create one with <code>aws lambda create-function</code> or deploy through your IaC, and it appears here.</p>

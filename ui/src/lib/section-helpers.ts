@@ -27,18 +27,20 @@ export function writeBoolLS(key: string, value: boolean) {
   } catch {}
 }
 
+/** Up/Down move through a list. `horizontal` adds Left/Right for chip rows; lists leave those to the filter input. */
 export function handleArrowNav<T>(
   e: KeyboardEvent,
   items: T[],
   currentId: string | null | undefined,
   getId: (item: T) => string,
   onSelect: (id: string, item: T) => void,
+  horizontal = false,
 ) {
-  if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-  if (items.length === 0) return;
+  const forward = e.key === "ArrowDown" || (horizontal && e.key === "ArrowRight");
+  const back = e.key === "ArrowUp" || (horizontal && e.key === "ArrowLeft");
+  if ((!forward && !back) || items.length === 0) return;
   e.preventDefault();
   const idx = items.findIndex((item) => getId(item) === currentId);
-  const forward = e.key === "ArrowDown" || e.key === "ArrowRight";
   const next = forward ? Math.min(items.length - 1, idx + 1) : Math.max(0, idx - 1);
   onSelect(getId(items[next]), items[next]);
 }

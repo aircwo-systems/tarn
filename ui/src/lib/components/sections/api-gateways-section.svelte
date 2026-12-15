@@ -25,7 +25,7 @@
   onMount(() => { const api = hashParams().get("api"); if (api) selectedGatewayId = api; });
 </script>
 
-<ResourceSection title="API Gateways" description="{gateways.length} gateways · {totalRoutes} routes · {totalIntegrations} integrations" slug="gateways" {sidebarCollapsed} {onToggleSidebar} items={visible} totalCount={gateways.length} empty={!gateways.length} selectedId={selected?.apiId ?? null} getId={(g) => g.apiId} onSelect={(id) => select(id)} bind:query searchPlaceholder="Filter gateways..." listLabel="Gateway list" overviewLabel="Gateways overview" switcherLabel="Gateway switcher" skeletonCount={6}>
+<ResourceSection title="API Gateways" description="{gateways.length} gateways · {totalRoutes} routes · {totalIntegrations} integrations" chipTitle={(g) => `${g.name} (${g.protocolType} · ${g.routes} routes)`} slug="gateways" {sidebarCollapsed} {onToggleSidebar} items={visible} totalCount={gateways.length} empty={!gateways.length} selectedId={selected?.apiId ?? null} getId={(g) => g.apiId} onSelect={(id) => select(id)} bind:query searchPlaceholder="Filter gateways..." listLabel="Gateway list" overviewLabel="Gateways overview" switcherLabel="Gateway switcher" skeletonCount={6}>
   {#snippet headerActions()}
     {#if gateways.length}<RcButton onclick={() => downloadJSON("tarn-all-gateways.postman_collection.json", buildCombinedCollection(gateways))}><DownloadSimpleIcon size={12} />Export Postman</RcButton>{/if}
   {/snippet}

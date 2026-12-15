@@ -1,16 +1,16 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
 
-  let { href, onclick, variant = "default", small = false, disabled = false, type = "button", title, children }: {
+  let { href, onclick, variant = "default", small = false, disabled = false, type = "button", title, label, children }: {
     href?: string; onclick?: (e: MouseEvent) => void; variant?: "default" | "ghost" | "primary" | "danger";
-    small?: boolean; disabled?: boolean; type?: "button" | "submit"; title?: string; children?: Snippet;
+    small?: boolean; disabled?: boolean; type?: "button" | "submit"; title?: string; label?: string; children?: Snippet;
   } = $props();
 </script>
 
 {#if href}
-  <a class="rc-btn" class:small data-variant={variant} {href} {title}>{@render children?.()}</a>
+  <a class="rc-btn" class:small data-variant={variant} {href} {title} aria-label={label}>{@render children?.()}</a>
 {:else}
-  <button {type} class="rc-btn" class:small data-variant={variant} {disabled} {title} {onclick}>{@render children?.()}</button>
+  <button {type} class="rc-btn" class:small data-variant={variant} {disabled} {title} aria-label={label} {onclick}>{@render children?.()}</button>
 {/if}
 
 <style>

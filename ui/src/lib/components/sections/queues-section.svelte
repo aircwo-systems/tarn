@@ -105,7 +105,7 @@
   class="queues-sec"
   title="SQS Queues"
   description="{queues.length} queues · {totalVisible} visible · {totalInFlight} in flight · {totalProcessed.toLocaleString('en-GB')} processed"
-  slug="queues"
+  chipTitle={(q) => `${q.name} (${q.fifo ? "FIFO" : "Standard"} · ${q.approxVisible} visible)`} slug="queues"
   {sidebarCollapsed}
   {onToggleSidebar}
   items={visible}
@@ -133,7 +133,7 @@
 
   {#snippet chip(q)}
     <span class="chip-dot" style:background={q.disruptEnabled ? "var(--accent-red, #fb7185)" : (q.approxStale ?? 0) > 0 ? "var(--accent-amber, #f59e0b)" : q.approxVisible > 0 ? "var(--accent-green, #10b981)" : "var(--text-tertiary)"}></span>
-    <span class="chip-name" title="{q.name} ({q.fifo ? 'FIFO' : 'Standard'} · {q.approxVisible} visible)">{q.name}</span>
+    <span class="chip-name">{q.name}</span>
     {#if q.approxVisible > 0}<span class="chip-badge">{q.approxVisible}</span>{:else if q.fifo}<span class="chip-badge">FIFO</span>{/if}
   {/snippet}
 

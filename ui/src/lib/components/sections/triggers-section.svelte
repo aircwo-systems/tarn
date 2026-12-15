@@ -100,7 +100,7 @@
   onMount(() => { const id = hashParams().get("id"); if (id) selectedTriggerID = id; });
 </script>
 
-<ResourceSection title="Triggers" description="{triggerRows.length} mappings · {sqsCount} sqs · {snsCount} sns · {ddbCount} ddb · {ebCount} eb · {apiCount} api" slug="triggers" {sidebarCollapsed} {onToggleSidebar} items={visible} totalCount={triggerRows.length} empty={!triggerRows.length} selectedId={selected?.id ?? null} getId={(t) => t.id} onSelect={(id) => select(id)} bind:query searchPlaceholder="Filter triggers..." listLabel="Trigger list" overviewLabel="Triggers overview" switcherLabel="Trigger switcher" skeletonCount={6}>
+<ResourceSection title="Triggers" description="{triggerRows.length} mappings · {sqsCount} sqs · {snsCount} sns · {ddbCount} ddb · {ebCount} eb · {apiCount} api" chipTitle={(t) => `${t.sourceName} → ${t.targetName} (${t.type} · ${t.state})`} slug="triggers" {sidebarCollapsed} {onToggleSidebar} items={visible} totalCount={triggerRows.length} empty={!triggerRows.length} selectedId={selected?.id ?? null} getId={(t) => t.id} onSelect={(id) => select(id)} bind:query searchPlaceholder="Filter triggers..." listLabel="Trigger list" overviewLabel="Triggers overview" switcherLabel="Trigger switcher" skeletonCount={6}>
   {#snippet emptyState()}<h2>No triggers yet</h2><p>Wire a queue, topic, rule or route to a function and the mapping appears here.</p>{/snippet}
   {#snippet toolbarStats()}
     {#each [["green", sqsCount, "sqs", "SQS"], ["red", snsCount, "sns", "SNS"], ["purple", ddbCount, "ddb", "DynamoDB"], ["blue", apiCount, "api", "API"]] as const as [dot, n, short, full] (short)}

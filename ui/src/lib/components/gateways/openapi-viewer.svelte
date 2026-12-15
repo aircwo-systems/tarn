@@ -64,8 +64,8 @@
       <button type="button" role="radio" aria-checked={view === "docs"} class:on={view === "docs"} onclick={() => (view = "docs")}>Docs</button>
       <button type="button" role="radio" aria-checked={view === "json"} class:on={view === "json"} onclick={() => (view = "json")}>JSON</button>
     </div>
-    <RcButton onclick={() => copier.copy(json, "spec")} disabled={!doc} title="Copy JSON">{#if copier.copied === "spec"}<CheckIcon size={12} class="rc-ok" />{:else}<CopySimpleIcon size={12} />{/if}</RcButton>
-    <RcButton onclick={() => doc && downloadJSON(`${slugify(gateway.name)}.openapi.json`, doc)} disabled={!doc} title="Download .openapi.json"><DownloadSimpleIcon size={12} /></RcButton>
+    <RcButton onclick={() => copier.copy(json, "spec")} disabled={!doc} title="Copy JSON" label="Copy spec JSON">{#if copier.copied === "spec"}<CheckIcon size={12} class="rc-ok" />{:else}<CopySimpleIcon size={12} />{/if}</RcButton>
+    <RcButton onclick={() => doc && downloadJSON(`${slugify(gateway.name)}.openapi.json`, doc)} disabled={!doc} title="Download .openapi.json" label="Download spec"><DownloadSimpleIcon size={12} /></RcButton>
   {/snippet}
 
   {#if error}<p class="text-[11.5px] text-[var(--accent-red)]">{error}</p>

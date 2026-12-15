@@ -91,7 +91,7 @@
   </RcPanel>
 
   <RcPanel title="Tags" description="{secret.tagCount} tag{secret.tagCount === 1 ? '' : 's'}" index={2}>
-    {#if tags.length}<div class="rc-tags mt-0">{#each tags as [k, v] (k)}<span class="rc-tag"><span>{k}=</span>{v}</span>{/each}</div>
+    {#if tags.length}<div class="rc-tags mt-0">{#each tags as [k, v] (k)}<span class="rc-tag"><span>{k}</span>{v}</span>{/each}</div>
     {:else}<p class="rc-note">No tags on this secret.</p>{/if}
   </RcPanel>
 </div>

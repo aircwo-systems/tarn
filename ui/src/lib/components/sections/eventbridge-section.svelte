@@ -60,7 +60,7 @@
   const removeTarget = async (id: string) => { await runTargetOp((n) => removeEventBridgeTargets(n, [id]), "Failed to remove target"); };
 </script>
 
-<ResourceSection class="eventbridge" title="EventBridge" description="{rules.length} rule{rules.length === 1 ? '' : 's'} · {enabledCount} enabled · {targetCount} target{targetCount === 1 ? '' : 's'} · default bus" slug="eventbridge" {sidebarCollapsed} {onToggleSidebar} showTagFilter={false} items={visible} totalCount={rules.length} empty={!rules.length && !creating} selectedId={creating ? null : (selected?.name ?? null)} getId={(r) => r.name} onSelect={(name) => select(name)} bind:query searchPlaceholder="Filter rules..." listLabel="Rule list" overviewLabel="Rules overview" switcherLabel="Rule switcher">
+<ResourceSection class="eventbridge" title="EventBridge" description="{rules.length} rule{rules.length === 1 ? '' : 's'} · {enabledCount} enabled · {targetCount} target{targetCount === 1 ? '' : 's'} · default bus" chipTitle={(r) => `${r.name} (${r.state} · ${r.scheduleExpression})`} slug="eventbridge" {sidebarCollapsed} {onToggleSidebar} showTagFilter={false} items={visible} totalCount={rules.length} empty={!rules.length && !creating} selectedId={creating ? null : (selected?.name ?? null)} getId={(r) => r.name} onSelect={(name) => select(name)} bind:query searchPlaceholder="Filter rules..." listLabel="Rule list" overviewLabel="Rules overview" switcherLabel="Rule switcher">
   {#snippet headerActions()}<RcButton variant={creating ? "default" : "primary"} small onclick={() => (creating = !creating)}><PlusIcon size={11} />New rule</RcButton>{/snippet}
   {#snippet emptyState()}
     <div class="flex flex-col items-center gap-2">

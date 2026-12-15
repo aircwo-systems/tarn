@@ -12,6 +12,7 @@
   import RcStat from "#lib/components/rack/rc-stat.svelte";
   import RcTonePill, { type Tone } from "#lib/components/rack/rc-tone-pill.svelte";
   import { isRedisProbeKind } from "#lib/redis";
+  import { handleArrowNav } from "#lib/section-helpers";
   import { getDashboard, getDashboardFilters, getVisibleInfra } from "#lib/state.svelte";
   import { infraKindCssVar, normalizeTopologyInfraKind } from "#lib/components/topology/topology-canvas-theme";
   import type { InfraConnection, InfraProbe } from "#lib/types";
@@ -56,13 +57,7 @@
     return q ? services.filter((s) => s.name.toLowerCase().includes(q) || s.kind.toLowerCase().includes(q) || address(s).includes(q)) : services;
   });
 
-  function onKeydown(e: KeyboardEvent) {
-    if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(e.key) || !visible.length) return;
-    e.preventDefault();
-    const idx = visible.findIndex((s) => s.id === selected?.id);
-    const forward = e.key === "ArrowDown" || e.key === "ArrowRight";
-    select(visible[forward ? Math.min(visible.length - 1, idx + 1) : Math.max(0, idx - 1)].id);
-  }
+  const onKeydown = (e: KeyboardEvent, horizontal = false) => handleArrowNav(e, visible, selected?.id, (s) => s.id, (id) => select(id), horizontal);
 
   onMount(() => {
     selectedId = new URLSearchParams(window.location.hash.split("?")[1] ?? "").get("id");
@@ -119,7 +114,7 @@
           </div>
           <div class="toolbar-trailing">
             <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div class="service-chips-row" role="tablist" tabindex="0" aria-label="Service switcher" onkeydown={onKeydown}>
+            <div class="service-chips-row" role="tablist" tabindex="0" aria-label="Service switcher" onkeydown={(e) => onKeydown(e, true)}>
               {#each visible as s (s.id)}
                 <button type="button" role="tab" class="service-chip" class:selected={s.id === selected?.id} aria-selected={s.id === selected?.id} onclick={() => select(s.id)} title="{s.name} ({kindLabel(s.kind)} · {address(s)})">
                   <span class="chip-dot" style:background={s.status === "connected" ? "var(--accent-green, #10b981)" : s.status === "refused" ? "var(--accent-amber, #f59e0b)" : "var(--accent-red, #fb7185)"}></span>
@@ -135,7 +130,7 @@
       {:else}
         <RcResizableAside storageKey="tarn-services-list-width" collapsible={true} onToggleCollapse={toggleListCollapse}>
           <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="sec-list" onkeydown={onKeydown}>
+          <div class="sec-list" onkeydown={(e) => onKeydown(e)}>
             <div class="search-row">
               <label class="sec-search">
                 <MagnifyingGlassIcon size={12} />

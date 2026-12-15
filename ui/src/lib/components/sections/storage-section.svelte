@@ -29,7 +29,7 @@
   });
 </script>
 
-<ResourceSection title="S3 Storage" description="{buckets.length} bucket{buckets.length === 1 ? '' : 's'} · {totalObjects.toLocaleString('en-GB')} objects · {formatBytes(totalSize)}" slug="storage" {sidebarCollapsed} {onToggleSidebar} showTagFilter={false} items={visible} totalCount={buckets.length} empty={!buckets.length} selectedId={selected?.name ?? null} getId={(b) => b.name} onSelect={(name) => select(name)} bind:query searchPlaceholder="Filter buckets..." listLabel="Bucket list" overviewLabel="Buckets overview" switcherLabel="Bucket switcher">
+<ResourceSection title="S3 Storage" description="{buckets.length} bucket{buckets.length === 1 ? '' : 's'} · {totalObjects.toLocaleString('en-GB')} objects · {formatBytes(totalSize)}" chipTitle={(b) => `${b.name} (${b.objects.toLocaleString("en-GB")} objects · ${formatBytes(b.totalSize)})`} slug="storage" {sidebarCollapsed} {onToggleSidebar} showTagFilter={false} items={visible} totalCount={buckets.length} empty={!buckets.length} selectedId={selected?.name ?? null} getId={(b) => b.name} onSelect={(name) => select(name)} bind:query searchPlaceholder="Filter buckets..." listLabel="Bucket list" overviewLabel="Buckets overview" switcherLabel="Bucket switcher">
   {#snippet emptyState()}
     <h2>No buckets yet</h2>
     <p>Create one with <code>tarn s3 mb --name my-bucket</code>, or deploy through your IaC, and it appears here.</p>

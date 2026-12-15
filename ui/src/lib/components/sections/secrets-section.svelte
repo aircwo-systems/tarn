@@ -21,7 +21,7 @@
   onMount(() => { selectedName = hashParams().get("name"); });
 </script>
 
-<ResourceSection title="Secrets Manager" description="{secrets.length} secret{secrets.length === 1 ? '' : 's'} · values stay hidden until revealed" slug="secrets" {sidebarCollapsed} {onToggleSidebar} items={visible} totalCount={secrets.length} empty={!secrets.length} selectedId={selected?.name ?? null} getId={(s) => s.name} onSelect={(name) => select(name)} bind:query searchPlaceholder="Filter secrets..." listLabel="Secret list" overviewLabel="Secrets overview" switcherLabel="Secret switcher">
+<ResourceSection title="Secrets Manager" description="{secrets.length} secret{secrets.length === 1 ? '' : 's'} · values stay hidden until revealed" chipTitle={(s) => `${s.name} (${s.description || "Secret"})`} slug="secrets" {sidebarCollapsed} {onToggleSidebar} items={visible} totalCount={secrets.length} empty={!secrets.length} selectedId={selected?.name ?? null} getId={(s) => s.name} onSelect={(name) => select(name)} bind:query searchPlaceholder="Filter secrets..." listLabel="Secret list" overviewLabel="Secrets overview" switcherLabel="Secret switcher">
   {#snippet emptyState()}
     <h2>{filters.tagFilter ? "No secrets match this filter" : "No secrets yet"}</h2>
     <p>Create one from your terminal, or deploy through your IaC, and it shows up here.</p>

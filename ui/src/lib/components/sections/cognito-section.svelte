@@ -26,7 +26,7 @@
   });
 </script>
 
-<ResourceSection title="Cognito" description="{pools.length} user pool{pools.length === 1 ? '' : 's'}{totalCodes ? ` · ${totalCodes} code${totalCodes === 1 ? '' : 's'} waiting` : ''} · email and SMS are never sent" slug="cognito" {sidebarCollapsed} {onToggleSidebar} showHeaderFilter={false} items={visible} totalCount={pools.length} empty={!pools.length} selectedId={selected?.id ?? null} getId={(p) => p.id} onSelect={(id) => select(id)} bind:query searchPlaceholder="Filter pools..." listLabel="User pool list" overviewLabel="User pools overview" switcherLabel="User pool switcher" skeletonCount={4}>
+<ResourceSection title="Cognito" description="{pools.length} user pool{pools.length === 1 ? '' : 's'}{totalCodes ? ` · ${totalCodes} code${totalCodes === 1 ? '' : 's'} waiting` : ''} · email and SMS are never sent" chipTitle={(p) => `${p.name} (${p.users} users · ${p.id})`} slug="cognito" {sidebarCollapsed} {onToggleSidebar} showHeaderFilter={false} items={visible} totalCount={pools.length} empty={!pools.length} selectedId={selected?.id ?? null} getId={(p) => p.id} onSelect={(id) => select(id)} bind:query searchPlaceholder="Filter pools..." listLabel="User pool list" overviewLabel="User pools overview" switcherLabel="User pool switcher" skeletonCount={4}>
   {#snippet emptyState()}
     <h2>{filters.tagFilter ? "No user pools match this filter" : "No user pools yet"}</h2>
     <p>Create one with the AWS CLI, an SDK or Terraform (endpoint key <code>cognitoidp</code>) and it shows up here.</p>

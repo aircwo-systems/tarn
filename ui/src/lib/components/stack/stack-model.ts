@@ -11,8 +11,10 @@ export const hexDist = (q: number, r: number) => (Math.abs(q) + Math.abs(r) + Ma
 export function handleStackSearchKey(e: KeyboardEvent, getQuery: () => string, clearQuery: () => void, focusSearch: () => void, onEscEmpty?: () => void) {
   const typing = e.target instanceof HTMLElement && ["INPUT", "TEXTAREA"].includes(e.target.tagName);
   if (e.key === "Escape") {
+    // Listens on the window, so an Escape with nothing to clear belongs to someone else.
     if (getQuery()) clearQuery();
-    else onEscEmpty?.();
+    else if (onEscEmpty) onEscEmpty();
+    else return;
     if (typing) (e.target as HTMLElement).blur();
   } else if (e.key === "/" && !typing) {
     e.preventDefault();

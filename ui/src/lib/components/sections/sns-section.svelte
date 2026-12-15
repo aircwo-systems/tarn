@@ -42,7 +42,7 @@
   });
 </script>
 
-<ResourceSection title="SNS Topics" description="{topics.length} topics · {subscriptions.length} subscriptions · {fifoTopics} fifo · {lambdaSubs} lambda targets · {sqsSubs} sqs targets" slug="sns" {sidebarCollapsed} {onToggleSidebar} {items} totalCount={scope === "topics" ? topics.length : subscriptions.length} empty={!topics.length && !subscriptions.length} selectedId={scope === "topics" ? (selectedTopic?.name ?? null) : (selectedSub?.subscriptionArn ?? null)} getId={(e) => e.id} onSelect={(id, e) => (e.kind === "topic" ? selectTopic(id) : selectSub(id))} bind:query searchPlaceholder="Filter {scope}..." listLabel={scope === "topics" ? "Topic list" : "Subscription list"} overviewLabel="SNS overview" switcherLabel="SNS switcher" skeletonCount={6}>
+<ResourceSection title="SNS Topics" description="{topics.length} topics · {subscriptions.length} subscriptions · {fifoTopics} fifo · {lambdaSubs} lambda targets · {sqsSubs} sqs targets" chipTitle={(e) => e.kind === "topic" ? `${e.topic.name} (${e.topic.fifo ? "FIFO" : "Standard"} · ${e.topic.subscriptions} subscriptions)` : `${e.sub.endpoint} (${e.sub.protocol} · ${e.sub.topicName})`} slug="sns" {sidebarCollapsed} {onToggleSidebar} {items} totalCount={scope === "topics" ? topics.length : subscriptions.length} empty={!topics.length && !subscriptions.length} selectedId={scope === "topics" ? (selectedTopic?.name ?? null) : (selectedSub?.subscriptionArn ?? null)} getId={(e) => e.id} onSelect={(id, e) => (e.kind === "topic" ? selectTopic(id) : selectSub(id))} bind:query searchPlaceholder="Filter {scope}..." listLabel={scope === "topics" ? "Topic list" : "Subscription list"} overviewLabel="SNS overview" switcherLabel="SNS switcher" skeletonCount={6}>
   {#snippet emptyState()}<h2>No topics yet</h2><p>Create one with <code>aws sns create-topic</code> or deploy through your IaC, and it appears here.</p>{/snippet}
   {#snippet toolbarStats()}
     <span class="toolbar-stat" title="{topics.length} topics"><span class="status-dot red"></span><span>{topics.length} topics</span></span>
@@ -62,7 +62,7 @@
     <div class="sec-list" onkeydown={onKeydown}>
       <div class="search-row">
         <label class="sec-search"><MagnifyingGlassIcon size={12} /><input placeholder="Filter {scope}" bind:value={query} aria-label="Filter {scope}" /><span class="count">{items.length}</span></label>
-        <button type="button" class="collapse-list-btn" onclick={toggleListCollapse} title="Collapse {scope} list" aria-label="Collapse {scope} list"><SidebarSimpleIcon size={13} /></button>
+        <button type="button" class="collapse-list-btn" onclick={toggleListCollapse} title="Collapse {scope.slice(0, -1)} list" aria-label="Collapse {scope.slice(0, -1)} list"><SidebarSimpleIcon size={13} /></button>
       </div>
       <div class="sec-rows">
         {#each items as e (e.id)}

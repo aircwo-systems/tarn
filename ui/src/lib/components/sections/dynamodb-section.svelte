@@ -132,7 +132,7 @@
     class="dynamo-sec"
     title="DynamoDB"
     description="{tables.length} table{tables.length === 1 ? '' : 's'} · {streams.length} stream{streams.length === 1 ? '' : 's'} · {streamEnabledCount} streaming"
-    slug="dynamodb"
+    chipTitle={(t) => `${t.name} (${t.status} · ${t.itemCount.toLocaleString("en-GB")} items)`} slug="dynamodb"
     {sidebarCollapsed}
     {onToggleSidebar}
     items={visible}
@@ -162,7 +162,7 @@
 
     {#snippet chip(table)}
       <span class="chip-dot" style:background={table.status.toLowerCase() === "active" ? "var(--accent-green, #10b981)" : "var(--accent-amber, #f59e0b)"}></span>
-      <span class="chip-name" title="{table.name} ({table.status} · {table.itemCount.toLocaleString('en-GB')} items)">{table.name}</span>
+      <span class="chip-name">{table.name}</span>
       <span class="chip-badge">{table.itemCount.toLocaleString("en-GB")} items</span>
     {/snippet}
 

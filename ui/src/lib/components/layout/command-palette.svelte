@@ -147,7 +147,10 @@
     tick().then(() => {
       const el = listEl?.querySelector<HTMLElement>(`[data-index="${selectedIndex}"]`);
       if (!el) { pill.visible = false; return; }
-      pill = { ...pill, top: el.offsetTop, height: el.offsetHeight, visible: true };
+      // Set fields in place: the open effect reads `pill`, so replacing it would reset the search.
+      pill.top = el.offsetTop;
+      pill.height = el.offsetHeight;
+      pill.visible = true;
       requestAnimationFrame(() => (pill.animate = true));
     });
   });

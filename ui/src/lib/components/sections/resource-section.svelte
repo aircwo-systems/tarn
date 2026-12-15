@@ -32,6 +32,7 @@
     headerActions,
     toolbarStats,
     chip,
+    chipTitle,
     list,
     row,
     emptyState,
@@ -63,6 +64,7 @@
     headerActions?: Snippet;
     toolbarStats?: Snippet;
     chip?: Snippet<[T, boolean]>;
+    chipTitle?: (item: T) => string;
     list?: Snippet<[{ onKeydown: (e: KeyboardEvent) => void; toggleListCollapse: () => void }]>;
     row?: Snippet<[T, boolean]>;
     emptyState?: Snippet;
@@ -84,6 +86,8 @@
     writeBoolLS(collapseKey, listCollapsed);
   }
   const onKeydown = (e: KeyboardEvent) => handleArrowNav(e, items, selectedId, getId, onSelect);
+  const onChipKeydown = (e: KeyboardEvent) => handleArrowNav(e, items, selectedId, getId, onSelect, true);
+  const filterLabel = $derived(searchPlaceholder.replace(/\.\.\.$/, ""));
 
   onMount(() => {
     if (collapsible) listCollapsed = readBoolLS(collapseKey);
@@ -96,7 +100,7 @@
       {#if showHeaderFilter}
         <div class="header-filter">
           <MagnifyingGlassIcon size={12} />
-          <input placeholder={searchPlaceholder} bind:value={query} aria-label={searchPlaceholder} />
+          <input placeholder={searchPlaceholder} bind:value={query} aria-label={filterLabel} />
           {#if query}
             <button type="button" class="clear-query-btn" onclick={() => (query = "")} aria-label="Clear filter">&times;</button>
           {/if}
@@ -124,7 +128,7 @@
       {#if collapsible && listCollapsed}
         <div class="list-toolbar" role="toolbar" aria-label={overviewLabel}>
           <div class="toolbar-leading">
-            <button type="button" class="expand-list-btn" onclick={toggleListCollapse} title="Expand {listLabel.toLowerCase()}" aria-label="Expand {listLabel.toLowerCase()}">
+            <button type="button" class="expand-list-btn" onclick={toggleListCollapse} title="Expand {listLabel.toLowerCase()}" aria-label="Expand {listLabel.toLowerCase()}" aria-expanded={false}>
               <SidebarSimpleIcon size={13} weight="fill" />
               <span class="expand-label">{listLabel}</span>
               <span class="count-badge">{badgeCount}</span>
@@ -136,11 +140,11 @@
           </div>
           <div class="toolbar-trailing">
             <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div class="chips-row" role="tablist" tabindex="0" aria-label={switcherLabel} onkeydown={onKeydown}>
+            <div class="chips-row" role="tablist" tabindex="0" aria-label={switcherLabel} onkeydown={onChipKeydown}>
               {#each items as item (getId(item))}
                 {@const id = getId(item)}
                 {@const isSelected = id === selectedId}
-                <button type="button" role="tab" class="item-chip" class:selected={isSelected} aria-selected={isSelected} onclick={() => onSelect(id, item)}>
+                <button type="button" role="tab" class="item-chip" class:selected={isSelected} aria-selected={isSelected} title={chipTitle?.(item)} onclick={() => onSelect(id, item)}>
                   {#if chip}
                     {@render chip(item, isSelected)}
                   {:else}
@@ -163,11 +167,11 @@
               <div class="search-row">
                 <label class="sec-search">
                   <MagnifyingGlassIcon size={12} />
-                  <input placeholder={searchPlaceholder.replace(/\.\.\.$/, "")} bind:value={query} aria-label={searchPlaceholder} />
+                  <input placeholder={filterLabel} bind:value={query} aria-label={filterLabel} />
                   <span class="count">{items.length}</span>
                 </label>
                 {#if collapsible}
-                  <button type="button" class="collapse-list-btn" onclick={toggleListCollapse} title="Collapse {listLabel.toLowerCase()}" aria-label="Collapse {listLabel.toLowerCase()}">
+                  <button type="button" class="collapse-list-btn" onclick={toggleListCollapse} title="Collapse {listLabel.toLowerCase()}" aria-label="Collapse {listLabel.toLowerCase()}" aria-expanded={true}>
                     <SidebarSimpleIcon size={13} />
                   </button>
                 {/if}
