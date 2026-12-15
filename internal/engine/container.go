@@ -26,7 +26,6 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -131,11 +130,33 @@ func (e *Engine) Ping(ctx context.Context) error {
 	return nil
 }
 
-func pullSem(m *sync.Map, key any) *semaphore.Weighted {
-	actual, _ := m.LoadOrStore(key, semaphore.NewWeighted(1))
-	return actual.(*semaphore.Weighted)
+// Gate is a context-cancellable binary mutex (capacity 1).
+type Gate struct{ ch chan struct{} }
+
+// NewGate creates an unlocked Gate.
+func NewGate() *Gate { return &Gate{ch: make(chan struct{}, 1)} }
+
+// Acquire locks g or returns ctx.Err() if ctx is canceled first.
+func (g *Gate) Acquire(ctx context.Context, _ int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case g.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
-func (e *Engine) runtimePullMu(runtime types.Runtime) *semaphore.Weighted {
+
+// Release unlocks g.
+func (g *Gate) Release(_ int64) { <-g.ch }
+
+func pullSem(m *sync.Map, key any) *Gate {
+	actual, _ := m.LoadOrStore(key, NewGate())
+	return actual.(*Gate)
+}
+func (e *Engine) runtimePullMu(runtime types.Runtime) *Gate {
 	return pullSem(&e.pullMus, runtime)
 }
 

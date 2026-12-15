@@ -1,10 +1,9 @@
 package trace
 
 import (
-	"database/sql"
-	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,20 +11,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aircwo-systems/tarn/internal/persist"
 	"github.com/aircwo-systems/tarn/internal/trace/span"
-	_ "modernc.org/sqlite"
 )
 
 const (
-	// maxTraces is the maximum number of traces retained in the database.
+	// maxTraces is the maximum number of traces retained in the store.
 	maxTraces = 2000
 
 	// defaultRetention is the default TTL for traces.
 	defaultRetention = 24 * time.Hour
-)
 
-// traceColumns is the column order scanTrace reads.
-const traceColumns = `id, correlation_id, started_at, duration_ms, status, method, path, gateway_id, gateway_name, spans_json, account_id`
+	// pruneEvery is how many traces are added between prunes, so retention and
+	// the count cap hold while the process runs, not only at startup.
+	pruneEvery = 200
+)
 
 // StatusForHTTP maps an HTTP status code to a span status.
 func StatusForHTTP(code int) string {
@@ -39,17 +39,17 @@ func StatusForHTTP(code int) string {
 	}
 }
 
-// Store is a thread-safe, SQLite-backed trace store.
+// Store is a thread-safe trace store backed by an atomic JSON snapshot when
+// opened with OpenStore.
 type Store struct {
 	mu        sync.RWMutex
-	db        *sql.DB
+	traces    map[string]*Trace
 	retention time.Duration
 	added     int // traces added since the last prune; guarded by mu
+	path      string
+	dirty     persist.Dirty
+	flusher   *persist.Flusher
 }
-
-// pruneEvery is how many traces are added between prunes, so retention and
-// the count cap hold while the process runs, not only at startup.
-const pruneEvery = 200
 
 // Trace records the full request lifecycle for one invocation.
 type Trace struct {
@@ -68,135 +68,102 @@ type Trace struct {
 
 // Span is one hop in the trace path. It lives in the span package so
 // lightweight binaries such as the secrets-proxy can build spans without
-// linking the SQLite-backed store.
+// linking the full trace store.
 type Span = span.Span
 
-// NewStore creates a new in-memory trace store (ring buffer fallback).
-// Use OpenStore for SQLite-backed persistence.
+// NewStore creates a new in-memory trace store.
+// Use OpenStore for JSON-backed persistence.
 func NewStore() *Store {
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		log.Printf("[trace] failed to open in-memory sqlite: %v; using fallback", err)
-		return &Store{retention: defaultRetention}
+	return &Store{
+		traces:    make(map[string]*Trace),
+		retention: defaultRetention,
 	}
-	s := &Store{db: db, retention: defaultRetention}
-	s.initDB()
-	return s
 }
 
-// OpenStore opens a SQLite-backed trace store at the given data directory.
-// The database file is created at <dataDir>/traces.db.
+// OpenStore opens a persistent trace store at the given data directory.
+// Traces are persisted to <dataDir>/traces.json.
 func OpenStore(dataDir string) *Store {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		log.Printf("[trace] failed to create data dir %s: %v; falling back to memory", dataDir, err)
 		return NewStore()
 	}
 
-	dbPath := filepath.Join(dataDir, "traces.db")
-	db, err := sql.Open("sqlite", dbPath+"?_journal_mode=WAL&_busy_timeout=5000")
-	if err != nil {
-		log.Printf("[trace] failed to open sqlite at %s: %v; falling back to memory", dbPath, err)
-		return NewStore()
+	s := NewStore()
+	s.path = filepath.Join(dataDir, "traces.json")
+
+	var loaded []*Trace
+	if ok, err := persist.LoadJSON(s.path, &loaded); err != nil {
+		log.Printf("[trace] failed to load %s: %v", s.path, err)
+	} else if ok {
+		for _, t := range loaded {
+			if t == nil || t.ID == "" {
+				continue
+			}
+			if strings.TrimSpace(t.CorrelationID) == "" {
+				t.CorrelationID = t.ID
+			}
+			s.traces[t.ID] = t
+		}
 	}
 
-	s := &Store{db: db, retention: defaultRetention}
-	s.initDB()
+	s.flusher = persist.StartFlusher(&s.dirty, s.save)
 
-	// Prune old traces on startup.
-	s.prune()
+	s.mu.Lock()
+	s.pruneLocked()
+	s.mu.Unlock()
 
-	log.Printf("[trace] opened persistent store at %s", dbPath)
+	log.Printf("[trace] opened persistent store at %s (%d traces)", s.path, len(s.traces))
 	return s
 }
 
-func (s *Store) initDB() {
-	if s.db == nil {
+func (s *Store) save() {
+	if s.path == "" {
 		return
 	}
-	_, err := s.db.Exec(`
-		CREATE TABLE IF NOT EXISTS traces (
-			id          TEXT PRIMARY KEY,
-			correlation_id TEXT NOT NULL DEFAULT '',
-			started_at  TEXT    NOT NULL,
-			duration_ms INTEGER NOT NULL,
-			status      INTEGER NOT NULL,
-			method      TEXT    NOT NULL DEFAULT '',
-			path        TEXT    NOT NULL DEFAULT '',
-			gateway_id  TEXT    NOT NULL DEFAULT '',
-			gateway_name TEXT   NOT NULL DEFAULT '',
-			spans_json  TEXT    NOT NULL DEFAULT '[]'
-		);
-		CREATE INDEX IF NOT EXISTS idx_traces_started_at ON traces(started_at);
-	`)
-	if err != nil {
-		log.Printf("[trace] failed to initialize schema: %v", err)
+	s.mu.RLock()
+	list := make([]*Trace, 0, len(s.traces))
+	for _, t := range s.traces {
+		list = append(list, cloneTrace(t))
 	}
+	s.mu.RUnlock()
 
-	if _, err := s.db.Exec(`ALTER TABLE traces ADD COLUMN correlation_id TEXT NOT NULL DEFAULT ''`); err != nil &&
-		!strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
-		log.Printf("[trace] failed to ensure correlation_id column: %v", err)
+	sortTracesDesc(list)
+	if err := persist.SaveJSONAtomic(s.path, list, false); err != nil {
+		log.Printf("[trace] failed to save %s: %v", s.path, err)
 	}
-	if _, err := s.db.Exec(`ALTER TABLE traces ADD COLUMN account_id TEXT NOT NULL DEFAULT ''`); err != nil &&
-		!strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
-		log.Printf("[trace] failed to ensure account_id column: %v", err)
-	}
-	// Structured logs look traces up by correlation ID within an account.
-	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_traces_correlation ON traces(correlation_id, account_id)`); err != nil {
-		log.Printf("[trace] failed to index correlation_id: %v", err)
+}
+
+func (s *Store) markDirty() {
+	if s.path != "" {
+		s.dirty.Store(true)
 	}
 }
 
 // Add records a trace, evicting old entries beyond the retention window.
 func (s *Store) Add(t *Trace) {
+	if t == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.db == nil || t == nil {
-		return
-	}
-	if err := insertTrace(s.db, t); err != nil {
-		log.Printf("[trace] failed to insert trace %s: %v", t.ID, err)
-		return
-	}
+	s.putLocked(t)
 	s.countAdded(1)
+	s.markDirty()
+}
+
+func (s *Store) putLocked(t *Trace) {
+	if strings.TrimSpace(t.CorrelationID) == "" {
+		t.CorrelationID = t.ID
+	}
+	s.traces[t.ID] = cloneTrace(t)
 }
 
 // countAdded prunes once every pruneEvery inserts. Callers hold mu.
 func (s *Store) countAdded(n int) {
 	if s.added += n; s.added >= pruneEvery {
 		s.added = 0
-		s.prune()
+		s.pruneLocked()
 	}
-}
-
-type execer interface {
-	Exec(query string, args ...any) (sql.Result, error)
-}
-
-func insertTrace(db execer, t *Trace) error {
-	if t.CorrelationID == "" {
-		t.CorrelationID = t.ID
-	}
-
-	spansJSON, err := json.Marshal(t.Spans)
-	if err != nil {
-		spansJSON = []byte("[]")
-	}
-
-	_, err = db.Exec(`INSERT OR REPLACE INTO traces (`+traceColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID,
-		t.CorrelationID,
-		t.StartedAt.Format(time.RFC3339Nano),
-		t.DurationMs,
-		t.Status,
-		t.Method,
-		t.Path,
-		t.GatewayID,
-		t.GatewayName,
-		string(spansJSON),
-		t.AccountID,
-	)
-	return err
 }
 
 // PruneOlderThan removes traces older than the provided cutoff.
@@ -204,78 +171,51 @@ func (s *Store) PruneOlderThan(cutoff time.Time) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.db == nil {
-		return 0
+	var removed int64
+	for id, t := range s.traces {
+		if t.StartedAt.Before(cutoff) {
+			delete(s.traces, id)
+			removed++
+		}
 	}
-
-	result, err := s.db.Exec(`DELETE FROM traces WHERE started_at < ?`, cutoff.Format(time.RFC3339Nano))
-	if err != nil {
-		log.Printf("[trace] failed to prune traces older than %s: %v", cutoff.Format(time.RFC3339Nano), err)
-		return 0
+	if removed > 0 {
+		s.markDirty()
 	}
-
-	rows, _ := result.RowsAffected()
-	return rows
-}
-
-// scanTrace reads one trace from a sql.Rows cursor. Returns nil and logs on scan error.
-func scanTrace(rows *sql.Rows) *Trace {
-	var (
-		t             Trace
-		correlationID string
-		startedAt     string
-		spansJSON     string
-	)
-	if err := rows.Scan(&t.ID, &correlationID, &startedAt, &t.DurationMs, &t.Status, &t.Method, &t.Path, &t.GatewayID, &t.GatewayName, &spansJSON, &t.AccountID); err != nil {
-		log.Printf("[trace] failed to scan trace row: %v", err)
-		return nil
-	}
-	if strings.TrimSpace(correlationID) != "" {
-		t.CorrelationID = correlationID
-	} else {
-		t.CorrelationID = t.ID
-	}
-	if parsed, err := time.Parse(time.RFC3339Nano, startedAt); err == nil {
-		t.StartedAt = parsed
-	}
-	if err := json.Unmarshal([]byte(spansJSON), &t.Spans); err != nil {
-		t.Spans = nil
-	}
-	return &t
+	return removed
 }
 
 // Recent returns up to n of the most recent traces, newest first.
 func (s *Store) Recent(n int) []*Trace {
-	return s.recent(`SELECT `+traceColumns+` FROM traces ORDER BY started_at DESC LIMIT ?`, n)
+	return s.recent("", false, n)
 }
 
 // RecentFor returns up to n recent traces visible to an account: its own
 // imported traces plus the shared AWS invocation traces.
 func (s *Store) RecentFor(accountID string, n int) []*Trace {
-	return s.recent(`SELECT `+traceColumns+` FROM traces WHERE account_id IN ('', ?)
-		ORDER BY started_at DESC LIMIT ?`, accountID, n)
+	return s.recent(accountID, true, n)
 }
 
-func (s *Store) recent(query string, args ...any) []*Trace {
+func (s *Store) recent(accountID string, filterAccount bool, n int) []*Trace {
+	if n <= 0 {
+		return nil
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.db == nil {
-		return nil
-	}
-
-	rows, err := s.db.Query(query, args...)
-	if err != nil {
-		log.Printf("[trace] failed to query recent traces: %v", err)
-		return nil
-	}
-	defer rows.Close()
-
-	var out []*Trace
-	for rows.Next() {
-		if t := scanTrace(rows); t != nil {
-			out = append(out, t)
+	list := make([]*Trace, 0, len(s.traces))
+	for _, t := range s.traces {
+		if filterAccount && t.AccountID != "" && t.AccountID != accountID {
+			continue
 		}
+		list = append(list, t)
+	}
+	sortTracesDesc(list)
+	if len(list) > n {
+		list = list[:n]
+	}
+	out := make([]*Trace, len(list))
+	for i, t := range list {
+		out[i] = cloneTrace(t)
 	}
 	return out
 }
@@ -286,43 +226,20 @@ func (s *Store) FindNear(functionName string, around time.Time, windowMs int64) 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.db == nil {
-		return nil
-	}
-
-	// Query traces that started within [around-windowMs, around+windowMs].
-	// The log event T may occur during lambda execution, so startedAt can be before T.
-	lo := around.Add(-time.Duration(windowMs) * time.Millisecond).Format(time.RFC3339Nano)
-	hi := around.Add(time.Duration(windowMs) * time.Millisecond).Format(time.RFC3339Nano)
-
-	// Pre-filter on spans_json containing "lambda" to reduce Go-side JSON unmarshaling.
-	// LIMIT is applied after this filter so all matching candidates in the window are found.
-	rows, err := s.db.Query(`
-		SELECT `+traceColumns+`
-		FROM traces
-		WHERE started_at BETWEEN ? AND ?
-		  AND spans_json LIKE '%"kind":"lambda"%'
-		ORDER BY started_at DESC
-		LIMIT 100`, lo, hi)
-	if err != nil {
-		log.Printf("[trace] FindNear query error: %v", err)
-		return nil
-	}
-	defer rows.Close()
-
+	lo := around.Add(-time.Duration(windowMs) * time.Millisecond)
+	hi := around.Add(time.Duration(windowMs) * time.Millisecond)
 	aroundUnix := around.UnixMilli()
+
 	type candidate struct {
 		trace *Trace
 		dist  int64
 	}
 	var candidates []candidate
 
-	for rows.Next() {
-		t := scanTrace(rows)
-		if t == nil {
+	for _, t := range s.traces {
+		if t.StartedAt.Before(lo) || t.StartedAt.After(hi) {
 			continue
 		}
-
 		hasLambda := false
 		for _, sp := range t.Spans {
 			if strings.EqualFold(sp.Kind, "lambda") && sp.Name == functionName {
@@ -333,7 +250,6 @@ func (s *Store) FindNear(functionName string, around time.Time, windowMs int64) 
 		if !hasLambda {
 			continue
 		}
-
 		midUnix := t.StartedAt.UnixMilli() + t.DurationMs/2
 		dist := aroundUnix - midUnix
 		if dist < 0 {
@@ -346,69 +262,95 @@ func (s *Store) FindNear(functionName string, around time.Time, windowMs int64) 
 		return nil
 	}
 
-	// Sort by proximity.
 	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].dist < candidates[j].dist
+		if candidates[i].dist != candidates[j].dist {
+			return candidates[i].dist < candidates[j].dist
+		}
+		return candidates[i].trace.StartedAt.After(candidates[j].trace.StartedAt)
 	})
+
+	if len(candidates) > 100 {
+		candidates = candidates[:100]
+	}
 
 	out := make([]*Trace, len(candidates))
 	for i, c := range candidates {
-		out[i] = c.trace
+		out[i] = cloneTrace(c.trace)
 	}
 	return out
 }
 
-// prune removes traces older than the retention window and caps total count.
-func (s *Store) prune() {
-	if s.db == nil {
-		return
+// pruneLocked removes traces older than the retention window and caps total count.
+// Callers hold mu.
+func (s *Store) pruneLocked() {
+	cutoff := time.Now().Add(-s.retention)
+	var expired int
+	for id, t := range s.traces {
+		if t.StartedAt.Before(cutoff) {
+			delete(s.traces, id)
+			expired++
+		}
+	}
+	if expired > 0 {
+		log.Printf("[trace] pruned %d traces older than %s", expired, s.retention)
+		s.markDirty()
 	}
 
-	cutoff := time.Now().Add(-s.retention).Format(time.RFC3339Nano)
-	result, err := s.db.Exec(`DELETE FROM traces WHERE started_at < ?`, cutoff)
-	if err != nil {
-		log.Printf("[trace] failed to prune old traces: %v", err)
+	if len(s.traces) <= maxTraces {
 		return
 	}
-	if n, _ := result.RowsAffected(); n > 0 {
-		log.Printf("[trace] pruned %d traces older than %s", n, s.retention)
+	list := make([]*Trace, 0, len(s.traces))
+	for _, t := range s.traces {
+		list = append(list, t)
 	}
-
-	// Cap total count.
-	_, err = s.db.Exec(`
-		DELETE FROM traces WHERE id IN (
-			SELECT id FROM traces ORDER BY started_at DESC LIMIT -1 OFFSET ?
-		)`, maxTraces)
-	if err != nil {
-		log.Printf("[trace] failed to cap trace count: %v", err)
+	sortTracesDesc(list)
+	for _, t := range list[maxTraces:] {
+		delete(s.traces, t.ID)
 	}
+	s.markDirty()
 }
 
-// Close closes the underlying database connection.
+// Close flushes any pending traces to disk and stops the background flusher.
 func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
-	}
-	return s.db.Close()
+	s.flusher.Close()
+	return nil
 }
 
 // Count returns the total number of traces in the store.
 func (s *Store) Count() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.db == nil {
-		return 0
-	}
-	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM traces`).Scan(&n); err != nil {
-		return 0
-	}
-	return n
+	return len(s.traces)
 }
 
 // String returns a summary of the store for debugging.
 func (s *Store) String() string {
 	return fmt.Sprintf("TraceStore(count=%d, retention=%s)", s.Count(), s.retention)
+}
+
+func sortTracesDesc(list []*Trace) {
+	sort.Slice(list, func(i, j int) bool {
+		if !list[i].StartedAt.Equal(list[j].StartedAt) {
+			return list[i].StartedAt.After(list[j].StartedAt)
+		}
+		return list[i].ID > list[j].ID
+	})
+}
+
+func cloneTrace(t *Trace) *Trace {
+	cp := *t
+	if t.Spans != nil {
+		cp.Spans = make([]Span, len(t.Spans))
+		for i, sp := range t.Spans {
+			if sp.StartedAt != nil {
+				ts := *sp.StartedAt
+				sp.StartedAt = &ts
+			}
+			if sp.Meta != nil {
+				sp.Meta = maps.Clone(sp.Meta)
+			}
+			cp.Spans[i] = sp
+		}
+	}
+	return &cp
 }

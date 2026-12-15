@@ -1,6 +1,5 @@
 <script lang="ts">
   import { CaretDownIcon, CheckIcon, CopySimpleIcon } from "phosphor-svelte";
-  import { Tabs, TabsList, TabsTrigger } from "#lib/components/ui/tabs";
   import VirtualizedCode from "#lib/components/common/virtualized-code.svelte";
   import { createCopier } from "#lib/clipboard.svelte";
   import { highlightSearchText } from "#lib/json-format";
@@ -38,7 +37,12 @@
     if (content.trim()) void copier.copy(content, "content");
   };
 
-  const tabClass = "rounded-none border-0 bg-transparent px-0 shadow-none data-active:border-transparent dark:data-active:border-transparent data-active:bg-transparent dark:data-active:bg-transparent";
+  const tabBtnClass = (active: boolean) =>
+    `relative inline-flex h-full items-center justify-center px-0 py-0.5 text-sm font-medium whitespace-nowrap transition-colors outline-none after:absolute after:inset-x-0 after:bottom-[-5px] after:h-0.5 after:bg-foreground after:transition-opacity ${
+      active
+        ? "text-foreground after:opacity-100"
+        : "text-foreground/60 hover:text-foreground dark:text-muted-foreground dark:hover:text-foreground after:opacity-0"
+    }`;
 </script>
 
 {#snippet copyBtn(titleText: string)}
@@ -56,12 +60,18 @@
   <div class="overflow-hidden rounded-md border border-border/70">
     {#if hasFormatted}
       <div class="border-b border-border/70 bg-background/35 px-3 py-2">
-        <Tabs bind:value={activeView}>
-          <TabsList variant="line" class="gap-3">
-            <TabsTrigger value="formatted" class={tabClass}>{formattedLabel}</TabsTrigger>
-            <TabsTrigger value="raw" class={tabClass}>{rawLabel}</TabsTrigger>
-          </TabsList>
-        </Tabs>
+        <div role="tablist" class="inline-flex h-8 items-center gap-3">
+          {#each [["formatted", formattedLabel], ["raw", rawLabel]] as const as [id, label]}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === id}
+              data-state={activeView === id ? "active" : "inactive"}
+              class={tabBtnClass(activeView === id)}
+              onclick={() => (activeView = id)}
+            >{label}</button>
+          {/each}
+        </div>
       </div>
     {/if}
     <div class="group relative">

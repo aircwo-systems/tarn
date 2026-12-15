@@ -16,8 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sync/semaphore"
-
 	"github.com/google/uuid"
 
 	"github.com/aircwo-systems/tarn/internal/asyncqueue"
@@ -195,12 +193,12 @@ func (s *Service) promoteFunctionToActiveIfPending(name string) error {
 	return err
 }
 
-func (s *Service) startGate(name string) *semaphore.Weighted {
+func (s *Service) startGate(name string) *engine.Gate {
 	if v, ok := s.startGates.Load(name); ok {
-		return v.(*semaphore.Weighted)
+		return v.(*engine.Gate)
 	}
-	v, _ := s.startGates.LoadOrStore(name, semaphore.NewWeighted(1))
-	return v.(*semaphore.Weighted)
+	v, _ := s.startGates.LoadOrStore(name, engine.NewGate())
+	return v.(*engine.Gate)
 }
 
 // ActivatePendingFunctions promotes all persisted functions from Pending to Active

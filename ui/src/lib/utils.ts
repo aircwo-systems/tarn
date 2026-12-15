@@ -1,9 +1,3 @@
-import { clsx, type ClassValue } from "clsx";
-import { twMerge } from "tailwind-merge";
-import type { Snippet } from "svelte";
-
-export const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs));
-
 export function formatBytes(bytes: number): string {
   if (!bytes) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
@@ -31,10 +25,6 @@ export function timeAgo(value: string | undefined, now = Date.now()): string {
 }
 
 export const formatUnixSeconds = (value: number) => (value ? formatDate(new Date(value * 1000).toISOString()) : "--");
-
-export type WithoutChildrenOrChild<T> = Omit<T, "children">;
-export type WithoutChild<T> = Omit<T, "child">;
-export type WithElementRef<T> = T & { ref?: Element | null; children?: Snippet };
 
 export const kmsKeyItem = (key: string | undefined, managedAlias: string) =>
   key ? { label: "KMS key", value: `${key} · recorded only`, mono: true } : { label: "KMS key", value: `${managedAlias} (AWS managed)`, mono: true, dim: true };

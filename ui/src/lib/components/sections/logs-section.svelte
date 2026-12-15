@@ -14,7 +14,6 @@
   import LogActivity from "#lib/components/logs/log-activity.svelte";
   import LogSelectionPrompt from "#lib/components/logs/log-selection-prompt.svelte";
   import LogSummary from "#lib/components/logs/log-summary.svelte";
-  import { PaneGroup, Pane, Handle } from "#lib/components/ui/resizable";
   import {
     fetchLogGroups, fetchLogEvents, fetchAllLogEvents, scanLogs, clearLogGroup,
     fetchTraceForLog, type FetchLogEventsParams, type LogScanResult,
@@ -105,6 +104,31 @@
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let groupListEl = $state<HTMLElement | null>(null);
   let groupHover = $state<{ top: number; height: number } | null>(null);
+  let splitEl = $state<HTMLDivElement | null>(null);
+  let splitPct = $state(62);
+  let draggingSplit = $state(false);
+
+  const clampSplit = (pct: number) => Math.max(35, Math.min(75, pct));
+  function onSplitDown(e: PointerEvent) {
+    if (e.button !== 0) return;
+    draggingSplit = true;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    e.preventDefault();
+  }
+  function onSplitMove(e: PointerEvent) {
+    if (!draggingSplit || !splitEl) return;
+    const rect = splitEl.getBoundingClientRect();
+    if (rect.width > 0) splitPct = clampSplit(((e.clientX - rect.left) / rect.width) * 100);
+  }
+  function onSplitUp(e: PointerEvent) {
+    if (!draggingSplit) return;
+    draggingSplit = false;
+    (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
+  }
+  function onSplitKey(e: KeyboardEvent) {
+    if (e.key === "ArrowLeft") { e.preventDefault(); splitPct = clampSplit(splitPct - 3); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); splitPct = clampSplit(splitPct + 3); }
+  }
 
   const selectedGroupList = $derived(
     selectedGroup.includes(",") ? selectedGroup.split(",").filter(Boolean)
@@ -705,8 +729,8 @@
       <EmptyState message={pinsOnly ? "No pinned logs in this selection. Pin a log row to see it here." : "No log events found. Try adjusting your filters or invoke a function."} icon={pinsOnly ? PushPinIcon : ScrollIcon} />
     {:else if displayEvents.length > 0 || selectedEvent}
       <div class="rc-panel min-h-0 flex-1">
-        <PaneGroup direction="horizontal" class="h-full min-h-0">
-          <Pane defaultSize={62} minSize={35} class="flex min-h-0 flex-col overflow-hidden">
+        <div bind:this={splitEl} class="flex h-full min-h-0 w-full {draggingSplit ? 'select-none' : ''}">
+          <div class="flex min-h-0 min-w-0 flex-col overflow-hidden" style:flex={selectedEvent ? `0 0 ${splitPct}%` : "1 1 100%"}>
             <div class="flex h-full min-h-0 flex-col"><div class="min-h-0 flex-1">
               <LogStream
                 bind:this={stream} events={displayEvents} keys={displayKeys} {selectedKey}
@@ -717,12 +741,36 @@
                 onViewportChange={(range) => (streamViewport = range)}
               />
             </div></div>
-          </Pane>
+          </div>
           {#if selectedEvent}
             {@const ev = selectedEvent}
             {@const dd = uiSettings.formatDatadogLogs ? formatLogMessage(ev.message) : null}
-            <Handle />
-            <Pane defaultSize={38} minSize={25} class="flex min-h-0 flex-col overflow-hidden">
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize log detail panel"
+              aria-valuemin={35}
+              aria-valuemax={75}
+              aria-valuenow={Math.round(splitPct)}
+              tabindex="0"
+              class="relative flex w-px shrink-0 cursor-col-resize items-center justify-center transition-colors after:absolute after:inset-y-0 after:left-1/2 after:w-2 after:-translate-x-1/2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring {draggingSplit ? 'bg-primary/40' : 'bg-border hover:bg-border/80'}"
+              onpointerdown={onSplitDown}
+              onpointermove={onSplitMove}
+              onpointerup={onSplitUp}
+              onpointercancel={onSplitUp}
+              onkeydown={onSplitKey}
+            >
+              <div class="z-10 flex h-8 w-3 items-center justify-center rounded-sm border border-border bg-background">
+                <svg width="6" height="14" viewBox="0 0 6 14" fill="none" class="text-border" aria-hidden="true">
+                  <circle cx="1" cy="2" r="1" fill="currentColor" /><circle cx="5" cy="2" r="1" fill="currentColor" />
+                  <circle cx="1" cy="6" r="1" fill="currentColor" /><circle cx="5" cy="6" r="1" fill="currentColor" />
+                  <circle cx="1" cy="10" r="1" fill="currentColor" /><circle cx="5" cy="10" r="1" fill="currentColor" />
+                </svg>
+              </div>
+            </div>
+            <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               <div class="rc-detail" data-level={ev.level}>
                 <div class="rc-detail-head">
                   <span class="rc-badge" data-level={ev.level}>{ev.level}</span>
@@ -811,9 +859,9 @@
                   {/if}
                 </div>
               </div>
-            </Pane>
+            </div>
           {/if}
-        </PaneGroup>
+        </div>
       </div>
 
       {#if hasPagination}

@@ -2,22 +2,15 @@ package trace
 
 import (
 	"cmp"
-	"database/sql"
 	"fmt"
 	"sort"
 	"strconv"
 	"time"
 )
 
-// Merge imports distributed trace chunks in one transaction. Retries replace
-// spans by ID and chunks arriving from different processes extend the same
-// trace.
+// Merge imports distributed trace chunks atomically. Retries replace spans by
+// ID and chunks arriving from different processes extend the same trace.
 func (s *Store) Merge(traces ...*Trace) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return fmt.Errorf("trace store unavailable")
-	}
 	for _, t := range traces {
 		for _, span := range t.Spans {
 			if span.ID == "" || span.StartedAt == nil {
@@ -25,38 +18,15 @@ func (s *Store) Merge(traces ...*Trace) error {
 			}
 		}
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, t := range traces {
-		existing, err := findTrace(tx, t.ID)
-		if err != nil {
-			return err
-		}
-		mergeSpans(t, existing)
-		if err := insertTrace(tx, t); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
+		mergeSpans(t, s.traces[t.ID])
+		s.putLocked(t)
 	}
 	s.countAdded(len(traces))
+	s.markDirty()
 	return nil
-}
-
-func findTrace(tx *sql.Tx, id string) (*Trace, error) {
-	rows, err := tx.Query(`SELECT `+traceColumns+` FROM traces WHERE id = ?`, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		return nil, rows.Err()
-	}
-	return scanTrace(rows), nil
 }
 
 // mergeSpans folds t's spans into existing ones by ID, then derives the
@@ -120,24 +90,24 @@ func mergeSpans(t, existing *Trace) {
 func (s *Store) FindByCorrelation(accountID, correlationID string) *Trace {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.db == nil {
+
+	var match *Trace
+	for _, t := range s.traces {
+		if t.CorrelationID != correlationID {
+			continue
+		}
+		if t.AccountID != "" && t.AccountID != accountID {
+			continue
+		}
+		// A low 64-bit Datadog log ID cannot distinguish traces whose high bits
+		// differ. Do not attach an ambiguous log to an arbitrary request.
+		if match != nil {
+			return nil
+		}
+		match = t
+	}
+	if match == nil {
 		return nil
 	}
-	rows, err := s.db.Query(`SELECT `+traceColumns+` FROM traces
-		WHERE correlation_id = ? AND account_id IN ('', ?)
-		ORDER BY started_at DESC LIMIT 2`, correlationID, accountID)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		return nil
-	}
-	t := scanTrace(rows)
-	// A low 64-bit Datadog log ID cannot distinguish traces whose high bits
-	// differ. Do not attach an ambiguous log to an arbitrary request.
-	if rows.Next() {
-		return nil
-	}
-	return t
+	return cloneTrace(match)
 }

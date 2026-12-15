@@ -1,6 +1,5 @@
 <script lang="ts">
   import { DownloadSimpleIcon, XIcon, CopyIcon, CheckIcon } from "phosphor-svelte";
-  import Badge from "#lib/components/ui/badge/badge.svelte";
   import type { GatewaySummary } from "#lib/types";
   import {
     slugify, normalizeTemplate, parseTarget,
@@ -33,7 +32,18 @@
       : { method: routeKey.slice(0, i), path: routeKey.slice(i + 1) || "/" };
   }
 
-  function methodBadgeVariant(method: string): "default" | "secondary" | "amber" | "outline" | "destructive" {
+  type BadgeVariant = "default" | "secondary" | "amber" | "outline" | "destructive";
+  const BADGE_BASE = "inline-flex h-5 w-fit shrink-0 items-center justify-center overflow-hidden rounded-4xl border border-transparent px-2 py-0.5 text-xs font-medium whitespace-nowrap transition-colors";
+  const BADGE_VARIANT: Record<BadgeVariant, string> = {
+    default: "bg-primary text-primary-foreground",
+    secondary: "bg-secondary text-secondary-foreground",
+    destructive: "bg-destructive/10 text-destructive dark:bg-destructive/20",
+    amber: "bg-amber/10 text-amber dark:bg-amber/20",
+    outline: "border-border text-foreground",
+  };
+  const badgeClass = (variant: BadgeVariant, extra = "") => `${BADGE_BASE} ${BADGE_VARIANT[variant]} ${extra}`;
+
+  function methodBadgeVariant(method: string): BadgeVariant {
     const m = method.toUpperCase();
     if (m === "GET") return "default";
     if (m === "POST" || m === "PUT" || m === "PATCH") return "amber";
@@ -57,8 +67,8 @@
     <div class="min-w-0">
       <div class="flex items-center gap-2 min-w-0">
         <p class="truncate text-sm font-semibold text-foreground">{gateway.name}</p>
-        <Badge variant="secondary" class="shrink-0">{gateway.protocolType}</Badge>
-        <Badge variant="outline" class="shrink-0 text-[10px] px-1 py-0 font-mono">{gateway.version}</Badge>
+        <span class={badgeClass("secondary")}>{gateway.protocolType}</span>
+        <span class={badgeClass("outline", "text-[10px] px-1 py-0 font-mono")}>{gateway.version}</span>
       </div>
       {#if gateway.defaultStage}
         <p class="mt-0.5 font-mono text-[10px] text-muted-foreground/70">stage: {gateway.defaultStage}</p>
@@ -98,7 +108,7 @@
         {@const params = Object.entries(detail.requestParameters ?? {})}
         <div class="overflow-hidden rounded-md border border-border bg-background-subtle/70">
           <div class="flex items-center gap-2 px-2.5 py-2">
-            <Badge variant={methodBadgeVariant(detail.method ?? "")} class="shrink-0">{detail.method ?? "—"}</Badge>
+            <span class={badgeClass(methodBadgeVariant(detail.method ?? ""))}>{detail.method ?? "—"}</span>
             <span class="flex-1 truncate font-mono text-xs text-foreground">{detail.path ?? detail.routeKey}</span>
             {#if detail.integrationType}
               <span class="shrink-0 font-mono text-[10px] text-muted-foreground/70">
@@ -145,7 +155,7 @@
       {#each gateway.routeKeys as routeKey (routeKey)}
         {@const route = routeParts(routeKey)}
         <div class="flex items-center gap-2 rounded-md border border-border bg-background-subtle/70 px-2.5 py-2">
-          <Badge variant={methodBadgeVariant(route.method)} class="shrink-0">{route.method}</Badge>
+          <span class={badgeClass(methodBadgeVariant(route.method))}>{route.method}</span>
           <span class="font-mono text-xs text-foreground">{route.path}</span>
         </div>
       {/each}

@@ -2,8 +2,6 @@
   import { onMount, untrack } from "svelte";
   import { MagnifyingGlassMinusIcon, MagnifyingGlassPlusIcon } from "phosphor-svelte";
   import { Canvas, type CanvasResizeEvent } from "svelte-canvas";
-  import Button from "#lib/components/ui/button/button.svelte";
-  import * as ContextMenu from "#lib/components/ui/context-menu/index.js";
   import type { RequestTrace } from "#lib/types";
   import { getDashboard } from "#lib/state.svelte";
   import { getTopologyNodeConfigTab, getTopologyNodeSupportedSizes, getTopologyNodeViews } from "../registry";
@@ -20,6 +18,7 @@
   import TopologyCanvasEdgeLayer from "./TopologyCanvasEdgeLayer.svelte";
   import TopologyCanvasMiniMap from "./TopologyCanvasMiniMap.svelte";
   import TopologyCanvasNodeLayer from "./TopologyCanvasNodeLayer.svelte";
+  import TopologyNodeContextMenu from "./TopologyNodeContextMenu.svelte";
 
   type Pos = InfraNodePosition;
   export interface TopologyNodeHoverPayload { node: ConnectionNode; clientX: number; clientY: number; }
@@ -56,8 +55,6 @@
   const DRAG_THRESHOLD_PX = 6, DRAG_SETTLE_DELAY_MS = 1200, KEYBOARD_PAN_STEP = 96;
   const ZOOM_STEP = 1.14, TRACKPAD_ZOOM_SENSITIVITY = 0.0025;
   const PLACEMENT_FLASHES = 3, PLACEMENT_DURATION_MS = 1320;
-  const SIDES: Array<[NodeSide, string]> = [["left", "← Left"], ["right", "→ Right"], ["top", "↑ Top"], ["bottom", "↓ Bottom"]];
-  const SIZES: Array<[NodeSize, string]> = [["small", "Small"], ["medium", "Medium"], ["large", "Large"]];
 
   let viewportWidth = $state<number>(CONNECTION_CANVAS.width), viewportHeight = $state<number>(CONNECTION_CANVAS.height);
   let hoveredNodeId = $state<string | null>(null), viewportDirty = $state(false);
@@ -66,7 +63,7 @@
   let placementConfirmation = $state<{ nodeKeys: string[]; startedAt: number; flashes: number; durationMs: number } | null>(null);
   let selectedNodeKeys = $state<Set<string>>(new Set()), redraw = $state<() => void>(() => {});
   let palette = $state<TopologyCanvasPalette>(readTopologyCanvasPalette()), contextMenuKey = $state<string | null>(null);
-  let hoveredHeader = $state(false), menuOpen = $state(false), hoveredToggle = $state(false);
+  let hoveredHeader = $state(false), menuOpen = $state(false), menuPos = $state({ x: 0, y: 0 }), hoveredToggle = $state(false);
   let viewportTransform = $state<ViewportTransform>(
     computeViewportTransform(CONNECTION_CANVAS.width, CONNECTION_CANVAS.height, {
       canvasWidth: untrack(() => model.canvasSize.width),
@@ -331,11 +328,14 @@
   }
 
   function handleContextMenu(e: MouseEvent) {
+    e.preventDefault();
     const pt = canvasPoint(e.clientX, e.clientY);
     const inBounds = !!pt && pt.x >= 0 && pt.y >= 0 && pt.x <= model.canvasSize.width && pt.y <= model.canvasSize.height;
     const matched = inBounds ? findNodeAt(model, pt!.x, pt!.y) : null;
-    if (!matched) { e.preventDefault(); contextMenuKey = null; return; }
+    if (!matched) { contextMenuKey = null; menuOpen = false; return; }
     contextMenuKey = nodeKey(matched.kind, matched.id);
+    menuPos = { x: e.clientX, y: e.clientY };
+    menuOpen = true;
     clearHoverFrame();
     onNodeLeave();
     hoveredNodeId = matched.id;
@@ -550,14 +550,15 @@
           { label: "Zoom in", factor: ZOOM_STEP, disabled: !canZoomIn, Icon: MagnifyingGlassPlusIcon },
           { label: "Zoom out", factor: 1 / ZOOM_STEP, disabled: !canZoomOut, Icon: MagnifyingGlassMinusIcon },
         ] as btn}
-          <Button
-            variant="secondary" size="icon" class="h-9 w-9 rounded-xl shadow-lg"
+          <button
+            type="button"
+            class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-transparent bg-secondary text-secondary-foreground shadow-lg transition-all outline-none select-none hover:bg-secondary/80 focus-visible:ring-3 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-50"
             aria-label={btn.label} title={btn.label} disabled={btn.disabled}
             onclick={() => zoomViewportBy(btn.factor)}
             onpointerdown={(e: PointerEvent) => { e.preventDefault(); e.stopPropagation(); zoomViewportBy(btn.factor); }}
           >
             <btn.Icon size={18} />
-          </Button>
+          </button>
         {/each}
       </div>
     </div>
@@ -573,62 +574,28 @@
   {/if}
 
   {#if canvasExpanded}
-    <ContextMenu.Root bind:open={menuOpen}>
-      <ContextMenu.Trigger
-        class="absolute inset-0 z-10 touch-none block" role="presentation" aria-hidden="true"
-        style={`cursor: ${overlayCursor};`} oncontextmenu={handleContextMenu} {...pointerHandlers}
+    <div
+      class="absolute inset-0 z-10 touch-none block" role="presentation" aria-hidden="true"
+      style={`cursor: ${overlayCursor};`} oncontextmenu={handleContextMenu} {...pointerHandlers}
+    ></div>
+    {#if menuOpen && contextMenuNode}
+      {@const overrideKey = nodeKey(contextMenuNode.kind, contextMenuNode.id)}
+      <TopologyNodeContextMenu
+        node={contextMenuNode}
+        x={menuPos.x}
+        y={menuPos.y}
+        views={contextMenuViews}
+        supportedSizes={contextMenuSupportedSizes}
+        redisTarget={contextMenuRedisTarget}
+        configTab={contextMenuConfigTab}
+        onClose={() => (menuOpen = false)}
+        onSetInputSide={(inputSide) => onNodeOverrideChange(overrideKey, { inputSide })}
+        onSetOutputSide={(outputSide) => onNodeOverrideChange(overrideKey, { outputSide })}
+        onSetSize={(size) => onNodeOverrideChange(overrideKey, { size })}
+        onSetView={(view) => onNodeOverrideChange(overrideKey, { view })}
+        onNavigate={navigateToConfigTab}
       />
-      <ContextMenu.Content>
-        {#if contextMenuNode}
-          {@const overrideKey = nodeKey(contextMenuNode.kind, contextMenuNode.id)}
-          <ContextMenu.Label class="text-[10px] font-mono uppercase tracking-wide text-muted-foreground/60 px-1.5 pb-0.5">{contextMenuNode.label}</ContextMenu.Label>
-          <ContextMenu.Separator />
-          {#each [
-            { title: "Input port", val: contextMenuNode.inputSide ?? "left", set: (v: string) => onNodeOverrideChange(overrideKey, { inputSide: v as NodeSide }) },
-            { title: "Output port", val: contextMenuNode.outputSide ?? "right", set: (v: string) => onNodeOverrideChange(overrideKey, { outputSide: v as NodeSide }) },
-          ] as pm}
-            <ContextMenu.Sub>
-              <ContextMenu.SubTrigger>{pm.title}</ContextMenu.SubTrigger>
-              <ContextMenu.SubContent>
-                <ContextMenu.RadioGroup value={pm.val} onValueChange={pm.set}>
-                  {#each SIDES as [val, label]}<ContextMenu.RadioItem value={val}>{label}</ContextMenu.RadioItem>{/each}
-                </ContextMenu.RadioGroup>
-              </ContextMenu.SubContent>
-            </ContextMenu.Sub>
-          {/each}
-          <ContextMenu.Separator />
-          <ContextMenu.Sub>
-            <ContextMenu.SubTrigger>Size</ContextMenu.SubTrigger>
-            <ContextMenu.SubContent>
-              <ContextMenu.RadioGroup value={contextMenuNode.size ?? "small"} onValueChange={(v) => onNodeOverrideChange(overrideKey, { size: v as NodeSize })}>
-                {#each SIZES as [val, label]}
-                  <ContextMenu.RadioItem value={val} disabled={!contextMenuSupportedSizes.includes(val)}>{label}</ContextMenu.RadioItem>
-                {/each}
-              </ContextMenu.RadioGroup>
-            </ContextMenu.SubContent>
-          </ContextMenu.Sub>
-          {#if contextMenuViews.length > 1}
-            <ContextMenu.Separator />
-            <ContextMenu.Sub>
-              <ContextMenu.SubTrigger>View</ContextMenu.SubTrigger>
-              <ContextMenu.SubContent>
-                <ContextMenu.RadioGroup value={contextMenuNode.view ?? "standard"} onValueChange={(v) => onNodeOverrideChange(overrideKey, { view: v as NodeView })}>
-                  {#each contextMenuViews as view}<ContextMenu.RadioItem value={view.id}>{view.label}</ContextMenu.RadioItem>{/each}
-                </ContextMenu.RadioGroup>
-              </ContextMenu.SubContent>
-            </ContextMenu.Sub>
-          {/if}
-          {#if contextMenuRedisTarget}
-            <ContextMenu.Separator />
-            <ContextMenu.Item onSelect={() => navigateToConfigTab(`redis?target=${encodeURIComponent(contextMenuRedisTarget)}`)}>Open in Redis Viewer</ContextMenu.Item>
-          {/if}
-          {#if contextMenuConfigTab}
-            <ContextMenu.Separator />
-            <ContextMenu.Item onSelect={() => navigateToConfigTab(contextMenuConfigTab)}>View config</ContextMenu.Item>
-          {/if}
-        {/if}
-      </ContextMenu.Content>
-    </ContextMenu.Root>
+    {/if}
   {:else}
     <div class="absolute inset-0 z-10" role="presentation" aria-hidden="true" style={`cursor: ${overlayCursor};`} {...pointerHandlers}></div>
   {/if}
