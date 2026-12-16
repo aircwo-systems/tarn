@@ -126,6 +126,12 @@ type (
 		EventBusName string                   `json:"eventBusName"`
 		Targets      []eventBridgeFlushTarget `json:"targets"`
 	}
+	eventBridgeFlushPipe struct {
+		Name        string            `json:"name"`
+		SourceTable string            `json:"sourceTable"`
+		TargetBus   string            `json:"targetBus"`
+		Tags        map[string]string `json:"tags"`
+	}
 	cognitoFlushPool struct {
 		ID   string            `json:"id"`
 		Name string            `json:"name"`
@@ -159,6 +165,7 @@ type (
 		EventSourceMappings []flushMapping           `json:"eventSourceMappings"`
 		EventBridgeRules    []eventBridgeFlushRule   `json:"eventBridgeRules"`
 		EventBuses          []flushNamed             `json:"eventBuses"`
+		EventBridgePipes    []eventBridgeFlushPipe   `json:"eventBridgePipes"`
 		Buckets             []flushBucket            `json:"buckets"`
 		StateMachines       []flushNamed             `json:"stateMachines"`
 		CognitoPools        []cognitoFlushPool       `json:"cognitoPools"`
@@ -206,7 +213,7 @@ func newFlushCmd() *cobra.Command {
 		Use:   "flush",
 		Short: "Delete provisioned resources from the current Tarn instance",
 		Long: `Flush deletes provisioned API Gateways, Lambda functions, SQS queues, SNS topics, event source mappings,
-EventBridge rules, Step Functions state machines, ECS resources, Secrets Manager secrets and Cognito user pools
+EventBridge rules, buses and pipes, Step Functions state machines, ECS resources, Secrets Manager secrets and Cognito user pools
 from the current Tarn instance. Customer managed KMS keys are scheduled for deletion (7 days) once nothing
 left behind uses them.
 
@@ -294,6 +301,7 @@ func runFlush(cmd *cobra.Command, out io.Writer, opts flushOptions) error {
 	} else {
 		notificationBuckets = filterSlice(overview.Buckets, func(b flushBucket) bool { return b.HasNotifications && matchName(b.Name) })
 	}
+	eventBridgePipes := filterEventBridgePipes(overview.EventBridgePipes, narrow, matchTagged, eventBuses, dynamoTables)
 
 	flushedUsers := flushedKMSUsers{}
 	for _, fn := range functions {
@@ -346,7 +354,7 @@ func runFlush(cmd *cobra.Command, out io.Writer, opts flushOptions) error {
 	}
 
 	total := len(gateways) + len(functions) + len(queues) + len(topics) + len(subscriptions) +
-		len(secrets) + len(mappings) + len(eventBridgeRules) + len(eventBuses) +
+		len(secrets) + len(mappings) + len(eventBridgeRules) + len(eventBuses) + len(eventBridgePipes) +
 		len(notificationBuckets) + len(buckets) + len(stateMachines) +
 		len(ecsClusters) + len(ecsServices) + len(ecsTasks) + len(ecsTaskDefs) +
 		len(cognitoPools) + len(dynamoTables) + len(kmsKeys) + len(lambdaContainers)
@@ -381,6 +389,9 @@ func runFlush(cmd *cobra.Command, out io.Writer, opts flushOptions) error {
 			return fmt.Sprintf("%s (%d targets)", eventBridgeRuleLabel(r), len(r.Targets))
 		}),
 		printSection(out, "EventBridge Buses:", eventBuses, nameOf),
+		printSection(out, "EventBridge Pipes:", eventBridgePipes, func(p eventBridgeFlushPipe) string {
+			return fmt.Sprintf("%s (%s -> %s)", p.Name, firstNonEmpty(p.SourceTable, "stream"), firstNonEmpty(p.TargetBus, "default"))
+		}),
 		printSection(out, "S3 Trigger Configs:", notificationBuckets, func(b flushBucket) string { return b.Name }),
 		printSection(out, "S3 Buckets:", buckets, func(b flushBucket) string {
 			return fmt.Sprintf("%s (%d objects, %d bytes)", b.Name, b.Objects, b.TotalSize)
@@ -441,6 +452,9 @@ func runFlush(cmd *cobra.Command, out io.Writer, opts flushOptions) error {
 	}
 	for _, m := range mappings {
 		doEach("trigger", "Deleted Trigger", m.UUID, flushDelete(endpoint+"/2015-03-31/event-source-mappings/"+m.UUID), fmt.Sprintf("%s (%s -> %s)", m.UUID, m.QueueName, m.FunctionName))
+	}
+	for _, p := range eventBridgePipes {
+		doEach("eventbridge pipe", "Deleted EventBridge Pipe", p.Name, deleteEventBridgePipe(endpoint, p.Name), p.Name)
 	}
 	for _, r := range eventBridgeRules {
 		if err := removeEventBridgeTargets(endpoint, r.EventBusName, r.Name, r.Targets); err != nil {
@@ -948,6 +962,34 @@ func flushHTTP(method, urlStr, contentType, target string, body io.Reader, okSta
 func flushDelete(urlStr string) error {
 	_, _, err := flushHTTP(http.MethodDelete, urlStr, "", "", nil, http.StatusNoContent)
 	return err
+}
+
+func deleteEventBridgePipe(endpoint, name string) error {
+	_, status, err := flushHTTP(http.MethodDelete, endpoint+"/v1/pipes/"+url.PathEscape(name), "", "", nil, http.StatusOK)
+	if status == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
+func filterEventBridgePipes(
+	pipes []eventBridgeFlushPipe,
+	narrow bool,
+	match func(name string, tags map[string]string) bool,
+	buses []flushNamed,
+	tables []dynamodbFlushTable,
+) []eventBridgeFlushPipe {
+	if !narrow {
+		return pipes
+	}
+	busSet := nameSet(buses)
+	tableSet := make(map[string]bool, len(tables))
+	for _, t := range tables {
+		tableSet[t.Name] = true
+	}
+	return filterSlice(pipes, func(p eventBridgeFlushPipe) bool {
+		return match(p.Name, p.Tags) || (p.TargetBus != "" && busSet[p.TargetBus]) || (p.SourceTable != "" && tableSet[p.SourceTable])
+	})
 }
 
 func flushErrorMentions(body []byte, markers ...string) bool {

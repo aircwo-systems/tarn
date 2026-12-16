@@ -343,3 +343,51 @@ func TestMatchesKMSKeyIgnoresKeyID(t *testing.T) {
 		t.Errorf("tag match ignored a --group that only the key ID contains")
 	}
 }
+
+type pipeRTFunc func(*http.Request) (*http.Response, error)
+
+func (f pipeRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRunFlushDeletesEventBridgePipes(t *testing.T) {
+	pipes := []eventBridgeFlushPipe{
+		{Name: "app-orders-pipe", SourceTable: "app-orders", TargetBus: "app-bus", Tags: map[string]string{"feature": "r10"}},
+		{Name: "other-pipe", SourceTable: "admin-audit", TargetBus: "default"},
+	}
+	var deleted []string
+	saved := cliHTTPClient
+	cliHTTPClient = &http.Client{Transport: pipeRTFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet && req.URL.Path == "/_tarn/admin/overview" {
+			body, _ := json.Marshal(map[string]any{
+				"config":           map[string]string{"accountId": "000000000000"},
+				"eventBridgePipes": pipes,
+			})
+			return jsonResponse(http.StatusOK, string(body))
+		}
+		if req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/v1/pipes/") {
+			name := strings.TrimPrefix(req.URL.Path, "/v1/pipes/")
+			deleted = append(deleted, name)
+			pipes = filterSlice(pipes, func(p eventBridgeFlushPipe) bool { return p.Name != name })
+			return jsonResponse(http.StatusOK, `{"Name":"`+name+`","CurrentState":"DELETING"}`)
+		}
+		return jsonResponse(http.StatusNotFound, `{}`)
+	})}
+	defer func() { cliHTTPClient = saved }()
+
+	// Scoped by --tag only deletes matching pipe
+	var out bytes.Buffer
+	if err := runFlush(&cobra.Command{Use: "tarn"}, &out, flushOptions{TagFilter: "feature=r10"}); err != nil {
+		t.Fatalf("runFlush(--tag): %v\n%s", err, out.String())
+	}
+	if len(deleted) != 1 || deleted[0] != "app-orders-pipe" {
+		t.Fatalf("deleted after --tag = %v, want [app-orders-pipe]", deleted)
+	}
+
+	// Unscoped flush deletes remaining pipe
+	out.Reset()
+	if err := runFlush(&cobra.Command{Use: "tarn"}, &out, flushOptions{}); err != nil {
+		t.Fatalf("runFlush(): %v\n%s", err, out.String())
+	}
+	if len(deleted) != 2 || deleted[1] != "other-pipe" || len(pipes) != 0 {
+		t.Fatalf("deleted = %v, remaining = %+v", deleted, pipes)
+	}
+}
