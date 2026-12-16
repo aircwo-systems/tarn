@@ -179,7 +179,9 @@
   .seq, .record-right { font: 10.5px var(--font-mono, ui-monospace, monospace); color: var(--text-tertiary); }
   .key-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11px var(--font-mono, ui-monospace, monospace); color: var(--text-primary); }
   .record-right { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
-  .images-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+  .images-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; align-items: stretch; }
+  .images-grid .img-block { height: 100%; }
+  .images-grid .img-block pre { flex: 1; max-height: 280px; overflow: auto; }
   .img-label { font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-tertiary); }
   pre { margin: 0; padding: 8px 10px; border-radius: 6px; background: var(--bg-element); font: 11px/1.55 var(--font-mono, ui-monospace, monospace); color: var(--text-secondary); overflow-x: auto; }
 </style>
