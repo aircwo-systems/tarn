@@ -1,0 +1,47 @@
+name: Install Check
+
+# Installs the latest release the way the docs describe, on clean machines
+# that can only reach what is public.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  # Empty when started by hand: any version will do then.
+  EXPECTED: ${{ github.event.release.tag_name }}
+
+jobs:
+  script:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Install
+        run: curl -fsSL https://aircwo-systems.github.io/tarn/install.sh | sh
+
+      - name: Check version
+        run: |
+          "$HOME/.tarn/bin/tarn" version | tee version.txt
+          grep -qxF "tarn ${EXPECTED:-$(sed -n '1s/^tarn //p' version.txt)}" version.txt
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/aircwo-systems/tarn/releases/latest/download/tarn-windows-amd64.zip" -OutFile tarn.zip
+          Expand-Archive tarn.zip -DestinationPath .
+
+      - name: Check version
+        shell: bash
+        run: |
+          ./tarn.exe version | tr -d '\r' | tee version.txt
+          grep -qxF "tarn ${EXPECTED:-$(sed -n '1s/^tarn //p' version.txt)}" version.txt
